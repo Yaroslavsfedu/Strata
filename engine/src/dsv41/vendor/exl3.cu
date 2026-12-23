@@ -256,7 +256,7 @@ __device__ __forceinline__ void chunk_store(float (&v)[4], const float (&s)[4], 
 // with a __syncthreads (out complete).
 constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 #define EXL3_TC 1
 #endif
 
@@ -318,7 +318,7 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K>::R], ui
 // the routed experts four at K <= 4 (a token's 8 experts, 256 blocks, are one wave on 82 SMs), two at wider codes;
 // mv two, three at K > 4 on sm_80 .. sm_90 (sm_120 spills at the 80 registers that takes).  Before sm_80 (the CUDA
 // cores' product, more registers) two; HIP reads the second bound differently and keeps its default.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 template <int K>
 constexpr int kMinBlocksX = K <= 4 ? 4 : 2;
 #else
@@ -744,7 +744,7 @@ __global__ void __launch_bounds__(kCols) win_combine_kernel(const KWin a) {
 __global__ void win_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
         __nanosleep(200);
 #endif
     }
@@ -906,7 +906,7 @@ namespace tc {
 constexpr int BM = 32, MT = BM / 16, AP = 136;   // rows a block, its m-tiles, the A rows' pitch (halves)
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])

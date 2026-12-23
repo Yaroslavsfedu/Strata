@@ -4,11 +4,9 @@
 // Comprehensive C++20 CTest verification for NemoChonk-Nano-95B-A7B:
 //   1. Production 44-block Megatron topology (32 GDP + 8 DSA + 4 Dense + 28 MoE = 72)
 //      and exact 0.00% 16 KiB expert slab waste invariants
-//   2. Apple Silicon Metal (.metal) shaders, syntax balance, and UMA zero-copy runtime
-//   3. Intel SYCL SG16 kernels (select_from_group GRF LUT, 8x16x32 INT8 XMX,
-//      4xSG16 GDP, 2x8x16 Sparse-MQA, command_graph, L0 V2 immediate cmdlists)
-//   4. DGX Spark `engine/spark/build_engine.sh` (SHAPE=nemochonk) & CMakeLists.txt
-//   5. Clean first-party code hygiene + `.strata v1.2` fixture header checks
+//   2. The pack CMakeLists (the CUDA architecture list, the library and executable names)
+//      and the reference Python
+//   3. Clean first-party code hygiene + `.strata v1.2` fixture header checks
 // =============================================================================
 
 #include "strata/artifact/strata_layout.hpp"
@@ -291,225 +289,14 @@ int test_topology_and_abi() {
     return 0;
 }
 
-int test_metal_backend(const fs::path& root, const std::vector<std::string>& forbidden) {
-    const fs::path mdir = root / "engine/src/nemochonk/pack/metal";
-    struct ShaderSpec {
-        const char* file;
-        std::vector<const char*> required_tokens;
-    };
-    const ShaderSpec specs[] = {
-        {
-            "nemochonk_core.metal",
-            {
-                "#include <metal_stdlib>",
-                "#include <metal_simdgroup_matrix>",
-                "using namespace metal;",
-                "ld32_u16",
-                "simdgroup_matrix<float, 8, 8>",
-                "simdgroup_half8x8",
-                "threadgroup uchar e8p_lut[256][8]",
-                "gemv_sk",
-                "gemm_sk_mma",
-                "gemv_mxfp4",
-                "gemm_mxfp4_mma",
-                "wide_write_read_rmsnorm",
-                "lm_head_bitplane_pass1",
-                "lm_head_bitplane_pass2",
-            },
-        },
-        {
-            "nemochonk_gdp.metal",
-            {
-                "#include <metal_stdlib>",
-                "#include <metal_simdgroup_matrix>",
-                "gdp_conv_silu_l2norm",
-                "gdp_p3_scan",
-                "simd_shuffle_xor",
-                "gdp_mamba2_gated_rmsnorm",
-            },
-        },
-        {
-            "nemochonk_dsa_mqa.metal",
-            {
-                "#include <metal_stdlib>",
-                "#include <metal_simdgroup_matrix>",
-                "dsa_lightning_indexer_prune",
-                "dsa_sparse_mqa_chunk64",
-                "dsa_sparse_mqa_sink_merge",
-                "nc_fp8_e4m3_to_f32",
-                "K8V4",
-                "512",
-            },
-        },
-        {
-            "nemochonk_moe.metal",
-            {
-                "#include <metal_stdlib>",
-                "#include <metal_simdgroup_matrix>",
-                "moe_sigmoid_top10_route",
-                "moe_clamped_relu2_act",
-                "moe_fwht128_simd",
-                "moe_rmsnorm1_shortcut_combine",
-            },
-        },
-        {
-            "nemochonk_dmtp5.metal",
-            {
-                "#include <metal_stdlib>",
-                "#include <metal_simdgroup_matrix>",
-                "dmtp5_lora_continuation",
-                "dmtp5_mxfp4_screen_head",
-                "dmtp5_gdp_ring_verify",
-                "dmtp5_gdp_ring_commit",
-                "dmtp5_philox_litetree_verify",
-                "philox4x32_10_u01",
-            },
-        },
-    };
-
-    for (const auto& sp : specs) {
-        const fs::path p = mdir / sp.file;
-        NC_CHECK(fs::exists(p), ("missing Metal shader: " + p.string()).c_str());
-        const std::string src = read_text_file(p);
-        NC_CHECK(!src.empty(), ("empty Metal shader: " + p.string()).c_str());
-        std::string serr;
-        NC_CHECK(check_balanced_syntax(src, serr), (std::string(sp.file) + ": " + serr).c_str());
-        for (const char* tok : sp.required_tokens) {
-            NC_CHECK(contains(src, tok), (std::string(sp.file) + " missing token: " + tok).c_str());
-        }
-        for (const auto& bad : forbidden) {
-            NC_CHECK(!contains(src, bad), (std::string(sp.file) + " contains forbidden reference").c_str());
-        }
-    }
-
-    const std::string eng_hpp = read_text_file(mdir / "nemochonk_metal_engine.hpp");
-    const std::string main_cpp = read_text_file(mdir / "nemochonk_metal_main.cpp");
-    const std::string build_mac = read_text_file(mdir / "build_mac.sh");
-    NC_CHECK(!eng_hpp.empty() && !main_cpp.empty() && !build_mac.empty(), "Metal host files must exist");
-    NC_CHECK(contains(eng_hpp, "newBufferWithBytesNoCopy"), "Metal engine must use newBufferWithBytesNoCopy");
-    NC_CHECK(contains(eng_hpp, "MTLResourceStorageModeShared"), "Metal engine must use MTLResourceStorageModeShared");
-    NC_CHECK(contains(eng_hpp, "MTLCommandBuffer"), "Metal engine must batch C1..C8 in one MTLCommandBuffer");
-    NC_CHECK(contains(eng_hpp, "arm_neon.h"), "Metal engine must include Arm64 NEON assist");
-    NC_CHECK(contains(main_cpp, "bind_section_nocopy"), "Metal main must zero-copy bind 16 KiB sections");
-    NC_CHECK(contains(build_mac, "strata-nemochonk-metal"), "build_mac.sh must build strata-nemochonk-metal");
-    NC_CHECK(contains(build_mac, "-framework Metal"), "build_mac.sh must link Metal framework");
-
-    for (const auto& txt : {eng_hpp, main_cpp, build_mac}) {
-        for (const auto& bad : forbidden) {
-            NC_CHECK(!contains(txt, bad), "Metal host file contains forbidden reference");
-        }
-    }
-
-    std::printf("[PASS] test_metal_backend (5 MSL shaders + runtime wrapper + build_mac.sh)\n");
-    return 0;
-}
-
-int test_sycl_backend(const fs::path& root, const std::vector<std::string>& forbidden) {
-    const fs::path sdir = root / "engine/src/nemochonk/pack/sycl";
-    struct SyclSpec {
-        const char* file;
-        std::vector<const char*> required_tokens;
-    };
-    const SyclSpec specs[] = {
-        {
-            "nemochonk_sy.hpp",
-            {
-                "[[sycl::reqd_sub_group_size(16)]]",
-                "kMxfp4DoubledInt8Lut",
-                "SyclGraphManager",
-                "command_graph",
-                "configure_l0_v2_immediate_command_lists",
-                "detect_sycl_arch_info",
-                "launch_sg16",
-            },
-        },
-        {
-            "nemochonk_sy_core.cpp",
-            {
-                "UR_L0_USE_IMMEDIATE_COMMANDLISTS",
-                "host_unified_memory",
-                "command_graph",
-                "launch_sg16",
-                "sy_wide_write_read_rmsnorm",
-            },
-        },
-        {
-            "nemochonk_sy_k_moe_xmx.cpp",
-            {
-                "sycl::select_from_group",
-                "kMxfp4DoubledInt8Lut",
-                "sycl::ext::oneapi::experimental::matrix::joint_matrix",
-                "use::b, 32, 16",
-                "layout::ext_intel_packed",
-                "launch_sg16",
-                "fwht128_sg16",
-            },
-        },
-        {
-            "nemochonk_sy_k_gdp.cpp",
-            {
-                "sycl::reduce_over_group",
-                "sy_gdp_conv_silu_l2norm",
-                "sy_gdp_p3_scan_and_norm",
-                "launch_sg16",
-            },
-        },
-        {
-            "nemochonk_sy_k_dsa.cpp",
-            {
-                "8, 16",
-                "sy_dsa_lightning_indexer_prune",
-                "sy_dsa_sparse_mqa_forward",
-                "launch_sg16",
-            },
-        },
-        {
-            "nemochonk_sy_k_spec.cpp",
-            {
-                "sycl::select_from_group",
-                "philox4x32_10_u01",
-                "sy_lm_head_bitplane_pass1_pass2",
-                "sy_dmtp5_lora_screen_verify_commit",
-                "launch_sg16",
-            },
-        },
-    };
-
-    for (const auto& sp : specs) {
-        const fs::path p = sdir / sp.file;
-        NC_CHECK(fs::exists(p), ("missing SYCL file: " + p.string()).c_str());
-        const std::string src = read_text_file(p);
-        NC_CHECK(!src.empty(), ("empty SYCL file: " + p.string()).c_str());
-        std::string serr;
-        NC_CHECK(check_balanced_syntax(src, serr), (std::string(sp.file) + ": " + serr).c_str());
-        for (const char* tok : sp.required_tokens) {
-            NC_CHECK(contains(src, tok), (std::string(sp.file) + " missing token: " + tok).c_str());
-        }
-        for (const auto& bad : forbidden) {
-            NC_CHECK(!contains(src, bad), (std::string(sp.file) + " contains forbidden reference").c_str());
-        }
-    }
-
-    std::printf("[PASS] test_sycl_backend (6 SG16 SYCL / XMX / Level Zero files)\n");
-    return 0;
-}
-
-int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& forbidden) {
+int test_cmake_targets(const fs::path& root, const std::vector<std::string>& forbidden) {
     const std::string cm = read_text_file(root / "engine/src/nemochonk/pack/CMakeLists.txt");
     NC_CHECK(!cm.empty(), "CMakeLists.txt must exist");
     for (const char* tok : {
              "NEMOCHONK_VERSION",
              "NEMOCHONK_CUDA",
              "NEMOCHONK_CUDA_ARCH",
-             "75;86;89;120a;121a",
-             "STRATA_EXPERIMENTAL_SM60",
-             "NEMOCHONK_HIP",
-             "NEMOCHONK_HIP_ARCH",
-             "gfx1030;gfx1100;gfx1151;gfx1201",
-             "gfx906;gfx90a;gfx942;gfx950",
-             "NEMOCHONK_SYCL",
-             "NEMOCHONK_SYCL_TARGETS",
-             "spir64,intel_gpu_bmg_g31",
+             "86;120a",
              "NEMOCHONK_SIM_GPU",
              "strata_zstd_dec",
              "ncpack_core",
@@ -523,28 +310,13 @@ int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& f
         NC_CHECK(!contains(cm, bad), "CMakeLists.txt contains forbidden reference");
     }
 
-    const std::string spark = read_text_file(root / "engine/spark/build_engine.sh");
-    NC_CHECK(!spark.empty(), "engine/spark/build_engine.sh must exist");
-    for (const char* tok : {
-             "SHAPE:-",
-             "nemochonk",
-             "-DCMAKE_CUDA_ARCHITECTURES=",
-             "121a",
-             "--target strata-nemochonk ncx",
-             "strata-nemochonk",
-             "collect_libs.py",
-             "--version",
-         }) {
-        NC_CHECK(contains(spark, tok), (std::string("build_engine.sh missing: ") + tok).c_str());
-    }
-
     const std::string pyref = read_text_file(root / "engine/tests/nemochonk/nemochonk_pyref.py");
     NC_CHECK(!pyref.empty(), "nemochonk_pyref.py must exist");
     for (const auto& bad : forbidden) {
         NC_CHECK(!contains(pyref, bad), "nemochonk_pyref.py contains forbidden reference");
     }
 
-    std::printf("[PASS] test_cmake_and_spark\n");
+    std::printf("[PASS] test_cmake_targets\n");
     return 0;
 }
 
@@ -666,9 +438,7 @@ int main(int argc, char** argv) {
     const auto forbidden = build_forbidden_tokens();
 
     if (test_topology_and_abi() != 0) return 1;
-    if (test_metal_backend(root, forbidden) != 0) return 1;
-    if (test_sycl_backend(root, forbidden) != 0) return 1;
-    if (test_cmake_and_spark(root, forbidden) != 0) return 1;
+    if (test_cmake_targets(root, forbidden) != 0) return 1;
     if (test_fixtures_if_present(root) != 0) return 1;
 
     std::printf("ALL CHECKS PASSED in test_backend_shaders_and_targets\n");

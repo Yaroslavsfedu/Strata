@@ -114,14 +114,8 @@ constexpr int WLD = 80;                 // bytes per decoded weight row of a sta
 __host__ __device__ constexpr int tile_rows(int ww, int nt = THREADS) { return nt / 32 / ww * 16; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
-// Turing: 2 (its copies are plain loads, so depth buys nothing, and 4 does not fit its 64 KB of shared memory)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-constexpr int ASTAGES_DEV = 2;
-constexpr bool T75_DEV = true;    // the Q2_0 stage epilogue in native_kernel: fewer instructions, its sums in another order
-#else
-constexpr int ASTAGES_DEV = ASTAGES;
-constexpr bool T75_DEV = false;
-#endif
+constexpr int ASTAGES_DEV = ASTAGES;    // the device's staging depth (the Turing 2-stage variant is gone with the ranks this tree no longer builds)
+constexpr bool T75_DEV = false;         // the Turing Q2_0 stage epilogue: never taken on the cards this tree builds for
 constexpr int GU_ROWS_K = kMoeEmbd, D_ROWS_K = kMoeFF;   // K of gate/up (n_embd) and of down (n_ff): the compiled geometry's (2560 and 640 for Flash-Next)
 // The K-quant DOWNS of UD-Q4_K_XL / UD-IQ4_XS / UD-IQ3_XXS (a Q4_K or Q5_K gate/up with a Q5_K or Q6_K down) on the fused tensor-core kernels of this copy (STRATA_PF_FUSED_KQD, native_supported,
 // experts_native).  A K-quant down row is walked in 256-value super-blocks, so K of the down (n_ff) must be a multiple of 256: the q4_lite geometry (Qwen4-35B-A3B, n_ff 512).  Flash-Next's
@@ -362,7 +356,7 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
@@ -409,45 +403,8 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
                  : "memory");
 }
 
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing (STRATA_PF_FUSED_SM75): plain copies instead of cp.async (the same bytes; the barriers around them stay), and
-// the s8 MMAs as m8n8k16 - m16n8k32 is four (rows g / g + 8 by k 0-15 / 16-31), m16n8k16 two (rows g / g + 8), each
-// pair starting from MAGIC.  The int32 sums are exact in any order: the same d as the sm_80 instructions.
-__device__ __forceinline__ void cp16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
-__device__ __forceinline__ void cp_commit() {}
-__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
-template <int N> __device__ __forceinline__ void cp_wait() {}
-__device__ __forceinline__ void mma8_s8(int& c0, int& c1, uint32_t a, uint32_t b) {
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-        : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
-}
-__device__ __forceinline__ void mma8_s8_c(int& d0, int& d1, uint32_t a, uint32_t b, int c) {
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};\n"
-        : "=r"(d0), "=r"(d1) : "r"(a), "r"(b), "r"(c));
-}
-__device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    mma8_s8_c(d[0], d[1], a[0], b0, MAGIC);
-    mma8_s8(d[0], d[1], a[2], b1);
-    mma8_s8_c(d[2], d[3], a[1], b0, MAGIC);
-    mma8_s8(d[2], d[3], a[3], b1);
-}
-__device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
-    mma8_s8_c(d[0], d[1], a0, b0, MAGIC);
-    mma8_s8_c(d[2], d[3], a1, b0, MAGIC);
-}
-__device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
-// F16 (STRATA_PF_FUSED_F16) is sm_80+ only (dev_info stops before the NT = 256 setup on Turing): stubs so that its
-// native_kernel instantiations compile here
-__device__ __forceinline__ void mma16h(float (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __trap(); }
-__device__ __forceinline__ void i8x4_h2(uint32_t, __half2, uint32_t&, uint32_t&) { __trap(); }
-__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((unsigned) __cvta_generic_to_shared(p))
-                 : "memory");
-}
 #endif
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || defined(__HIPCC__)
+#if defined(__CUDA_ARCH__)
 #if defined(__HIPCC__)
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 #endif
@@ -3226,58 +3183,8 @@ const DevInfo& dev_info() {
     major = strata::cc_major_of(major);   // STRATA_EMULATE_CC counts (tests)
     minor = strata::cc_minor_of(minor);
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
-    // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
-    static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
-    if (major < 8 && !(major == 7 && minor == 5 && sm75)) return d;
+    if (major < 8) return d;   // the Turing (sm_75) kernel set went with the ranks this tree no longer builds
     int occ = 1 << 20;
-    if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
-        d.t75 = true;
-        d.ok = setup_one<T_Q2_0, true>(occ) && setup_one<T_Q2_0, false>(occ);
-        // the i-quant pairs (kT75Formats) on the same kernels, in a build that takes the Turing set (STRATA_PF_FUSED_SM75); STRATA_PF_FUSED_SM75_IQ=0 leaves them off (a diagnostic: the int8 dp4a kernels again)
-        static const bool iq_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_IQ"); return v != nullptr && v[0] == '0'; }();
-        if (d.ok && !iq_off) {
-            t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
-            t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
-            t75_setup<T_IQ4_NL, false>(d, occ);
-        }
-        // TUNE-0216: the K-quant pairs on Turing (UD-Q4_K_XL / UD-Q6_K_XL of Flash-Next, Qwen3.6's UD-Q4_K_XL through the Qwen3.6 copy), under the same switches as sm_80+ (a build
-        // without MMQ sets them before main: own_only_switches.hpp; a build with MMQ keeps them off unless asked).  Without these instances a Turing card ran those layers on the plain
-        // int8 dp4a kernels, 0.45-0.57 of MMQ's time at 8,192-26,000 tokens (RTX 2080 Ti, one layer).  Only the 128-row (WW 2) instance is set up (t75_ww takes it for every format
-        // outside kT75Formats), and only where it fits the card's 64 KB; each family has its own occupancy, as on sm_80+.  STRATA_PF_FUSED_SM75_KQ=0 leaves them off (a diagnostic:
-        // the int8 kernels again).
-        static const bool kq75_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_KQ"); return v != nullptr && v[0] == '0'; }();
-        if (d.ok && !kq75_off) {
-            const char* kqv = std::getenv("STRATA_PF_FUSED_KQ");
-            if (int o4 = 1 << 20; kqv != nullptr && kqv[0] == '1' && setup_ww<T_Q4_K, true, 2>(o4) && setup_ww<T_Q5_K, true, 2>(o4) && setup_ww<T_Q5_1, false, 2>(o4)) {
-                d.kq = true;
-                d.occ_kq = o4;
-                if constexpr (kKqDownGeo) {
-                    const char* kqdv = std::getenv("STRATA_PF_FUSED_KQD");
-                    const bool kqd_on = kqdv == nullptr || kqdv[0] != '0';
-                    if (int o5 = 1 << 20, o6 = 1 << 20; kqd_on && setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)) {
-                        d.kqd = true;
-                        d.occ_kqd5 = o5;
-                        d.occ_kqd6 = o6;
-                    }
-                }
-                if (int o5 = 1 << 20; setup_ww<T_Q8_0, false, 2>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
-            }
-            if (int o6 = 1 << 20; q8d_cuda_requested() && setup_ww<T_Q8_0, false, 2>(o6)) { d.q8d = true; d.occ_kq8 = o6; }
-            if (int o7 = 1 << 20, o8 = 1 << 20; q8gu_cuda_requested() && setup_ww<T_Q8_0, true, 2>(o7) && setup_ww<T_Q8_0, false, 2>(o8)) {
-                d.q8gu = true;
-                d.occ_q8gu = o7;
-                d.occ_kq8 = o8;
-            }
-            if (int o9 = 1 << 20, o10 = 1 << 20; q6k_cuda_requested() && setup_ww<T_Q6_K, true, 2>(o9) && setup_ww<T_Q8_0, false, 2>(o10)) {
-                d.q6k = true;
-                d.occ_q6k = o9;
-                d.occ_kq8 = o10;
-            }
-        }
-        d.occ = d.ok ? occ : 1;
-        cudaGetLastError();
-        return d;
-    }
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
            setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
            setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ);   // (Q2_0 gate/up: the Turing opt-in's, or below)

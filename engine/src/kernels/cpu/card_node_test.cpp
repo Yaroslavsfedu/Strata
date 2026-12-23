@@ -241,14 +241,11 @@ static void readers() {
         write(t / "physical_package_id", std::to_string((c / 2) % 2) + "\n");
         write(t / "core_id", std::to_string(c % 2) + "\n");
     }
-#if !defined(_WIN32)
     // (a PCI address has colons, which no Windows file name may have: create_directories throws there.  The engine reads sysfs on Linux only.)
     write(root / "bus/pci/devices/0000:e1:00.0/numa_node", "1\n");
     write(root / "bus/pci/devices/0000:21:00.0/numa_node", "-1\n");
     write(root / "bus/pci/devices/0000:22:00.0/numa_node", "junk\n");
-#endif
 
-#if defined(__linux__)
     const auto nodes = cpu::card_node_node_cpus(root.string());
     expect(nodes.size() == 2, "fake sysfs: 2 nodes with CPUs (memory-only node2 and nodeX left out)");
     expect(nodes.count(0) && nodes.at(0) == std::vector<int>({0, 1, 4, 5}), "fake sysfs: node 0's CPUs");
@@ -257,13 +254,10 @@ static void readers() {
     expect(desc.size() == 4 && desc[0].node == 0 && desc[1].node == 1 && desc[2].node == 1 && desc[3].node == -1, "describe: nodes");
     expect(desc[1].pkg == 1 && desc[1].core == 1 && desc[3].pkg == -1 && desc[3].core == -1, "describe: package and core, missing CPU -1");
     expect(cpu::card_node_node_cpus((root / "nothing").string()).empty(), "no node folder: no nodes");
-#endif
-#if !defined(_WIN32)
     expect(cpu::card_node_pci_node(root.string(), "0000:e1:00.0") == 1, "pci numa_node 1");
     expect(cpu::card_node_pci_node(root.string(), "0000:21:00.0") == -1, "pci numa_node -1");
     expect(cpu::card_node_pci_node(root.string(), "0000:22:00.0") == -1, "pci numa_node junk: -1");
     expect(cpu::card_node_pci_node(root.string(), "0000:99:00.0") == -1, "pci device missing: -1");
-#endif
     expect(cpu::card_node_free_bytes(root.string(), 1) == 112233ll * 1024, "node 1 MemFree");
     expect(cpu::card_node_free_bytes(root.string(), 0) == -1, "node 0 without MemFree: -1");
     expect(cpu::card_node_free_bytes(root.string(), 5) == -1, "node 5 missing: -1");
@@ -289,7 +283,6 @@ static void readers() {
     expect(!cpu::card_node_switch_off(nullptr), "switch unset: not off");
 }
 
-#if defined(__linux__)
 // restrict_process_cpus on this process: a second thread exists before the call and must be restricted too
 static void restriction() {
     const std::vector<int> mine = cpu::card_node_thread_cpus();
@@ -327,14 +320,11 @@ static void restriction() {
     expect(cpu::restrict_process_cpus(none, refused2) == 0 && cpu::card_node_thread_cpus() == half,
            "restriction: no common CPU keeps the mask");
 }
-#endif
 
 int main() {
     decisions();
     readers();
-#if defined(__linux__)
     restriction();
-#endif
     if (g_fail != 0) {
         std::fprintf(stderr, "card_node_test: %d check(s) FAILED\n", g_fail);
         return 1;

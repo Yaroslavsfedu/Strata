@@ -40,19 +40,13 @@ static int grouped_device_sm(int dev) {
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
-#else
-    r = 0;  // the grouped path is gated off below sm_80 by the arch table
-#endif
     return r;
 }
 __device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
 }
 // the 8 weights of one chunk (lane's share of a superblock), scaled
 __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {

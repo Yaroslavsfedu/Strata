@@ -144,7 +144,7 @@ constexpr int kBwGdnRpg = S / kBwGdnRg;      // 32 rows/thread
 constexpr int kBwGdnCols = 8;                // 16 column-blocks per 128-col head -> 512 CTAs for h_v=32
 
 __device__ __forceinline__ void bw_gdn_cp16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::
                  "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem_dst))), "l"(gmem_src) : "memory");
 #else
@@ -152,13 +152,13 @@ __device__ __forceinline__ void bw_gdn_cp16(void* smem_dst, const void* gmem_src
 #endif
 }
 __device__ __forceinline__ void bw_gdn_cp_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 template <int W>
 __device__ __forceinline__ void bw_gdn_cp_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.wait_group %0;\n" :: "n"(W) : "memory");
 #endif
 }

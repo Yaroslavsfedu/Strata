@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
 }
 
 __device__ __forceinline__ void mqa_mma_bf16(float* x, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -316,7 +316,7 @@ __global__ void __launch_bounds__(128, 2) k_dsa_indexer_scores_fast(
     const __nv_bfloat16* __restrict__ idx_k_cache,
     float* __restrict__ scores,
     int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int KSTR = 136;  // 128 + 8 bf16 padding -> bank-conflict-free uint32 loads
     const int j0 = blockIdx.x * 64;
     const int t0 = blockIdx.y * 64;
@@ -438,7 +438,7 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
     const int32_t* __restrict__ idx,
     int top, __nv_bfloat16* __restrict__ o,
     int pos, int H, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int STRIDE = 264;
     __shared__ __align__(16) __nv_bfloat16 sm_k[16][STRIDE];
     __shared__ __align__(16) __nv_bfloat16 sm_v[16][STRIDE];

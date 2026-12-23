@@ -82,11 +82,7 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
 #define STRATA_VHEAD_SM80 1
-#else
-#define STRATA_VHEAD_SM80 0
-#endif
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);

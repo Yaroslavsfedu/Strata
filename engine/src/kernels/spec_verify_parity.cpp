@@ -407,7 +407,6 @@ int main(int argc, char** argv) {
         if (fast_bad != 0) return 1;
     }
 
-#if !defined(STRATA_USE_HIP)
     // ---- Greedy fused select+prob+cond parity (mtp_greedy_select_prob_cond vs CPU exact reference)
     {
         constexpr int64_t kRStride = 8192;
@@ -501,7 +500,6 @@ int main(int argc, char** argv) {
         cudaFreeHost(h_mout); cudaFreeHost(h_mprob);
         if (g_bad != 0) return 1;
     }
-#endif
 
 #if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     // ---- CUDA 12.4+ direct-capture conditional graph + fused step-end + multi-slot isolation + T=0<->T>0 test

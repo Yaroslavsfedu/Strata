@@ -3038,7 +3038,7 @@ __global__ void __launch_bounds__(256) k_ink_moe_sk_tc(
     const InkQ8_1_G64* __restrict__ act_sk,   // GU: [M, 36]; DN: [P, 18]
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out_buf) {            // GU: h_f32 [P, 1152]; DN: y_pair [P, 2304]
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kWR      = 128;
     constexpr int ROWS_N   = GU ? (2 * kInkInter) : kInkHidden;  // 2304
     constexpr int NFB      = ROWS_N / kWR;                       // 18 blocks of 128 rows
@@ -3177,7 +3177,7 @@ __global__ void __launch_bounds__(256) k_ink_moe_sf4_mx8_fp16tc(
     const float* __restrict__ act_f32,        // GU: x_f32 [M, 2304]; DN: h_f32 [P, 1152]
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out_buf) {            // GU: h_f32 [P, 1152]; DN: y_pair [P, 2304]
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kWR    = 128;
     constexpr int TR     = 16;
     constexpr int K      = GU ? kInkHidden : kInkInter;       // 2304 or 1152
@@ -3450,7 +3450,7 @@ __global__ void __launch_bounds__(256) k_ink_moe_fp16tc_v2(
     const float* __restrict__ act_f32,        // GU: x_f32 [M, 2304]; DN: h_f32 [P, 1152]
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out_buf) {            // GU: h_f32 [P, 1152]; DN: y_pair [P, 2304]
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr bool SF4   = (FMTV == FMT_SF4);
     constexpr int kWR    = 128;
     constexpr int TR     = 16;

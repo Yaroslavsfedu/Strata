@@ -10,7 +10,6 @@
 // Uses Strata's Q81Block (half2 ds; int8_t qs[32]) and STRATA_DP4A — zero third-party types or grids.
 #pragma once
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 #include "strata/kernels/dp4a.hpp"
 #include <cuda_fp16.h>
@@ -34,7 +33,6 @@ __device__ __forceinline__ float i2f_magic(int32_t v) {
 __device__ __forceinline__ void mma_s8_m16n8k32_magic(float (&f)[4],
                                                       uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                       uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     int32_t d0 = 0x4B400000, d1 = 0x4B400000, d2 = 0x4B400000, d3 = 0x4B400000;
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -45,10 +43,6 @@ __device__ __forceinline__ void mma_s8_m16n8k32_magic(float (&f)[4],
     f[1] = __int_as_float(d1) - 12582912.0f;
     f[2] = __int_as_float(d2) - 12582912.0f;
     f[3] = __int_as_float(d3) - 12582912.0f;
-#else
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
-    f[0] = f[1] = f[2] = f[3] = 0.0f;
-#endif
 }
 
 // Cleanroom 4-token x 32-elem Q8_0 dot product using STRATA_DP4A + zero-I2F magic conversion.
@@ -76,7 +70,7 @@ k_ampere_i8_q80_gemm(const uint8_t* __restrict__ w_q80,
                      const Q81Block* __restrict__ x_q81,
                      float* __restrict__ y_f32,
                      int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     constexpr int kM = 64;
     constexpr int kN = 32;
     constexpr int kLd = 48;  // 32 int8 + 16B bank-conflict pad
@@ -188,4 +182,3 @@ k_ampere_i8_q80_gemm(const uint8_t* __restrict__ w_q80,
 
 }  // namespace strata::kernels::ampere_i8
 
-#endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

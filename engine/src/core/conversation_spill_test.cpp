@@ -228,7 +228,6 @@ int main() {
         check(fs::exists(a.file_for(7)), "the first engine's live folder and file stay");
         check(fs::exists(root / "keepme" / "conv-1.session") && fs::exists(root / "notes.txt"), "nothing else under the root is touched");
         check(a.dir() != b2.dir() && a.file_for(7) != b2.file_for(7), "each engine writes its own files");
-#if !defined(_WIN32)
         const fs::path outside = fs::temp_directory_path() / ("strata-spill-outside-" + std::to_string(std::random_device{}()));
         fs::create_directories(outside);
         touch(outside / "keep.txt");
@@ -236,7 +235,6 @@ int main() {
         check(!ec && SpillNamespace::clean_dead(root) == 0 && fs::exists(outside / "keep.txt"), "a link named like a folder is never followed");
         fs::remove(root / "4244-0123456789abcdef", ec);
         fs::remove_all(outside, ec);
-#endif
         const fs::path adir = a.dir();
         a.close();
         check(!fs::exists(adir) && fs::exists(b2.dir()), "an orderly end removes its own folder only");

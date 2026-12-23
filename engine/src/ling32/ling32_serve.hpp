@@ -84,9 +84,6 @@ struct ServeCfg {
 
 namespace serve_detail {
 
-#ifndef _MSC_VER
-inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-#endif
 inline FILE* g_out = nullptr;   // the protocol stream (a dup of the original stdout: every other printf of the process is moved to stderr in serve mode)
 inline void proto(const char* fmt, ...) {
     char buf[1024];

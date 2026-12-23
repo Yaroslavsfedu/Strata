@@ -89,7 +89,7 @@ inline bool is_beneficial_for_qtype(int qtype) noexcept {
 
 namespace detail {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 #define GLIMMER_BPHEAD_SM80 1
 #else
 #define GLIMMER_BPHEAD_SM80 0
@@ -129,7 +129,7 @@ __device__ __forceinline__ float neg_inf_f32() {
 }
 
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     return c +

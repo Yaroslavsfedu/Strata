@@ -62,7 +62,7 @@ constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- small helpers
 __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;   // sm_60 and the host pass: four signed byte products in plain integer arithmetic (no asm)
@@ -443,11 +443,7 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
             if (!slab) continue;
             if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of k_act
                 if (tid == 0) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 || defined(STRATA_USE_HIP)
                     while (ld_volatile_int(&ctr[2 + p]) < u1) __nanosleep(64);
-#else
-                    while (ld_volatile_int(&ctr[2 + p]) < u1) {}   // __nanosleep is sm_70+ (Pascal: plain spin on the volatile counter)
-#endif
                     __threadfence();
                 }
                 __syncthreads();
@@ -1046,9 +1042,6 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                             const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;   // no tensor cores below Volta: the host never launches this there
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
@@ -1059,7 +1052,6 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
     if (!slab) return;
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
     tc_body<C, DN, MODE, TN, L>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
-#endif
 }
 
 // dense GEMM: out[t][r] = W_row(r) . x[t] for tokens t < N (x pre-split like the experts' activations), tile (row block blockIdx.x, token tile blockIdx.y, K slice blockIdx.z of nz): the slice's
@@ -1067,14 +1059,10 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
 template <int C, int MODE, int TN, int L = 0>
 __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                                   const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int nsb = K >> 8, per = nsb / gridDim.z;
     const int tok0 = blockIdx.y * TN;
     tc_body<C, true, MODE, TN, L>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
-#endif
 }
 #include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
@@ -1537,9 +1525,6 @@ namespace {
 template <int MODE, int TN>
 __global__ void __launch_bounds__(128) k_tc_dense_p(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl,
                                                     const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;
-#else
     constexpr int NQ = TN / 16;
     extern __shared__ __align__(128) uint8_t smem[];
     __half* Ws = reinterpret_cast<__half*>(smem);
@@ -1664,7 +1649,6 @@ __global__ void __launch_bounds__(128) k_tc_dense_p(const int8_t* __restrict__ q
         const int c = i / kTcM, r = i % kTcM;
         if (c < nt && row0 + r < rows) out_z[static_cast<size_t>(tok0 + c) * out_stride + row0 + r] = Cb[c * kTcCl + r];
     }
-#endif
 }
 
 template <int MODE, int TN>

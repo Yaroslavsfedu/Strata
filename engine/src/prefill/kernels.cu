@@ -471,11 +471,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
 // Built on CUDA and on HIP; the HIP launches are R9700-only (STRATA_R9700_Q4=1 on gfx1201), with DM16 and BF16 R16 support.
 template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16 = false, bool R16 = false>
-#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
-__global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
-#else
 __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
-#endif
     float* __restrict__ R,
     const float* __restrict__ bo,
     const void* __restrict__ dm_ptr,
@@ -767,7 +763,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 // Schedule tuned on RTX 5090 sm_120 (1,200 NVRTC trials): L2 prefetch next stream, L2::256B loads, .wt R stores,
 // zero SMEM xs staging (register-only ss), STACK:0.
 __device__ __forceinline__ uint2 r16_ld_u2_nc256(const uint2* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     uint2 r;
     asm volatile("ld.global.L2::256B.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p) : "memory");
     return r;
@@ -776,7 +772,7 @@ __device__ __forceinline__ uint2 r16_ld_u2_nc256(const uint2* p) {
 #endif
 }
 __device__ __forceinline__ void r16_st_u2_wt(uint2* p, uint2 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
 #else
     *p = v;
@@ -891,11 +887,7 @@ __device__ __forceinline__ void gr_mxfp8_amax_ue8m0(float amax, uint8_t& ue8m0, 
     }
 }
 template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16, bool XN_FP8 = false>
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-__global__ void __launch_bounds__(256) gr_write_norm_rs_r16_tok_kernel(
-#else
 __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r16_tok_kernel(
-#endif
     uint16_t* __restrict__ R16,
     const float* __restrict__ bo,
     const void* __restrict__ dm_ptr,
@@ -1014,7 +1006,7 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
 
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
         if (c + 1 < HC) {
             const uint2* rn = reinterpret_cast<const uint2*>(R16 + (t * HC + c + 1) * N);
 #pragma unroll
@@ -1559,59 +1551,6 @@ constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
 // v100/gdn-chunk: Volta-only (sm_70), inside the experimental build.  Main's recurrence kernels above are
 // untouched for every other architecture; the chain-split is dispatched only when the device is cc 7.0.
-#if defined(STRATA_EXPERIMENTAL_SM60)
-// v100/gdn-chunk: the same recurrence with WARP-LOCAL reductions - no __syncthreads at all.  gdn_rec_cols_*'
-// per-token shape is two cross-warp reductions (k^T W and q^T W) behind two barriers each (six barriers per
-// token in the pipelined kernel); here a warp owns 8 columns and the 4 row-groups are lanes within the warp,
-// so the reductions are __shfl's.  The arithmetic is the same expressions in the same order - the four
-// row-group partials still sum as ((p0+p1)+p2)+p3 - so this kernel is BIT-EXACT against gdn_rec_cols_pipe
-// (the parity test asserts it).  The state has the same (S, h_v, S) layout and the same j-fastest column.
-__global__ void __launch_bounds__(S) gdn_rec_cols_warp_kernel(float* __restrict__ state, const float* __restrict__ h,
-                                                             const float* __restrict__ gate,
-                                                             const float* __restrict__ beta,
-                                                             float* __restrict__ oc_out, int64_t T) {
-    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
-    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;   // warp w: columns w*8..w*8+7
-    const int col = cb * CB + w * 8 + (l & 7);              // lane: column within the warp's 8
-    const int rg = l >> 3;                                  // lane group: 4 row-groups of 32 rows
-    const int qh = head % HK;
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
-    const size_t rs = (size_t) HV * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
-    const unsigned full = 0xffffffffu;
-    for (int64_t t = 0; t < T; ++t) {
-        const float* ht = h + t * C;
-        const float* krow = ht + HK * S + qh * S + rg * RPG;
-        const float* qrow = ht + qh * S + rg * RPG;
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], krow[r], kv);
-        // ((p0 + p1) + p2) + p3 over the row-groups, exactly as red[0]+red[1]+red[2]+red[3]
-        float p0 = __shfl_sync(full, kv, (l & 7));
-        float p1 = __shfl_sync(full, kv, (l & 7) + 8);
-        float p2 = __shfl_sync(full, kv, (l & 7) + 16);
-        float p3 = __shfl_sync(full, kv, (l & 7) + 24);
-        const float kv_col = ((p0 + p1) + p2) + p3;
-        const float g = __expf(gate[t * HV + head]);
-        const float delta = (ht[2 * HK * S + head * S + col] - g * kv_col) * beta[t * HV + head];
-        float o = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], krow[r] * delta);
-            o = fmaf(s[r], qrow[r], o);
-        }
-        float q0 = __shfl_sync(full, o, (l & 7));
-        float q1 = __shfl_sync(full, o, (l & 7) + 8);
-        float q2 = __shfl_sync(full, o, (l & 7) + 16);
-        float q3 = __shfl_sync(full, o, (l & 7) + 24);
-        oc_out[t * HV * S + head * S + col] = (((q0 + q1) + q2) + q3) * rsqrtf((float) S);
-    }
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
-}
-#endif
 __global__ void __launch_bounds__(S * RG) gdn_rec_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                          const float* __restrict__ gate,
                                                          const float* __restrict__ beta, const float* __restrict__ z,
@@ -1777,65 +1716,6 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
 // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
 // layout untouched.  FP32-level, NOT bit-exact - the four partial sums group the 32 products differently -
 // so it is opt-in by measured benefit (STRATA_GDN_REC_WARP=2; gdn_chunk_parity bounds the error).
-#if defined(STRATA_EXPERIMENTAL_SM60)
-__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* __restrict__ state,
-                                                                        const float* __restrict__ h,
-                                                                        const float* __restrict__ gate,
-                                                                        const float* __restrict__ beta,
-                                                                        float* __restrict__ oc_out, int64_t T) {
-    constexpr int NT = CB * RG, LPT = S / NT;
-    __shared__ float sk[S], sq[S], red[RG][CB];
-    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
-    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
-    const int qh = head % HK;
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
-    const size_t rs = (size_t) HV * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
-    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
-    auto fetch = [&](int64_t t) {
-        const float* ht = h + t * C;
-#pragma unroll
-        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
-        nv = ht[2 * HK * S + head * S + col];
-        ng = gate[t * HV + head];
-        nb = beta[t * HV + head];
-    };
-    if (T > 0) fetch(0);
-    for (int64_t t = 0; t < T; ++t) {
-        float cq[LPT], ck[LPT];
-#pragma unroll
-        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
-        const float cv = nv, cg = ng, cbt = nb;
-        __syncthreads();
-#pragma unroll
-        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
-        __syncthreads();
-        if (t + 1 < T) fetch(t + 1);
-        const float g = __expf(cg);
-        float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv[r & 3] = fmaf(s[r], sk[rg * RPG + r], kv[r & 3]);
-        red[rg][c] = (kv[0] + kv[1]) + (kv[2] + kv[3]);
-        __syncthreads();
-        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
-        const float delta = (cv - g * kv_col) * cbt;
-        float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o[r & 3] = fmaf(s[r], sq[rg * RPG + r], o[r & 3]);
-        }
-        __syncthreads();
-        red[rg][c] = (o[0] + o[1]) + (o[2] + o[3]);
-        __syncthreads();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
-    }
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
-}
-#endif
 
 // The recurrence with one thread for the three value heads that share a key head (head % HK): column c of heads
 // qh, qh + 16 and qh + 32, row group rg.  gdn_rec_cols_pipe_kernel spends its time in shared memory, not in
@@ -1848,11 +1728,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
 // before the writes after it.  64 blocks instead of 192.  Per value head and column the same arithmetic in the same
 // order: the same bits (src/prefill/gdn_rec_parity.cu checks them and times the variants: 1.41x on a 4080 Super).
 // sm_80+ cards that hold its 64 blocks at once (gdn_keyhead_ok); STRATA_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define STRATA_GDN_CP_ASYNC 0   // Turing builds: plain copies (never launched there, see gdn_keyhead_ok)
-#else
 #define STRATA_GDN_CP_ASYNC 1
-#endif
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
 #if STRATA_GDN_CP_ASYNC
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
@@ -4107,9 +3983,6 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     // square) is another rounding than the sum of two rounded squares; hip_qsa_nr_parity found it on gfx1151, and __fmul_rn
     // does not stop it: it compiles to the same v_fmac).
     float ss = x * x;
-#if defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("" : "+v"(ss));
-#endif
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
     if (tid < dim) sv[tid] = sc * x * w[tid];
     pf_lds_barrier();
@@ -4255,7 +4128,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
                                                               int64_t T) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     if constexpr (SWZ == 0 || __CUDA_ARCH__ == 860) {
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
@@ -5152,46 +5025,6 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
     (void) variant;   // the quad recurrence kernels are AMD-only
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    // v100/gdn-chunk: the chunked recurrence (src/prefill/gdn_chunk.cu) on Volta, where the token chain is the
-    // cost.  STRATA_GDN_CHUNK=0 forces the recurrence, =1 forces the chunked path (the parity test's A/B switch);
-    // unset: cc == 7.0 only, every other architecture keeps the recurrence bit-for-bit as before.  Read per call
-    // on purpose - cheap next to the work, and the tests flip it between two launches.
-    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
-    const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
-    static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
-    const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 : false);
-    // v100/gdn-chunk: the sync-free warp-reduction recurrence (bit-exact vs gdn_rec_cols_pipe) is the
-    // measured-fast path on Volta; the chunked recurrence is opt-in (STRATA_GDN_CHUNK=1/2) - correct and
-    // measured, but slower than this on the V100 (bench/gdn_chunk_bench).  STRATA_GDN_REC_WARP=0 restores
-    // the old pipelined kernel bit-for-bit.
-    // STRATA_GDN_REC_WARP (Volta only, opt-in): unset or 0 -> the pipelined kernel (the default; the chain split changes the
-    // summation order, so it is not the default without a V100 check here), 2 -> the chain-split kernel (measured +6..9%, FP32-level), the
-    // old pipelined kernel bit-for-bit is 0, 1 -> the sync-free bit-exact control.
-    const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
-    const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
-    const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
-    if (chunked && T >= 64) {
-        // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
-        const int64_t T64 = T - T % 64;
-        gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream);
-        if (T > T64)
-            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
-                state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
-        if (with_out)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
-    } else if (warp_rec) {
-        // =2: the 4-accumulator chain split on the pipelined structure (FP32-level, not bit-exact);
-        // =1: the sync-free bit-exact warp reduction (measured slower - kept as the bitwise control)
-        if (warp_env == 2)
-            gdn_rec_cols_pipe_fast_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta,
-                                                                                                y, T);
-        else
-            gdn_rec_cols_warp_kernel<<<HV * NCB, S, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
-        if (with_out)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
-    } else
-#endif
     if ((serial && with_out) || T <= 0 || variant == 2) {   // the fused kernel needs z/gamma: only with the output
         gdn_rec_kernel<<<HV, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16);
     } else {

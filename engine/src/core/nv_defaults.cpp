@@ -26,35 +26,14 @@ bool off(const char* name) {
 constexpr bool is_hip_build() {
     return false;
 }
-
-bool icontains(const char* hay, const char* needle) {
-    if (hay == nullptr || needle == nullptr || needle[0] == '\0') return false;
-    for (const char* p = hay; *p; ++p) {
-        size_t i = 0;
-        for (; needle[i] && p[i]; ++i) {
-            char a = p[i], b = needle[i];
-            if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
-            if (a != b) break;
-        }
-        if (needle[i] == '\0') return true;
-    }
-    return false;
-}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int cc = strata::cc_of(major, minor);
     if (vram_bytes == 0) return false;
     if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
-    if (cc == 86 || cc == 89) return vram_bytes <= kAdaptFetchLowVramBytes;
+    if (cc == 86) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
-}
-
-bool sm75_tensor_core_card(const char* name) {
-    // Allowlist only: an unknown sm_75 name keeps the pre-0.2.34 path rather than take a table measured on RTX 20.
-    return icontains(name, "RTX 20") || icontains(name, "TITAN RTX") || icontains(name, "Quadro RTX") ||
-           icontains(name, "Tesla T");
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor) {
@@ -66,52 +45,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
-    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0, true, 0);
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0, 0);
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version) {
-    return nv_default_env(major, minor, defaults026, main_vram_bytes, cudart_version, true, 0);
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, cudart_version, 0);
 }
 
-std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, int main_sm_count) {
     std::vector<std::pair<std::string, std::string>> t;
     constexpr uint64_t kVheadMinVramBytes = 22ull << 30;
     const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
-    if (ac == NvArchClass::AmpereDc) {
-        // Ampere datacenter (NVIDIA A100 / A30 / CMP 170HX, sm_80).
-        if (off("STRATA_SM80_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_ATTN_DAILY", "1"},
-            {"STRATA_GR_UP75", "1"},
-            {"STRATA_GU_SWIGLU", "1"},
-            {"STRATA_QSA_ROWS", "1"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PF_GEMM_W8A8", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-        };
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_QFUSE", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-        }
-#endif
-        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (ac == NvArchClass::Ampere) {
+    if (ac == NvArchClass::Ampere) {
         if (off("STRATA_SM86_PERF")) return t;
         t = {
             {"STRATA_ADAPT_LAG", "2"},
@@ -164,105 +109,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #else  // not STRATA_RTX30_CUDA: the base text
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
 #endif  // STRATA_RTX30_CUDA
-    } else if (ac == NvArchClass::Ada) {
-        // RTX 40 / Ada Lovelace (sm_89: RTX 4090 / 4080 / 4070 / 4060 / L40S / RTX 6000 Ada).
-        if (off("STRATA_SM89_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_ATTN_DAILY", "1"},
-            {"STRATA_GR_UP75", "1"},
-            {"STRATA_GU_SWIGLU", "1"},
-            {"STRATA_QSA_ROWS", "1"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
-            {"STRATA_KQP_CUDA", "1"},
-            {"STRATA_KQP_CUDA_FAST", "1"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PF_GEMM_W8A8", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-            {"STRATA_AD102_QSA", "1"},
-            {"STRATA_AD102_OPT", "1"},
-            {"STRATA_NV8211", "1"},
-        };
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_QFUSE", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-        }
-#endif
-        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-        else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (ac == NvArchClass::Hopper) {
-        // Hopper datacenter (NVIDIA H100 / H200 / GH200, sm_90).
-        if (off("STRATA_SM90_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_QFUSE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PF_GEMM_W8A8", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-        };
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_Q4_D_PDL", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-        }
-#endif
-        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (ac == NvArchClass::BwDc) {
-        // Datacenter Blackwell (NVIDIA B200 / B300 / GB200, sm_100 / sm_103).
-        if (off("STRATA_SM100_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_QFUSE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PF_GEMM_W8A8", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-        };
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_Q4_D_PDL", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-        }
-#endif
-        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) {
         // RTX 50 / PRO Blackwell (sm_120): strict separation between BW_BIG (>= 160 SMs: 5090 / PRO 6000)
         // and BW_SMALL (< 160 SMs: 5080 / 5070 Ti / 5070 / 5060 Ti / PRO 5000).
@@ -325,141 +171,27 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (ac == NvArchClass::Turing) {
-        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75).
-        if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_BF16_TC", "1"},
-            {"STRATA_SELECT_SIMT", "1"},
-            {"STRATA_PA_V2T", "1"},
-            {"STRATA_DQ_FAST", "1"},
-            {"STRATA_Q8_V70", "1"},
-            {"STRATA_HMMA_GROUPED", "1"},
-        };
-    } else if (ac == NvArchClass::Volta) {
-        // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).
-        if (off("STRATA_SM70_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_ADAPT_OVERLAP", "1"},
-            {"STRATA_SM70_TABLE", "1"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            {"STRATA_TSUM", "1"},
-            {"STRATA_SMALL_UNR", "3"},
-            {"STRATA_GR_NORM_FAST", "1"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_ARGMAX_ROWS_SM70", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_GDN_SPLIT", "1"},
-            {"STRATA_SH_STREAM", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_NO_MMVQ_ROWS2", "1"},
-            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
-            {"STRATA_GR_Q8_DOWN_MODE", "2"},
-            {"STRATA_GR_Q8_UP_COLS", "16"},
-            {"STRATA_GR_Q8_UP_MODE", "2"},
-            {"STRATA_SCORES_HALVE", "1"},
-            {"STRATA_SCORES_THREAD", "1"},
-            {"STRATA_TOPK_SAMPLE", "1"},
-            {"STRATA_SELECT_LONG", "1"},
-            {"STRATA_DQ_FAST", "1"},
-            {"STRATA_HMMA_GROUPED", "1"},
-        };
-    } else if (ac == NvArchClass::PascalGp100) {
-        if (off("STRATA_SM60_PERF")) return t;
-        t = {
-            {"STRATA_ADAPT_NOWAIT", "1"},
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_FUSE_WAIT", "2"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            {"STRATA_FUSE_DECODE", "1"},
-            {"STRATA_GR_UP75", "1"},
-        };
-        if (!defaults026) {
-            t.push_back({"STRATA_Q8_SM60_EXACT", "1"});
-            t.push_back({"STRATA_PASCAL_DP4A", "1"});
-        }
-    } else if (ac == NvArchClass::PascalGp102) {
-        // Pascal GP102/GP104/GP106 (Tesla P40 / GTX 1080 Ti / 1070 / 1060, sm_61 with hardware __dp4a).
-        if (off("STRATA_SM61_PERF") || off("STRATA_SM60_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            {"STRATA_GR_UP75", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PASCAL_DP4A", "1"},
-            {"STRATA_DQ_FAST", "1"},
-        };
-    } else if (ac == NvArchClass::Gb10) {
-        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121).
-        if (off("STRATA_SM121_PERF") || defaults026) return t;
-        t = {
-            {"STRATA_PF_FUSED", "1"},
-            {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_SPEC_COST", "1"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_QFUSE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-            {"STRATA_Q6_PACKED", "1"},
-            {"STRATA_Q45_PACKED", "1"},
-        };
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_Q4_D_PDL", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-        }
-#endif
-        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-        else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, int main_sm_count) {
     const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
     std::vector<std::string> set;
-    bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
+    bool fetch_set = false;
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
-        if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
     }
     adapt_fetch_default_flag() = fetch_set;
-    gdn_split_default_flag() = split_set;
     if (!set.empty()) {
         const char* arch_label = nv_arch_class_name(ac);
-        const char* perf_env   = ac == NvArchClass::AmpereDc ? "STRATA_SM80_PERF"
-                               : ac == NvArchClass::Ampere ? "STRATA_SM86_PERF"
-                               : ac == NvArchClass::Ada ? "STRATA_SM89_PERF"
-                               : ac == NvArchClass::Hopper ? "STRATA_SM90_PERF"
-                               : ac == NvArchClass::BwDc ? "STRATA_SM100_PERF"
-                               : ac == NvArchClass::Gb10 ? "STRATA_SM121_PERF"
-                               : (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) ? "STRATA_SM120_PERF"
-                               : ac == NvArchClass::Turing ? "STRATA_SM75_PERF"
-                               : ac == NvArchClass::Volta ? "STRATA_SM70_PERF"
-                               : ac == NvArchClass::PascalGp102 ? "STRATA_SM61_PERF"
-                               : "STRATA_SM60_PERF";
-        const bool has_026     = ac != NvArchClass::Ampere && ac != NvArchClass::PascalGp100;
-        const bool non_exact   = ac == NvArchClass::BwDc || ac == NvArchClass::Gb10 || ac == NvArchClass::Turing ||
-                                 ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall || ac == NvArchClass::Ada ||
-                                 ac == NvArchClass::Ampere || fetch_set;
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     arch_label, set.size(), non_exact ? "" : "exact ",
+        const char* perf_env   = ac == NvArchClass::Ampere ? "STRATA_SM86_PERF" : "STRATA_SM120_PERF";
+        const bool has_026     = ac != NvArchClass::Ampere;
+        std::fprintf(stderr, "strata: %s: %zu speed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
+                     arch_label, set.size(),
                      perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);

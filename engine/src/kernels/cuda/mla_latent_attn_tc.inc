@@ -65,7 +65,7 @@ template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, C
 // tiles stay in registers, every B fragment feeds two mma.  A row's arithmetic does not depend on MT (the mma rows and the order of the K-slice partial sums are the same).
 template <int CT, bool SPLIT, int MT = 1>
 __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__)
     constexpr bool F16C = (CT == 1) || (CT == 2 && !SPLIT);   // the key tile is fp16 in shared memory (an fp16 cache as loaded, or Q8_0 dequantised once into one plane)
     constexpr int RO = 16 * MT;                               // rows of the block
     using E = typename CsType<F16C>::type;

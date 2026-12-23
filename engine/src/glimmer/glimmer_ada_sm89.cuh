@@ -73,11 +73,7 @@ inline bool current_device_is_ada() noexcept {
 
 namespace detail {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
-#define GLIMMER_ADA_DEV 1
-#else
 #define GLIMMER_ADA_DEV 0
-#endif
 
 // ============================================================================
 // 1. Cleanroom Single-Table Scaled E2M1x16 -> BF16x2 Unpack for Ada sm_89

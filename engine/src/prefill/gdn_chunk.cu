@@ -514,7 +514,7 @@ int gdn_chunk_cc_of(int dev) {
             cudaGetLastError();
             return 0;
         }
-        cc[dev] = strata::cc_of(p.major, p.minor, strata::volta_forever_active());
+        cc[dev] = strata::cc_of(p.major, p.minor);
     }
     return cc[dev];
 }
@@ -531,11 +531,7 @@ int gdn_chunk_cc() {
 }  // namespace
 
 bool gdn_chunk_available() {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
     return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
-#else
-    return gdn_chunk_cc() == 70;
-#endif
 }
 
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,

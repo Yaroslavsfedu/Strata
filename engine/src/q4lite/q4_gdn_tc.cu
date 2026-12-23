@@ -27,11 +27,7 @@ static_assert(GCH == 32, "a lane per token of the chunk");
 #define Q4_GDN_VH(qh, j) ((qh) * VPK + (j))   // Qwen4 (HF order): the value heads of key head qh are qh * VPK .. qh * VPK + VPK - 1
 #define Q4_GDN_QH(vh) ((vh) / VPK)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define STRATA_GDN_CP_ASYNC 0
-#else
 #define STRATA_GDN_CP_ASYNC 1
-#endif
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
 #if STRATA_GDN_CP_ASYNC
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));

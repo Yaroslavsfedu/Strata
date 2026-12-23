@@ -2261,33 +2261,8 @@ inline bool wmma_down_type(int dt, int64_t k_ff) {
 // STRATA_PREFILL_MMQ keeps its old meaning.  The rule: gp100_prompt_default.hpp (gp100_prompt_default_test);
 // kGp100Default there is the one line that turns it on.
 bool gp100_fp16_default(const char* env) {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
     (void) env;
     return false;
-#else
-    if (!kGp100Default || env != nullptr) return false;
-    static const bool on = [] {
-        Gp100PromptInputs in;
-        in.mmq_ws = ws::mode() != 0;
-        in.nibble = strata::core::nibble::config().on;
-        in.peer_device = peer_device_requested().load();
-        in.all_cc60 = true;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) { cudaGetLastError(); in.all_cc60 = false; }
-        for (int d = 0; in.all_cc60 && d < n; ++d) {
-            int major = 0, minor = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-                cudaGetLastError();
-                in.all_cc60 = false;
-            } else if (major != 6 || minor != 0) {
-                in.all_cc60 = false;
-            }
-        }
-        return gp100_fp16_rule(in);
-    }();
-    return on;
-#endif
 }
 const MmqPlan& mmq_plan() {
     // Fused coverage depends on the current device; one process-wide plan can otherwise let the first stage
@@ -6584,8 +6559,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
-                        // STRATA_SELECT_OLD=1: the warp kernel
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
                         bool lsa_done = false;

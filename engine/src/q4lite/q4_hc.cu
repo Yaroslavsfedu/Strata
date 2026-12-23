@@ -927,7 +927,7 @@ bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 &&
 namespace {
 
 __device__ __forceinline__ int hc_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;
@@ -1571,7 +1571,7 @@ __device__ __forceinline__ int hc_swiz8(int row, int col8) {
 }
 
 __device__ __forceinline__ void hc_ldsm_x4(uint32_t (&r)[4], const void* smem) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))));
@@ -1581,7 +1581,7 @@ __device__ __forceinline__ void hc_ldsm_x4(uint32_t (&r)[4], const void* smem) {
 }
 
 __device__ __forceinline__ void hc_mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -1710,9 +1710,6 @@ k_bw_hc_up_mix_tc_f16(const __half* __restrict__ trot_f16,
                       const uint8_t* __restrict__ w_up,
                       const float* __restrict__ h, const float* __restrict__ norm_w,
                       const float* __restrict__ rstd, int N, float* __restrict__ x_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-    return;
-#else
     constexpr int D = 2048;
     __shared__ __align__(16) __half s_trot[64][256];   // 32,768 B
     __shared__ __align__(16) __half s_up[32][256];     // 16,384 B -> total 49,152 B = exact 48 KiB (2 CTAs/SM!)
@@ -1829,7 +1826,6 @@ k_bw_hc_up_mix_tc_f16(const __half* __restrict__ trot_f16,
             *reinterpret_cast<float2*>(x_out + static_cast<size_t>(tB) * D + dA) = make_float2(xacc[nt][2] * 0.25f, xacc[nt][3] * 0.25f);
         }
     }
-#endif
 }
 
 }  // namespace

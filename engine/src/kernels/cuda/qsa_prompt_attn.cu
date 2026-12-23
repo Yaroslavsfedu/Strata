@@ -4,7 +4,6 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
@@ -4920,7 +4919,7 @@ __global__ void __launch_bounds__(256)
 prompt_attn_i8_union_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                             const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
                             float* __restrict__ attn, int cap, int n_q_total) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64) {
         extern __shared__ __align__(16) unsigned char smem_raw[];
         UnionI8Smem& S = *reinterpret_cast<UnionI8Smem*>(smem_raw);
@@ -5506,14 +5505,11 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // exist before sm_80.
         static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
         if (volta) return launch70<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
-        // Turing: v2 with register staging instead of cp.async, opt-in (STRATA_PA_V2T=1) until measured
-        static const bool v2t = [] { const char* e = std::getenv("STRATA_PA_V2T"); return e != nullptr && e[0] == '1'; }();
-        if (v1 || (turing && !v2t)) {
+        if (v1 || turing) {
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
-            // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
-            // STRATA_SM75_PERF=1.
+            // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on.
             static const int pf_env = [] { const char* e = std::getenv("STRATA_PA_V1_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
-            if (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series())) return launch<1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            if (pf_env == 1) return launch<1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
             return launch<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
         // STRATA_PROMPT_ATTN_IMMA (sm_80+): both products on INT8 tensor cores (prompt_attn_i8v3_kernel).  ON by default since 0.2.7 on every

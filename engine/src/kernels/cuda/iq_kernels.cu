@@ -21,7 +21,6 @@
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -84,14 +83,7 @@ __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { retur
 // same on top of the gfx103x STRATA_RDNA2_PERF default: MTP +1.4 %, plain +0.7-0.9 %).  Only the
 // device pass sees these macros; every use of STRATA_IQ_W32 is inside device code (codebook staging, sign math, scale multiplies; the DPP and
 // LDS-barrier parts are gfx11/gfx12 only and stay behind the CMake option).  -DSTRATA_HIP_WAVE32_GFX103=OFF keeps upstream's code there.
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    ((defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS) || \
-     (!(defined(STRATA_HIP_WAVE32_GFX103_OFF) && STRATA_HIP_WAVE32_GFX103_OFF) && \
-      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
-#define STRATA_IQ_W32 1
-#else
 #define STRATA_IQ_W32 0
-#endif
 #if STRATA_IQ_W32
 // Carry-free branchless sign negation for the IQ2/IQ3 codebooks on wave32 HIP (where __vcmpne4/__vsub4
 // expand to ~15 SWAR VALU ops each). Every byte in iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, and
@@ -809,11 +801,7 @@ __device__ __forceinline__ void tq_step(uint32_t s, float2& a, float2& b) {
 // Compute capability 6.0 (Tesla P100): the block's words are read with ld.global.nc (the weights are read-only; a generic
 // pointer made these LD.E), and TQK6's lane window needs only three words (34 bits from a bit offset of 0 or 8), TQK7's
 // four.  The same bits either way.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#define STRATA_TQ_LD16(p) ((uint32_t) __ldg((const unsigned short*) (p)))
-#else
 #define STRATA_TQ_LD16(p) ((uint32_t) *(p))
-#endif
 template<int TY>
 __device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[4]) {
     const uint16_t* qs16 = (const uint16_t*) qs;
@@ -835,10 +823,6 @@ __device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[
         const int wi3 = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
         uint64_t v = (uint64_t) STRATA_TQ_LD16(qs16 + wb) | ((uint64_t) STRATA_TQ_LD16(qs16 + wi1) << 16) |
                      ((uint64_t) STRATA_TQ_LD16(qs16 + wi2) << 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-        if constexpr (K == 6) {   // r is 0 or 8 here: bits r .. r + 33 < 48, the fourth word is never read
-        } else
-#endif
         v |= (uint64_t) STRATA_TQ_LD16(qs16 + wi3) << 48;
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] = (uint32_t) (v >> (r + (3 - i) * K)) & 0xFFFFu;
@@ -3130,7 +3114,6 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
         } else if constexpr (!SUB_DOWN && strata::core::kCompiledGeometry.n_ff == 512) {
             if (hb == 16) {
                 constexpr int NC4 = GRP_NC;
@@ -3178,7 +3161,6 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;
                 }
             }
-#endif
         } else if (valid_r) {
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
@@ -5303,12 +5285,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 // 0x7777 masks).  An item's int32 sum is the sum of the same int8 x int8 products, so every output is bit for bit
 // native_down_multi_kernel's (memcmp equal on all 48 layers of the Swift 1.5 IQ3_S pack, all 512 experts, 1-6
 // entries a group and T = 1..4 plans; native_expert_bench checks it against mode 0 and mode 8 by output hash).
-#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL)
-#define STRATA_DOWN_WS_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only
-#else
 #define STRATA_DOWN_WS_BUILT 0
-#endif
 #if STRATA_DOWN_WS_BUILT
 #define STRATA_DWS_VMAD(r, a, sa, b, sb) asm("vmad.s32.s32.s32 %0, %1.b" #sa ", %2.b" #sb ", %0;" : "+r"(r) : "r"(a), "r"(b))
 
@@ -8453,33 +8430,14 @@ int exp_mode() {
         const char* sm121 = std::getenv("STRATA_SM121_PERF");
         const bool gb10 = strata::is_sm121(major, minor) && !strata::qwen_defaults_026() &&
                           (sm121 == nullptr || std::atoi(sm121) != 0);
-        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
-        // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
-        // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
-        // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
-        const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
         const bool kqp_sm80_tc = (major >= 8) && (strata::core::kqp_parallel_active() || strata::core::kqp_cuda_active());
-        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 || kqp_sm80_tc ? 8 : turing ? 4 : kExpModeDefault);
+        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 || kqp_sm80_tc ? 8 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif
 }
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
-#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
-// The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
-// (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
-int sm75_down_em(int em0, int64_t cap_groups) {
-    if (em0 != 4 || g_exp_mode >= 0 || std::getenv("STRATA_EXP_MODE") != nullptr || cap_groups <= 30) return em0;
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return em0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return strata::is_sm75(major, minor) ? 0 : em0;
-}
-#else
-int sm75_down_em(int em0, int64_t) { return em0; }
-#endif
 
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
@@ -9465,7 +9423,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
 #if STRATA_EXP_LAYOUTS
-    const int em0d = sm75_down_em(em0, cap_groups);
+    const int em0d = em0;   // the Turing down-mode exception is gone with the ranks this tree no longer builds
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)

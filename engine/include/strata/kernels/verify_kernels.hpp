@@ -93,12 +93,10 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                              const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                              void* stream, bool state_only, void* xq_out);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
 /// Grouped gdn_conv_commit over up to kVerifyMaxT slot groups in one launch (grid.y = group; bit-identical to
 /// per-slot gdn_conv_commit).  Group i commits *groups.keep[i] rows from qkv + groups.first[i] * channels into
 /// groups.state[i] + conv_off.
 void gdn_conv_commit_groups(const GdnGroups& groups, int64_t conv_off, const float* qkv, int channels, void* stream);
-#endif
 
 /// Experimental deferred GDN state, one independently owned record per value head. Zero-initialize before use.
 /// Rank-one expansion changes FP32 rounding; validate error and performance against the ordinary recurrence.

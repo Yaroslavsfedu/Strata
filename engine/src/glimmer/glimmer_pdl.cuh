@@ -99,7 +99,7 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem,
 // Streaming (cache-streaming / evict-first) global loads for read-only weight streams.
 // Keeps L2 resident for activations (X_q8_1) instead of thrashing on 1-use weights.
 __device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint4 z;
     asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
@@ -111,7 +111,7 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
 }
 
 __device__ __forceinline__ uint2 ld_cs_u2(const void* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint2 z;
     asm("ld.global.cs.v2.u32 {%0,%1}, [%2];"
         : "=r"(z.x), "=r"(z.y)
@@ -123,7 +123,7 @@ __device__ __forceinline__ uint2 ld_cs_u2(const void* ptr) {
 }
 
 __device__ __forceinline__ uint32_t ld_cs_u32(const void* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint32_t v;
     asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
@@ -133,7 +133,7 @@ __device__ __forceinline__ uint32_t ld_cs_u32(const void* ptr) {
 }
 
 __device__ __forceinline__ uint16_t ld_cs_u16(const void* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint32_t v;
     asm("ld.global.cs.u16 %0, [%1];" : "=r"(v) : "l"(ptr));
     return static_cast<uint16_t>(v);
@@ -143,7 +143,7 @@ __device__ __forceinline__ uint16_t ld_cs_u16(const void* ptr) {
 }
 
 __device__ __forceinline__ uint8_t ld_cs_u8(const void* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint32_t v;
     asm("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
     return static_cast<uint8_t>(v);

@@ -14,7 +14,6 @@
 //   - Merge pass: 8 blocks/head x 32 threads (128 blocks on 56 SMs, 128B coalesced) with
 //     U=8 batched loads bounded by active splits n_act = min(n_splits, ceil(width/TILE_C)).
 
-#if !defined(__HIPCC__)
 
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -627,4 +626,3 @@ inline void launch_sm60_hfma2_batch(const float* q, const QsaAttnPools& pools,
 
 }  // namespace strata::kernels::sm60_attn
 
-#endif  // !defined(__HIPCC__)

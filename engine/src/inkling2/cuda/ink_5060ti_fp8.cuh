@@ -33,7 +33,7 @@ namespace strata::ink::opt5060 {
 // ============================================================================
 // 1. Hardware Conversion & MMA Intrinsics (sm_89 / sm_120)
 // ============================================================================
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void mma_fp16_acc16_m16n8k16(
     uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -1273,7 +1273,7 @@ __global__ void __launch_bounds__(128) k_flash_gqa_pf_fp16acc(
     const float* __restrict__ gate_in,
     InkKvVisitDesc kv, int slot0, int p0, int M,
     float* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 64, D = kInkHeadDim, NK8 = BN / 8, NK16 = BN / 16;
     constexpr float kScale = 0.08838834764831845f;
     const int h = blockIdx.x, q_base = blockIdx.y * BM;

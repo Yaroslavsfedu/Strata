@@ -128,7 +128,7 @@ __device__ __forceinline__ void mega_pdl_trigger() {
 }
 
 __device__ __forceinline__ void mega_prefetch_l2(const void* addr) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("prefetch.global.L2 [%0];\n" :: "l"(addr));
 #else
     (void)addr;
@@ -136,7 +136,7 @@ __device__ __forceinline__ void mega_prefetch_l2(const void* addr) {
 }
 
 __device__ __forceinline__ uint4 mega_ld_relaxed_v4(const uint4* ptr) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     uint4 r;
     asm volatile("ld.relaxed.gpu.global.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -154,7 +154,7 @@ __device__ __forceinline__ void mega_st_release_v4(uint4* ptr, uint4 v) {
     v.y = mega_sanitize_sentinel(v.y);
     v.z = mega_sanitize_sentinel(v.z);
     v.w = mega_sanitize_sentinel(v.w);
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("st.release.gpu.global.v4.u32 [%0], {%1,%2,%3,%4};\n"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                  : "memory");
@@ -165,7 +165,7 @@ __device__ __forceinline__ void mega_st_release_v4(uint4* ptr, uint4 v) {
 }
 
 __device__ __forceinline__ void mega_st_relaxed_v4(uint4* ptr, uint4 v) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1,%2,%3,%4};\n"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                  : "memory");

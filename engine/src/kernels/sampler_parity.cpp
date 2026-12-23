@@ -1424,7 +1424,6 @@ int main(int argc, char** argv) {
         bad += flag_bad;
     }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
     // Distinct per-slot seeds, counters, filters, histories, bias and scatter destinations. Compare the
     // real single-row sampler, not a CPU approximation; the 4096 boundary also tests multiple split lists.
     {
@@ -1512,7 +1511,6 @@ int main(int argc, char** argv) {
         check(cudaStreamDestroy(stream), "slots stream destroy");
         cudaFree(dl); cudaFree(db); cudaFree(dh); cudaFree(actual); cudaFree(reference);
     }
-#endif
 
     std::printf("\nsampler: %d failures\n", bad);
     if (bad) return 1;

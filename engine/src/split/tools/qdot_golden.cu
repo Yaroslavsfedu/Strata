@@ -40,11 +40,7 @@ struct Check {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: split_qdot_golden <qdot_golden.txt> [--family cuda|hip]\n"); return 2; }
-#if FNX_HIP
-    std::string family = "hip";
-#else
     std::string family = "cuda";
-#endif
     for (int i = 2; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--family") == 0) family = argv[i + 1];
     int ndev = 0;

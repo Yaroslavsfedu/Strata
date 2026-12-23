@@ -20,7 +20,6 @@
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
 #include "strata/core/device_error_exit.hpp"
-#include "strata/core/volta_forever.hpp"
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -1055,9 +1054,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #if defined(INKLING_ENABLE_CUDA) || defined(INKLING_ENABLE_EP_CUDA)
-    if (strata::core::apply_default_cuda_module_loading()) {
-        std::fprintf(stderr, "[inkling] volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
-    }
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     ServeConfig cfg;
     cfg.version = INKLING_VERSION;

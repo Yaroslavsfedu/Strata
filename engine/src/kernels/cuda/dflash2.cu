@@ -95,12 +95,7 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
-#define STRATA_DF2_WMMA_GFX11 1
-#else
 #define STRATA_DF2_WMMA_GFX11 0
-#endif
 #define STRATA_DF2_WMMA_GFX12 0
 
 // ---- the grouped dynamic 2-tap convolution over the block's rows
@@ -357,11 +352,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 // Clean-room MIT sm_80+ BF16 Tensor Core DFlash2 attention (Ampere RTX 3090 + Blackwell RTX 5090).
 // Uses PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 for both S = Q * K^T (all 128 threads active)
 // and O = O * corr + P * V, keeping exact FP32 online softmax and full FP32 dynamic range via BF16 operands.
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
 #define STRATA_DF2_TC_SM80 1
-#else
-#define STRATA_DF2_TC_SM80 0
-#endif
 
 #if STRATA_DF2_TC_SM80
 __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -3895,7 +3886,7 @@ __device__ __forceinline__ float df2_ld_fp16_b2(const uint8_t* p) {
 }
 
 __device__ __forceinline__ void df2_cp_async16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(gmem_src));
 #else
@@ -3904,21 +3895,21 @@ __device__ __forceinline__ void df2_cp_async16(void* smem_dst, const void* gmem_
 }
 
 __device__ __forceinline__ void df2_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N_WAIT>
 __device__ __forceinline__ void df2_cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.wait_group %0;\n" : : "n"(N_WAIT) : "memory");
 #endif
 }
 
 __device__ __forceinline__ void df2_head_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                          uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -4087,7 +4078,7 @@ __global__ void __launch_bounds__(128) df2_head_i8_mma_top16_stage1_kernel(
     int max_rows, const int32_t* __restrict__ n_rows_dev,
     const int8_t* x_i8_, const float* x_sc_, int n_in, int ndraft, int n_blocks,
     float* __restrict__ out_vals, int32_t* __restrict__ out_toks) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 64;
     constexpr int BK = 64;
     const int blk = (int) blockIdx.x;

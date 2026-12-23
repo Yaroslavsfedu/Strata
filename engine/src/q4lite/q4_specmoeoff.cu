@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(32) k_specmoeoff_doorbell_wait(
     if (threadIdx.x != 0) return;
     const uint32_t target = *d_seq_ctr;
     while (db->ack_seq < target && db->stop_flag == 0u) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
         __nanosleep(200);
 #endif
         __threadfence_system();

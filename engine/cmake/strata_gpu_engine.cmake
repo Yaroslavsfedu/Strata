@@ -195,15 +195,12 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
-  # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
-  # STRATA_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K
+  # the same on CUDA: the tensor-core scorer (sm_80+) against the warp kernel and FP64, at 32K and 131K
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
     target_include_directories(qsa_select_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_select_bench PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
-    add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
-    set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_QSA_WARP=1;STRATA_SELECT_SIMT=1")
     # Test the opt-in 3xFP16 tensor-core scorer (STRATA_SELECT_F16=3) against the FP64 reference at 131K cells.
     # Devices below sm_80 ignore the switch and skip the fast-scorer gate.
     add_test(NAME qsa_select_bench_f16 COMMAND qsa_select_bench 131072 256 3 262144)
@@ -459,7 +456,8 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_CUDA)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
-    # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
+    # Volta-only (cc 7.0) and no build of this tree runs on a Volta card any more; the path itself stays
+    # opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
   endif()
 

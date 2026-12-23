@@ -102,9 +102,6 @@ public:
         p.selector.stream=flag("STRATA_TOPK_STREAM",true);
         if(auto n=number("STRATA_TOPK_WIDE_V2"))p.selector.wide_threshold=*n==0?-1:*n>1?*n:4096;
         if(lookup("STRATA_TOPK_512"))p.selector.block512=flag("STRATA_TOPK_512");
-        const char* defaults=lookup("STRATA_DEFAULTS");
-        p.selector.sm70_perf=flag("STRATA_SM70_PERF",true) && (!defaults || std::strcmp(defaults,"026"));
-        p.selector.sm75_perf=flag("STRATA_SM75_PERF",true);
         p.selector.e12=kernels::e12_decode::parse_e12_mode_env(lookup("STRATA_E12_DECODE")) !=
                        kernels::e12_decode::kE12ModeOff;
         p.schedule = {flag("STRATA_PF_ROUTED_WHOLE_STAGE"), flag("STRATA_PF_GDN_DOUBLE_STAGE"),

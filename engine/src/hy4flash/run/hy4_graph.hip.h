@@ -17,7 +17,6 @@
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
 #include "hy4_gpu_model.hip.h"
-#include "strata/core/volta_forever.hpp"
 #include "hy4_indexer.hip.h"
 #include "hy4_kernels.hip.h"
 #include "hy4_vision.hip.h"  // HY4-VISION hook: image rows + 3D rope (all hooks below are no-ops while Runner::vis is null)
@@ -1721,23 +1720,10 @@ public:
             const char* cg_env = getenv("HY4_GPU_GRAPH");
             if (!cg_env) cg_env = getenv("HY4_CUDA_GRAPH");
             if (!cg_env) cg_env = getenv("HY4_HIP_GRAPH");
-            bool vf_block = false;
-#if HY4_CUDA
-            hipDeviceProp_t dp_cg{};
-            int cur_dev = 0;
-            (void)cudaGetDevice(&cur_dev);
-            (void)hipGetDeviceProperties(&dp_cg, cur_dev);
-            vf_block = !strata::core::allow_1024_thread_cuda_graphs(
-                dp_cg.major, dp_cg.minor, strata::core::volta_forever_active());
-#endif
-            // On CUDA, capture both all-VRAM and hybrid by default (unless sm_70 volta-forever); on AMD HIP,
+            // On CUDA, capture both all-VRAM and hybrid by default; on AMD HIP,
             // hipGraphInstantiate on 42-layer MoE graphs introduces 80-150ms stalls on first verify capture,
             // so default off (opt-in via HY4_HIP_GRAPH=1 / HY4_GPU_GRAPH=1).
-            const bool def_graph = HY4_CUDA ? !vf_block : false;
-            cuda_graph_on = cg_env ? atoi(cg_env) != 0 : def_graph;
-            if (vf_block && !cuda_graph_on) {
-                fprintf(stderr, "[runner] sm_70 under volta-forever: disabling 1024-thread CUDA Graph capture by default (HY4_CUDA_GRAPH=1 overrides)\n");
-            }
+            cuda_graph_on = cg_env ? atoi(cg_env) != 0 : false;
         }
 #ifdef STRATA_HY4_DISTRIBUTED
         if (remote_experts && !getenv("HY4_CUDA_GRAPH") && !getenv("HY4_GPU_GRAPH")) cuda_graph_on = false;

@@ -160,7 +160,6 @@ void ple(cudaStream_t s) {
     }
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 // Independent slots and interleaved proposals of the same slot, including the self-commit/no-snapshot case.
 void ple_slots(cudaStream_t s) {
     constexpr int N = k::NG_N_EMBD, D = k::NG_HC_DIM, HS = k::NG_HIST * D;
@@ -213,7 +212,6 @@ void ple_slots(cudaStream_t s) {
     for (const void* p : {static_cast<const void*>(w.norm_key), static_cast<const void*>(w.norm_query),
                           static_cast<const void*>(w.norm_conv), static_cast<const void*>(w.conv1d_f16)}) cudaFree(const_cast<void*>(p));
 }
-#endif
 
 }  // namespace
 
@@ -236,9 +234,7 @@ int main() {
 #endif
     if (strata::ple_batch_resolve(std::getenv("STRATA_PLE_BATCH"), kRt, kHip, prop.major, prop.minor)) {
         ple(s);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         ple_slots(s);
-#endif
     }
     else
         std::printf("SKIP native_ple_postops_batch_snap: built with CUDA 12.8 for RTX 50: the batched PLE post-ops are switched off in this build "

@@ -37,8 +37,8 @@ using namespace strata::cuda_provider;
 
 int main() {
     CHECK(strata::parse_emulated_cc(nullptr) == 0);
-    CHECK(strata::parse_emulated_cc("120") == 0);
-    CHECK(strata::parse_emulated_cc("121") == 121);
+    CHECK(strata::parse_emulated_cc("120") == 120);
+    CHECK(strata::parse_emulated_cc("121") == 0);
     CHECK(strata::parse_emulated_cc("86") == 86);
     CHECK(strata::parse_emulated_cc("62") == 0);
     static_assert(std::is_same_v<decltype(Profile::device), DeviceCapabilities>);
@@ -74,34 +74,32 @@ int main() {
     CHECK(snapshot({Backend::cuda, 80, limits, false}, {}).tuning !=
           snapshot({Backend::cuda, 86, limits, false}, {}).tuning);
     const DeviceCapabilities turing{Backend::cuda, 75, limits, false};
-    const auto startup = parse_startup("120", nullptr, nullptr, nullptr, "v1", nullptr);
-    CHECK(startup.compatibility.emulate == 0 && startup.compatibility.volta_forever);
+    const auto startup = parse_startup(nullptr, nullptr);
+    CHECK(startup.compatibility.emulate == 0);
     CHECK(startup.for_device(8, Tier::device).expert_mode == 8);
     CHECK(startup.for_device(0, Tier::device).expert_mode == 0);
-    const auto forced = parse_startup("61", "0", "0", "libvolta_forever.so", "v1", "1");
-    CHECK(!forced.compatibility.volta_forever && forced.compatibility.emulate == 61);
+    const auto forced = parse_startup("86", "0");
+    CHECK(forced.compatibility.emulate == 86);
     CHECK(forced.for_device(8, Tier::device).expert_mode == 0 && forced.for_device(8, Tier::device).explicit_mode);
     CHECK(snapshot({Backend::cuda, 85, limits, false}, startup.compatibility).hardware_code == 85);
     const auto vf = snapshot(turing, startup.compatibility);
-    CHECK(vf.tuning == Tuning::volta_proxy && vf.device.reported_code == 75 && vf.hardware_code == 70);
-    CHECK(vf.dp4a && !vf.turing_mma && vf.graph_threads == 512 && vf.lazy_by_default);
+    CHECK(vf.tuning == Tuning::turing && vf.device.reported_code == 75 && vf.hardware_code == 75);
+    CHECK(vf.dp4a && vf.turing_mma && vf.graph_threads == 1024 && !vf.lazy_by_default);
     CHECK(snapshot(turing, {}).turing_mma && snapshot(turing, {}).graph_threads == 1024);
-    CHECK(snapshot(turing, {true, 86}).graph_threads == 512);
-    CHECK(!snapshot(turing, {true, 86}).turing_mma);
-    const auto invalid = snapshot(rtx, {false, 62});
+    const auto invalid = snapshot(rtx, {62});
     CHECK(invalid.tuning == Tuning::unsupported && !invalid.dp4a && !invalid.turing_mma);
-    const auto lowered = snapshot(rtx, {false, 60});
+    const auto lowered = snapshot(rtx, {60});
     CHECK(!lowered.dp4a && !accepts(lowered, {13000, Image::specific120a, true}));
-    CHECK(!accepts(snapshot(turing, {false, 121}), {13000, Image::specific121a, true}));
+    CHECK(!accepts(snapshot(turing, {121}), {13000, Image::specific121a, true}));
     CHECK(!accepts(blackwell, {12090, Image::specific120a, true}));
     CHECK(!accepts(blackwell, {13000, Image::absent, true}));
     CHECK(!accepts(blackwell, {13000, Image::family120f, false}));
     CHECK(!ple_default(blackwell, 12080) && ple_default(blackwell, 12090));
     CHECK(ple_default(snapshot({Backend::hip, 120, limits, false}, {}), 12080));
-    CHECK(!ple_default(snapshot(rtx, {false, 86}), 12080));
+    CHECK(!ple_default(snapshot(rtx, {86}), 12080));
 
     for (const char* input : {"", "auto", " 8", "8 ", "3x", "-1", "+1", "9", "922337203685477580799"}) {
-        const auto cfg = parse_startup(nullptr, input, nullptr, nullptr, nullptr, nullptr).for_device(8, Tier::device);
+        const auto cfg = parse_startup(nullptr, input).for_device(8, Tier::device);
         CHECK(!cfg.explicit_mode && cfg.expert_mode == 8);
     }
     CHECK(parse_expert_mode("0") == 0 && parse_expert_mode("8") == 8);
@@ -121,10 +119,10 @@ int main() {
     CHECK(snapshot(stock_ada, {}).tuning == snapshot(mod_ada, {}).tuning);
     CHECK(snapshot(stock_ada, {}).shared_per_block == snapshot(mod_ada, {}).shared_per_block);
     CHECK(!accepts(snapshot(mod_ada, {}), {13000, Image::family120f, true}));
-    CHECK(!accepts(snapshot(turing, {false, 86}), {13000, Image::portable, true}));
-    CHECK(!accepts(snapshot(rtx, {false, 121}), {13000, Image::family120f, true}));
-    CHECK(!accepts(snapshot(gb, {false, 121}), {13000, Image::family120f, true}));
-    CHECK(snapshot(rtx, {false, 80}).shared_per_block == 101376);
+    CHECK(!accepts(snapshot(turing, {86}), {13000, Image::portable, true}));
+    CHECK(!accepts(snapshot(rtx, {121}), {13000, Image::family120f, true}));
+    CHECK(!accepts(snapshot(gb, {121}), {13000, Image::family120f, true}));
+    CHECK(snapshot(rtx, {80}).shared_per_block == 101376);
 
     const auto policy = resolve_policy({-1, 8, Tier::device});
     const auto family = resolve_policy({-1, 8, Tier::family});
@@ -179,8 +177,11 @@ int main() {
     CHECK(candidate(bad) == Reason::combine_order);
     bad = baseline;
     bad.threads = 1024;
-    CHECK(make(vf,policy).assess_candidate(op, bad, 4096) == Reason::launch);
-    const auto sm75 = make(snapshot(rtx, {false, 75}),policy);
+    auto half_limits = limits;
+    half_limits.graph_threads = 512;
+    const DeviceCapabilities half{Backend::cuda, 120, half_limits, false};
+    CHECK(make(snapshot(half, {}), policy).assess_candidate(op, bad, 4096) == Reason::launch);
+    const auto sm75 = make(snapshot(rtx, {75}), policy);
     bad.shared_per_block = 70 * 1024;
     CHECK(sm75.assess_candidate(op, bad, 4096) == Reason::launch);
     bad.shared_per_block = 64 * 1024;
@@ -246,43 +247,28 @@ int main() {
     CHECK(placement.active && placement.resident_count == 2);
     CHECK(placement.resident(false,1) && !placement.resident(false,2) && placement.resident(false,3));
     CHECK(!placement.resident(false,0) && placement.resident(true,2));
-    const auto card = [](int cc, ExpertDefaults choices = {}) {
-        return resolve_experts(cc,cc,choices,Tier::portable);
+    const auto card = [](ExpertDefaults choices = {}) {
+        return resolve_experts(choices, Tier::portable);
     };
-    CHECK(card(60).expert_mode == 8 && card(61).expert_mode == 8);
-    CHECK(card(70).expert_mode == 0 && card(75).expert_mode == 4);
-    CHECK(card(120).expert_mode == 0 && card(121).expert_mode == 8);
+    CHECK(card().expert_mode == 0);
     ExpertDefaults cfg{};
     cfg.table = 8;
-    auto auto8 = card(120,cfg);
+    auto auto8 = card(cfg);
     CHECK(auto8.expert_mode == 8 && !auto8.explicit_mode);
     cfg.requested = 0;
-    CHECK(card(120,cfg).expert_mode == 0 && card(120,cfg).explicit_mode);
+    CHECK(card(cfg).expert_mode == 0 && card(cfg).explicit_mode);
     cfg.requested = -1;
     cfg.malformed = true;
-    CHECK(!predict_route(card(120,cfg),120,64,0,-1).supported);
-    CHECK(predict_route(auto8,120,64,4,-1).gate == 0);
-    CHECK(predict_route(auto8,120,64,0,-1).gate == 8);
-    CHECK(predict_route(auto8,120,4,4,-1).gate == 8);
-    CHECK(predict_route(auto8,120,3,4,-1).gate == 8);
-    CHECK(predict_route(auto8,120,64,0,4).gate == 4);
-    CHECK(predict_route(auto8,120,64,4,4).gate == 0);
-    CHECK(!predict_route(auto8,120,0,0,-1).supported);
-    CHECK(!predict_route(auto8,120,8,-1,-1).supported);
-    CHECK(predict_route(card(75),75,30,0,-1).down == 4);
-    CHECK(predict_route(card(75),75,31,0,-1).down == 0);
-    CHECK(predict_route(card(75),75,31,0,4).down == 4);
-    cfg = {};
-    cfg.requested = 4;
-    CHECK(predict_route(card(75,cfg),75,31,0,-1).down == 4);
-    cfg = {};
-    cfg.volta = true;
-    CHECK(card(70,cfg).expert_mode == 8);
-    cfg = {};
-    cfg.turing = false;
-    CHECK(card(75,cfg).expert_mode == 0);
-    CHECK(resolve_experts(120,75,{},Tier::portable).expert_mode == 4);
-    CHECK(resolve_experts(120,60,{},Tier::portable).expert_mode == 0);
+    CHECK(!predict_route(card(cfg), 64, 0, -1).supported);
+    CHECK(predict_route(auto8, 64, 4, -1).gate == 0);
+    CHECK(predict_route(auto8, 64, 0, -1).gate == 8);
+    CHECK(predict_route(auto8, 4, 4, -1).gate == 8);
+    CHECK(predict_route(auto8, 3, 4, -1).gate == 8);
+    CHECK(predict_route(auto8, 64, 0, 4).gate == 4);
+    CHECK(predict_route(auto8, 64, 4, 4).gate == 0);
+    CHECK(!predict_route(auto8, 0, 0, -1).supported);
+    CHECK(!predict_route(auto8, 8, -1, -1).supported);
+    CHECK(resolve_experts({}, Tier::portable).expert_mode == 0);
 
     // Exercise prepared_moe, dense, paired_q8, and schedule_scope seam headers on CPU.
     MoEBlockDesc prepared_op = op;

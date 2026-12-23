@@ -21,7 +21,7 @@ using Q81Block = strata::glimmer::tc16::Q81Block;
 namespace pdl = strata::glimmer::pdl;
 
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __bfloat162float(x);
 #else
     unsigned short raw;
@@ -36,7 +36,7 @@ __device__ __forceinline__ float kq_bf16_u16_to_f32(uint16_t raw) {
 }
 
 __device__ __forceinline__ __nv_bfloat16 kq_f32_to_bf16(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __float2bfloat16(x);
 #else
     unsigned int bits = __float_as_uint(x);
@@ -230,7 +230,7 @@ __device__ __forceinline__ T kq_ld_act(const T* p) {
 
 template <bool Stream>
 __device__ __forceinline__ uint4 kq_ld_w_u4(const uint4* src) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     if constexpr (Stream) {
         uint4 z;
         asm("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];"

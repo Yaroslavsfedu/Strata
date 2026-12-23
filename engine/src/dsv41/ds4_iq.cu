@@ -859,7 +859,6 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 constexpr int kLdT = 40;
 template <int T, bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
@@ -941,9 +940,6 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         if (GATE_UP) a.h[lr * a.ldo + c0 + c] = __half_as_ushort(__float2half_rn(swiglu(O.g[r][c], O.u[r][c], a.limit)));
         else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
     }
-#else
-    (void) a;
-#endif
 }
 
 // ---------------------------------------------------------------- GEMVs
@@ -1641,7 +1637,6 @@ __global__ void __launch_bounds__(kThreads) wmma_gemm_f16_f32_kernel(
     const uint16_t* __restrict__ x16, int ldx,
     float* __restrict__ y, int ldy,
     int rows, int nc, int K, float beta) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     constexpr int kBM = 64;
     constexpr int kBN = 128;
@@ -1742,10 +1737,6 @@ __global__ void __launch_bounds__(kThreads) wmma_gemm_f16_f32_kernel(
             *dst = (beta == 0.0f) ? v : fmaf(beta, *dst, v);
         }
     }
-#else
-    (void) w16; (void) ldw; (void) x16; (void) ldx; (void) y; (void) ldy;
-    (void) rows; (void) nc; (void) K; (void) beta;
-#endif
 }
 
 __global__ void __launch_bounds__(kThreads) f16_to_f32_kernel(

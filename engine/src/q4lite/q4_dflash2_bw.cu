@@ -39,7 +39,7 @@ __device__ __forceinline__ float df2_div255(uint32_t u) {
 }
 
 __device__ __forceinline__ int df2_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;
@@ -150,7 +150,7 @@ namespace L = strata::ling32::gpu;
 
 constexpr int kHd = 128;
 
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ uint32_t df2_f2bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
     uint32_t u;

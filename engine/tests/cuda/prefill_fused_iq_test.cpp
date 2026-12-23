@@ -1087,19 +1087,10 @@ int main(int argc, char** argv) {
         // whose Q2_0 / Q2_0 pair the engine takes with the old variable unset or at 1)
         // --no-kq: STRATA_PF_FUSED_KQ left as it is (HIP: the ctest entry for STRATA_PF_FUSED_Q8D=1 on gfx12, which must cover the i-quant / Q8_0
         // pairs without the K-quant switch that also covers them there)
-        // --turing: the Turing set only (STRATA_PF_FUSED_SM75=1; the ctest entry prefill_fused_iq_test_sm75): skipped (77) unless the card is a compute capability 7.5 one or emulates it (STRATA_EMULATE_CC=75)
-        bool unset_pf = false, no_kq = false, turing_only = false;
+        bool unset_pf = false, no_kq = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--unset-pf-fused") == 0) unset_pf = true;
             if (std::strcmp(argv[i], "--no-kq") == 0) no_kq = true;
-            if (std::strcmp(argv[i], "--turing") == 0) turing_only = true;
-        }
-        if (turing_only) {
-            int cmaj = 0, cmin = 0;
-            if (cudaGetDeviceCount(&cmaj) != cudaSuccess || cmaj == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
-            (void)cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, 0);
-            (void)cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, 0);
-            if (strata::cc_major_of(cmaj) != 7 || strata::cc_minor_of(cmin) != 5) { std::printf("--turing: not a compute capability 7.5 card (and no STRATA_EMULATE_CC=75): skipped\n"); return 77; }
         }
 #ifdef _WIN32
         if (unset_pf) _putenv_s("STRATA_PF_FUSED", ""); else _putenv_s("STRATA_PF_FUSED", "1");   // (an empty value removes it)
@@ -1143,7 +1134,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        // with STRATA_PF_FUSED unset nothing is set up below sm_80 (Turing's pair is STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1's)
+        // with STRATA_PF_FUSED unset nothing is set up below sm_80 (the cards this tree builds for are sm_86 and sm_120)
         if (unset_pf) {
             int major = 0;
             (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -1217,7 +1208,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        int pairs_run = 0;   // (the pairs whose kernels this device has; --turing insists on at least one)
+        int pairs_run = 0;   // (the pairs whose kernels this device has)
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         bool bits = false;
@@ -1243,14 +1234,12 @@ int main(int argc, char** argv) {
             // other entry runs what it ran
             if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
-                // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
-                // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
-                const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
+                // the Q2_0 / Q2_0 pair is STRATA_PF_FUSED_Q2N=1's (on sm_80+): skip what this device does not take (--only=NAME still insists)
                 const bool q50_pair = p.d == GGML_TYPE_Q5_0;   // (STRATA_PF_FUSED_Q50=1 only: off by default on CUDA and gfx12)
                 int major = 0;
                 (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-                major = strata::cc_major_of(major);   // (STRATA_EMULATE_CC=75 on a bigger card: the pairs Turing has no kernels for are skipped as on the real card)
-                if ((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                major = strata::cc_major_of(major);
+                if ((major < 8 || q50_pair) && !only) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             ++pairs_run;
@@ -1264,7 +1253,6 @@ int main(int argc, char** argv) {
                 if (edge) reference_part(p, s, 640, 16, 300);   // five 64-row tiles an expert: the paired-tile (128-row) kernels
             }
         }
-        if (turing_only && pairs_run == 0) throw std::runtime_error("--turing: no pair has kernels on this device (the Turing set was not set up)");
         if (timing) {
             // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
             for (const Pair& p : only ? pairs : std::vector<Pair>{pairs[0], pairs[1], pairs[4], pairs[3]}) {

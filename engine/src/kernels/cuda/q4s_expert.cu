@@ -472,12 +472,6 @@ k_q4s_grouped_dp4a(const unsigned long long* __restrict__ grp_ptr,
                    int K,
                    const uint32_t* __restrict__ e8p,
                    const uint32_t* __restrict__ trit) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-    (void) grp_ptr; (void) grp_start; (void) n_groups_dev; (void) cap_groups;
-    (void) ent_dst; (void) ent_tok; (void) act_in; (void) dn_xs_byte_off;
-    (void) out; (void) rows; (void) K; (void) e8p; (void) trit;
-    __trap();
-#else
     __shared__ __align__(16) uint32_t s_tab[512];
     __shared__ __align__(16) uint32_t s_xq[4][512];   // up to 4 entries x 2048 int8
     __shared__ __align__(16) float s_xs[4][32];       // up to 4 entries x 32 64-elem group scales
@@ -671,7 +665,6 @@ k_q4s_grouped_dp4a(const unsigned long long* __restrict__ grp_ptr,
             __syncthreads();
         }
     }
-#endif
 }
 
 // Fused Stage 2 for dp4a decode: SwiGLU / S_xd -> FWHT-128 -> in-register 64-elem int8 quantization into act_scratch.
@@ -979,53 +972,32 @@ k_q4s_scalar_tile(const unsigned long long* __restrict__ grp_ptr,
 // -----------------------------------------------------------------------------
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gsrc);
-#else
     const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(gsrc));
-#endif
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
-#endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-#endif
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(a));
-#else
-    r0 = r1 = r2 = r3 = 0;
-#endif
 }
 
 __device__ __forceinline__ void mma16816(float& c0, float& c1, float& c2, float& c3,
                                          uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                          uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ >= 750
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(b0));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a2), "r"(a3), "r"(b1));
-#endif
 }
 
 // 8 weights (w0, w1) -> 8 exact integers as fp16 in one 16-byte uint4 (no local arrays).
@@ -1164,9 +1136,6 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
          int K,
          const uint32_t* __restrict__ e8p,
          const uint32_t* __restrict__ trit) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int tile = static_cast<int>(blockIdx.y);
     if (tile >= ntiles_ptr[0]) return;
@@ -1296,59 +1265,6 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
             float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
             float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
-            // Volta (sm_70): WMMA 16x16x16 fp16 -> fp32 with two scalar fragments
-            using namespace nvcuda;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
-            wmma::fill_fragment(acc0, 0.0f);
-            wmma::fill_fragment(acc1, 0.0f);
-            const __half* Wrow0 = Ws + warp * 16 * kTcLd;
-#pragma unroll
-            for (int k16 = 0; k16 < 4; ++k16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-                wmma::load_matrix_sync(fa, Wrow0 + k16 * 16, kTcLd);
-                {
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-                    wmma::load_matrix_sync(fb, Xh + k16 * 16, kTcLd);
-                    wmma::mma_sync(acc0, fa, fb, acc0);
-                    wmma::load_matrix_sync(fb, Xl + k16 * 16, kTcLd);
-                    wmma::mma_sync(acc0, fa, fb, acc0);
-                }
-                if (16 < nt) {
-                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-                    wmma::load_matrix_sync(fb, Xh + 16 * kTcLd + k16 * 16, kTcLd);
-                    wmma::mma_sync(acc1, fa, fb, acc1);
-                    wmma::load_matrix_sync(fb, Xl + 16 * kTcLd + k16 * 16, kTcLd);
-                    wmma::mma_sync(acc1, fa, fb, acc1);
-                }
-            }
-            float* Cw = Sx + kTcN + warp * 16 * kVoltaCwLd;
-            __syncwarp();
-            wmma::store_matrix_sync(Cw, acc0, kVoltaCwLd, wmma::mem_row_major);
-            __syncwarp();
-            c00 = Cw[gq * kVoltaCwLd + 2 * tq];
-            c01 = Cw[gq * kVoltaCwLd + 2 * tq + 1];
-            c02 = Cw[(gq + 8) * kVoltaCwLd + 2 * tq];
-            c03 = Cw[(gq + 8) * kVoltaCwLd + 2 * tq + 1];
-            c10 = Cw[gq * kVoltaCwLd + 8 + 2 * tq];
-            c11 = Cw[gq * kVoltaCwLd + 8 + 2 * tq + 1];
-            c12 = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq];
-            c13 = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq + 1];
-            if (16 < nt) {
-                __syncwarp();
-                wmma::store_matrix_sync(Cw, acc1, kVoltaCwLd, wmma::mem_row_major);
-                __syncwarp();
-                c20 = Cw[gq * kVoltaCwLd + 2 * tq];
-                c21 = Cw[gq * kVoltaCwLd + 2 * tq + 1];
-                c22 = Cw[(gq + 8) * kVoltaCwLd + 2 * tq];
-                c23 = Cw[(gq + 8) * kVoltaCwLd + 2 * tq + 1];
-                c30 = Cw[gq * kVoltaCwLd + 8 + 2 * tq];
-                c31 = Cw[gq * kVoltaCwLd + 8 + 2 * tq + 1];
-                c32 = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq];
-                c33 = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq + 1];
-            }
-            __syncwarp();
-#else
             // sm_75 (m16n8k8 x 2) and sm_80+ (m16n8k16)
 #pragma unroll
             for (int k16 = 0; k16 < 4; ++k16) {
@@ -1376,7 +1292,6 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
                     mma16816(c30, c31, c32, c33, a0, a1, a2, a3, bl2, bl3);
                 }
             }
-#endif
             const float effA = okA ? (DhA * div255(blkA[2 + g]) * kHalfScale) : 0.0f;
             const float effB = okB ? (DhB * div255(blkB[2 + g]) * kHalfScale) : 0.0f;
             {
@@ -1429,7 +1344,6 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
             out[dst_row * static_cast<size_t>(rows) + row0 + r] = Cb[c * kTcCl + r];
         }
     }
-#endif
 }
 
 #ifdef STRATA_RTX30_CUDA

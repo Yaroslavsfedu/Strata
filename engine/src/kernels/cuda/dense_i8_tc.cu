@@ -62,11 +62,7 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define STRATA_DENSE_I8_SM80 1
-#else
-#define STRATA_DENSE_I8_SM80 0
-#endif
 
 // Standard IQ4_NL / IQ4_XS non-linear int8 codebook packed as 4 little-endian uint32 immediates:
 //   {-127, -104, -83, -65}, {-49, -35, -22, -10}, {1, 13, 25, 38}, {53, 69, 89, 113}
@@ -1919,7 +1915,6 @@ template <int GTYPE, int BM, int NTILES>
 __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
     constexpr int WARPS = BM / 16;
     constexpr int THREADS = WARPS * 32;
     constexpr int BN = NTILES * 8;
@@ -2027,9 +2022,6 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
             if (t0 + 1 < T) y[(size_t) (t0 + 1) * (size_t) n_out + (size_t) r1] = acc[nt][3];
         }
     }
-#else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
-#endif
 }
 
 int current_cc() {
@@ -2510,7 +2502,7 @@ template <int KW, int TW, int NTILES, bool UsePdl>
 __global__ void __launch_bounds__(256) dense_i8_tc_q8_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
     int n_in, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int B_PER_W = 8 / KW;
@@ -2691,7 +2683,7 @@ __global__ void __launch_bounds__(256, MIN_CTA) dense_i8_tc_q8_swiz_cpasync_kern
     const uint8_t* __restrict__ w1, float* y1_, int n1, int be1,
     const uint8_t* __restrict__ w2, float* y2_, int n2,
     const Q81Block* xq_, int n_in, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     static_assert(RM * KW * TW == 8, "8 warps per CTA");
     static_assert((8 % KW) == 0, "KW divides 8 Q8_0 blocks per 256-col chunk");
     constexpr int BM = RM * 16;
@@ -2937,7 +2929,6 @@ __device__ __forceinline__ void dense_i8_tc_q8_k512_body(const uint8_t* __restri
                                                          const uint8_t* __restrict__ x_bytes,
                                                          float* __restrict__ y,
                                                          int n_in, int n_out, int T, int m0) {
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3078,9 +3069,6 @@ __device__ __forceinline__ void dense_i8_tc_q8_k512_body(const uint8_t* __restri
             y[(size_t) tk * n_out + row] = s;
         }
     }
-#else
-    (void) weights; (void) x_bytes; (void) y; (void) n_in; (void) n_out; (void) T; (void) m0;
-#endif
 }
 
 __global__ void __launch_bounds__(256, 2)
@@ -3202,7 +3190,7 @@ template <int RW, int TW, int RPW, int NT>
 __global__ void __launch_bounds__(RW * TW * 32, (RW * TW <= 8 && RPW * NT <= 16) ? 3 : (RW * TW <= 8 ? 2 : 1)) dense_i8_tc_q6k_exact_k2048_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     float* __restrict__ y, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kThreads = RW * TW * 32;
     constexpr int ROWS = RW * RPW;
     constexpr size_t kRowBytes = 8u * 210u;   // 1,680 B
@@ -3393,7 +3381,7 @@ __global__ void __launch_bounds__(RW * TW * 32, (RW * TW <= 8 && RPW * NT <= 16)
 __global__ void __launch_bounds__(512, 1) dense_i8_tc_q6k_exact_k2048_wide_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     float* __restrict__ y, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kThreads = 512;
     constexpr int ROWS = 8;
     constexpr int RPW = 2;
@@ -3627,7 +3615,7 @@ template <int TW, int NTILES, int KMODE>
 __global__ void __launch_bounds__(TW * 256, (TW == 1 && NTILES <= 2) ? 2 : 1) dense_i8_tc_q8_exact_swiz_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     float* __restrict__ y, int n_in, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kThreads = TW * 256;
     constexpr int BN_W = NTILES * 8;
     constexpr int BN = TW * BN_W;
@@ -4052,7 +4040,7 @@ template <int GTYPE, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     static_assert(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeIQ4_XS, "k256 cp.async types");
     constexpr int KW = 8;
     constexpr int BN = NTILES * 8;
@@ -4320,7 +4308,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
 namespace {
 // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
 __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(gmem_src));
 #else
@@ -4328,13 +4316,13 @@ __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem
 #endif
 }
 __device__ __forceinline__ void w8a8_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 template <int N_WAIT>
 __device__ __forceinline__ void w8a8_cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.wait_group %0;\n" : : "n"(N_WAIT) : "memory");
 #endif
 }
@@ -4433,7 +4421,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(128) dense_w8a8_row_tc_kernel(
     const int8_t* __restrict__ w_i8, const float* __restrict__ w_sc,
     const Q81Block* xq_, float* y_, int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 64;
     constexpr int BN = NTILES * 8;
     constexpr int BK = 64;

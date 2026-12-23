@@ -99,18 +99,15 @@ int main() {
     using Binding=execution::PolicyBinding;
     assert(!cfg.resolve(32,facts,{16},64)->admission.allow_clone);
     assert(!policy->valid(Quality::bitwise,32,facts,0));
-    char no70[]="STRATA_SM70_PERF=0", no75[]="STRATA_SM75_PERF=0", e12[]="STRATA_E12_DECODE=2";
-    char* alternate[]={dense,no70,no75,e12,nullptr};
+    char e12[]="STRATA_E12_DECODE=2";
+    char* alternate[]={dense,e12,nullptr};
     const auto other=C(alternate).resolve(32,facts,{16},64);
     assert(other && other->selector.e12 && !policy->selector.e12);
     for(int repeat=0; repeat<1000; ++repeat) {
         const bool first=repeat%2==0;
         const auto& op=first ? policy->selector : other->selector;
         Binding::Scope shadow(first ? *other : *policy);
-        assert(op.active_bound(70,70)==first && !op.active_bound(120,120));
-        assert(op.active_bound(75,75));
-        assert(op.score_defaults(70)==first && op.score_defaults(75)==first);
-        assert(!op.score_defaults(120) && op.e12!=Binding::get().selector.e12);
+        assert(op.e12 != Binding::get().selector.e12);
     }
     assert(!Binding::current());
     auto wrong=*policy;

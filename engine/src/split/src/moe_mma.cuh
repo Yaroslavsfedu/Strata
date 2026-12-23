@@ -244,26 +244,6 @@ struct MmX {
     }
 };
 
-#if FNX_HIP
-// gfx12 (RDNA4): v_wmma_f32_16x16x16_f16, wave32. A is 16 weight rows x 16 k (lane l: row l & 15, k 8 * (l >> 4) + 0..7), B is 16 k x
-// 16 tokens (lane l: token l & 15, the same k), the accumulator lane l holds token l & 15 and rows 8 * (l >> 4) + 0..7. f16 products,
-// fp32 accumulation, as the HMMA.884 did.
-// gfx11 (RDNA3, FNX_WMMA_GFX11, not run on a card yet; hip/selftest.h checks it): an operand is 16 k a lane, the same in lanes l and l + 16; the accumulator lane l holds
-// rows 2 j + (l >> 4) (hip/mma.h)
-typedef nvcuda::wmma::fnx_hab mm_h8;   // an A or B operand: 8 (gfx12) or 16 (gfx11) halves
-typedef float mm_f8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ mm_f8 mma_wmma12(const mm_h8& a, const mm_h8& b, const mm_f8& c) {
-#if FNX_WMMA_GFX11
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#elif defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-#else
-    (void) a; (void) b;
-    __builtin_trap();   // not a gfx12 device pass: the launcher never selects it
-    return c;
-#endif
-}
-#else
 // d (each quad-pair's 8 x 8) += a (8 x 4, row-major: this lane's row, 4 halves in a0 a1) b (4 x 8, col-major: this
 // lane's column), f16 products with f32 accumulation: Volta's HMMA.884
 __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
@@ -272,7 +252,6 @@ __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1,
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
-#endif
 
 #if FNX_ARCH >= 80 && !FNX_HIP
 // d (16 x 8) += a (16 x 16, row-major) b (16 x 8, col-major): Ampere's HMMA.16816, f16 products with f32 accumulation. Lane (g = lane / 4,

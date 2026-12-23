@@ -29,12 +29,7 @@
 // powers are taken out of the per-token scalars and of the accumulator before and after the mma (one FMUL an
 // element, exact).  (D^T = Y^T T^T on tf32x3 with T split at use, the form before this one, cost 30 mma, 32 shuffles
 // and 48 tf32 conversions a warp a chunk against 18 mma now; measured in the commit that changed it.)
-#if !defined(__HIPCC__)
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_GDN_TC_SM80 1
-#else
-#define STRATA_GDN_TC_SM80 0   // device code for older cards: the wrappers trap (gdn_rec_tc never launches there)
-#endif
 
 constexpr int GTC_KP = S + 8;     // f16 k / q rows: a 272-B stride puts the 8 rows of a ldmatrix 8x8 on 8 distinct 16-B lanes
 constexpr int GTC_VP = S + 4;     // f32 v rows: lane (gid, tig) reads word 264 tig + gid, 32 distinct banks
@@ -886,4 +881,3 @@ gdn_tc_scan_kernel_bw(float* __restrict__ state, const float* __restrict__ h, co
         p[0] = s[j][0]; p[rs] = s[j][1]; p[8] = s[j][2]; p[rs + 8] = s[j][3];
     }
 }
-#endif   // !__HIPCC__

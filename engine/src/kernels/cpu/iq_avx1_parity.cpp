@@ -30,9 +30,7 @@
 #include <string>
 #include <vector>
 
-#if !defined(_WIN32)
 #include <sched.h>
-#endif
 
 namespace cpu = strata::kernels::cpu;
 using Clock = std::chrono::steady_clock;
@@ -275,14 +273,12 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-#if !defined(_WIN32)
     if (cpu_pin >= 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(cpu_pin, &set);
         if (sched_setaffinity(0, sizeof set, &set) != 0) std::fprintf(stderr, "pinning to CPU %d failed\n", cpu_pin);
     }
-#endif
     if (!cpu::cpu_avx1_ok()) { std::printf("iq_avx1_parity: no AVX here, the kernels would not run\n"); return 0; }
     std::printf("iq_avx1_parity: %s\n", cpu::cpu_avx1_ok() ? "AVX1 kernels checked (128-bit lanes)" : "");
     if (bench) { run_bench(mb, nts); return failures != 0; }

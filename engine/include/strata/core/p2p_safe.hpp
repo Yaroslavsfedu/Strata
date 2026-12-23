@@ -15,10 +15,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #if !defined(STRATA_P2P_SAFE_NO_GPU) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include <cuda_runtime.h>
@@ -81,7 +79,6 @@ inline bool linux_iommu_is_strict(bool has_iommu_group, bool has_type_file,
     return !cmdline_has_iommu_pt(proc_cmdline);
 }
 
-#if defined(__linux__)
 inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
                                    const std::string& sysfs_pci_root = "/sys/bus/pci/devices",
                                    const std::string& proc_cmdline_path = "/proc/cmdline") {
@@ -96,7 +93,6 @@ inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
     if (!has_type) (void) read_small_text_file(proc_cmdline_path, cmdline);
     return linux_iommu_is_strict(has_group, has_type, type_text, cmdline);
 }
-#endif
 
 }  // namespace detail
 

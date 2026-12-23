@@ -6,7 +6,6 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -425,11 +424,7 @@ __device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& 
     else { p.k_q = (const int8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.k_scale = x.ks; }
     return p;
 }
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700)
-#define STRATA_ATTN_GRID_CONSTANT const
-#else
 #define STRATA_ATTN_GRID_CONSTANT const __grid_constant__
-#endif
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
@@ -598,19 +593,9 @@ int attn_v3_env() {
     return env;
 }
 bool attn_v3_on() {
-    static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    const int env = attn_v3_env();
-    if (env >= 0) return env == 1;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (on[dev] == 0) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
-    }
-    return on[dev] > 0;
+    // The device default was the Turing-only kernel series; this tree builds for sm_86 and sm_120,
+    // so the environment (STRATA_ATTN_V3) is the only way on.
+    return attn_v3_env() == 1;
 }
 
 // PR #540 (sskver): the same attention with fewer shuffles and less shared-memory traffic, bit for bit the kernel
@@ -1778,7 +1763,7 @@ bool pre75_attn() {
         return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
     }();
     if (env == 0) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless STRATA_ATTN_DAILY=1
 #else
 #if !defined(__HIPCC__)
@@ -1914,7 +1899,7 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
 }
 
 __device__ __forceinline__ void mma16816_f16_dec(float* c, const uint32_t* a, const uint32_t* b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -1946,7 +1931,7 @@ __global__ void __launch_bounds__(128)
 attn_chunk_i8_fp16tc_kernel(const float* q_, QsaAttnPools p, const int32_t* ids_, const int32_t* steps_,
                             int n_kv_heads, int page_size, float scale, float* part_acc_, float* part_m_,
                             float* part_l_, int n_chunks, int cap, long long scratch_stride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64 && CHUNK == 64) {
         pdl_trigger();
         pdl_wait();
@@ -2788,7 +2773,7 @@ attn_verify_shared_tc_i8_chunk_kernel(const float* q_, QsaAttnPools p, const int
                                       int n_kv_heads, int page_size, float scale,
                                       float* part_acc_, float* part_m_, float* part_l_,
                                       int n_chunks, int n_q, long long scratch_stride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64 && CHUNK == 64) {
         pdl_trigger();
         pdl_wait();

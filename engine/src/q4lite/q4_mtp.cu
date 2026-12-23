@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(128) k_mtp_gemv_bf16(const uint16_t* __restric
 }
 
 __device__ __forceinline__ int mtp_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;

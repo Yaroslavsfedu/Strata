@@ -47,7 +47,7 @@ static int current_device_sm() {
 
 // ---- Cross-SM (sm_75..sm_120) bit-exact BF16 device helpers ----
 __device__ __forceinline__ float nc_bf16_to_f32_dev(__nv_bfloat16 x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __bfloat162float(x);
 #else
     uint16_t raw;
@@ -57,7 +57,7 @@ __device__ __forceinline__ float nc_bf16_to_f32_dev(__nv_bfloat16 x) {
 }
 
 __device__ __forceinline__ __nv_bfloat16 nc_f32_to_bf16_dev(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __float2bfloat16(x);
 #else
     uint32_t i = __float_as_uint(x);
@@ -71,7 +71,7 @@ __device__ __forceinline__ __nv_bfloat16 nc_f32_to_bf16_dev(float x) {
 }
 
 __device__ __forceinline__ float2 nc_bf162_to_f32x2_dev(uint32_t pair_bits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     __nv_bfloat162 b2;
     memcpy(&b2, &pair_bits, 4);
     return __bfloat1622float2(b2);
@@ -818,7 +818,7 @@ __global__ void k_f32_to_bf16_cvt(const float* __restrict__ in, __nv_bfloat16* _
 // 3. Vectorized BF16 GEMV (M=1 streaming fast path + templated M=2..6) + Multi-SM cuBLAS TC GEMM
 // ============================================================================
 __device__ __forceinline__ uint4 nc_ld_cs_u4(const uint4* src) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint4 z;
     asm("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];"
         : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
@@ -937,9 +937,6 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
 // memory (bf16 values are exact in FP16 unless |x| leaves [6e-5, 65504]; larger magnitudes saturate). Block = 64 rows x 64 outputs, K tiles of 32; K % 32 == 0.
 template <typename OutT>
 __global__ void __launch_bounds__(128) k_bf16_gemm_wmma(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W, OutT* __restrict__ C, int M, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;  // sm_61 (Pascal, in the CUDA 12 package): nvcuda::wmma does not exist below sm_70; nc_bf16_linear never launches this kernel there (sm >= 70 only)
-#else
     constexpr int BM = 64, BN = 64, BK = 32, LD = BK + 8, LDC = BN + 4;
     __shared__ __align__(128) __half sA[BM * LD];
     __shared__ __align__(128) __half sB[BN * LD];
@@ -1004,7 +1001,6 @@ __global__ void __launch_bounds__(128) k_bf16_gemm_wmma(const __nv_bfloat16* __r
             else C[(size_t)m * N + n] = v;
         }
     }
-#endif  // __CUDA_ARCH__ >= 700
 }
 template <typename OutT>
 static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, OutT* C, int M, int N, int K, cudaStream_t stream) {
@@ -2726,7 +2722,7 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
                         const __nv_bfloat16* __restrict__ idx_k_cache,
                         float* __restrict__ scores,
                         int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int j0  = blockIdx.x * 32;
     const int t0  = blockIdx.y * 32;
     const int tid = threadIdx.x;       // 0..63
@@ -3335,7 +3331,7 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
 }
 
 __device__ __forceinline__ void nc_mma_m16n8k16_bf16(float* x, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -3361,7 +3357,7 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
                                     int top,
                                     __nv_bfloat16* __restrict__ o,
                                     int pos, int H, int T) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int stride = 264;
     __shared__ __nv_bfloat16 sm[2][2][16][stride];
     const int id = threadIdx.x;
@@ -3785,7 +3781,7 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
 //     - W1 (L=768/1536): 8 lanes/row (16 rows/block, exact 128B cache-line coalescing)
 //     - W2 (I=4096/7168): 32 lanes/row (4 rows/block, 512B coalesced loads)
 // ============================================================================
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ uint32_t nc_prmt_u32(uint32_t a, uint32_t b, uint32_t sel) {
     uint32_t v;
     asm("prmt.b32 %0,%1,%2,%3;" : "=r"(v) : "r"(a), "r"(b), "r"(sel));
@@ -3794,7 +3790,7 @@ __device__ __forceinline__ uint32_t nc_prmt_u32(uint32_t a, uint32_t b, uint32_t
 #endif
 
 __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     // Exact 3-instruction prmt.b32 branchless E2M1 -> 2*BF16 LUT (0 divergence across all 16 nibbles)
     float s = 0.0f;
     const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
@@ -3959,7 +3955,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             uint32_t p = wwords[u];
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
             const uint32_t k0 = p & 0x7777u;
             const uint32_t lo0 = nc_prmt_u32(0x40008000u, 0x4000c080u, k0);
             uint32_t hi0 = nc_prmt_u32(0x40403f00u, 0x41414040u, k0);
@@ -4046,7 +4042,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             uint32_t p = wwords[u];
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
             const uint32_t k0 = p & 0x7777u;
             const uint32_t lo0 = nc_prmt_u32(0x40008000u, 0x4000c080u, k0);
             uint32_t hi0 = nc_prmt_u32(0x40403f00u, 0x41414040u, k0);
@@ -4924,7 +4920,7 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
 
 // ---- Asymmetric Peer Experts Direct Hardware Signaling (PTX system-scope release/acquire + bounded timeout) ----
 __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__)
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
 #else
     __threadfence_system();
@@ -4933,7 +4929,7 @@ __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t va
 }
 
 __device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_t* ptr) {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__)
     uint32_t v;
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return v;
@@ -4945,7 +4941,7 @@ __device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_
 }
 
 __device__ __forceinline__ uint64_t nc_globaltimer_ns() {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
@@ -5011,7 +5007,7 @@ __global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
                 return;
             }
         }
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__)
         __nanosleep(64);
 #endif
     }

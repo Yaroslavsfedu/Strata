@@ -3,7 +3,6 @@
 #include "strata/core/emulate.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/dispatch_stats.hpp"
-#include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
@@ -966,197 +965,6 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     }
 }
 
-// ---- the block scores as an FP32 tiled GEMM for cards without a matrix-core scorer (CUDA below sm_80; HIP, opt-in):
-// rows (query, indexer head) x columns (blocks), K = 128 through shared memory, 2 queries x 4 heads x TN blocks per
-// thread, relu per head summed in registers.  The warp kernel spends 5 shuffles per 4 products and reached ~1 TFLOPS
-// on an RTX 2080 Ti; this one ~6.9 (256 queries: 4.5x at 4K, 6.8x at 120K-250K).  FP32 like the warp kernel in another
-// summation order, so not bitwise (as the tensor-core scorer).  Blocks < n_bid only; the tail block is
-// block_scores_tail_kernel's.
-//
-// The tiling (QT queries and NB blocks per CTA, KC of K per shared-memory pass, TN blocks per thread) only decides
-// which thread computes which score: every score is still the fmaf chain over k = 0..127 in order and the same relu sum
-// over the heads, so every tiling gives the same bytes (an RX 6900 XT, qsa_select_bench at 32K and 128K, 14 tilings,
-// also with 60 and 72 of its 80 CUs: all byte-identical).  CUDA keeps the tiling it was written with (32/64/32/4);
-// gfx103x runs 32/128/16/8, 15% faster there at 128K (0.695 -> 0.587 ms per 256 queries).
-template <int QT, int NB, int KC, int TN>
-__global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __restrict__ pooled,
-                                                                const float* __restrict__ q_idx,
-                                                                const int32_t* __restrict__ steps, int64_t nq,
-                                                                int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
-    constexpr int ROWS = QT * IDX_HEADS, QS = ROWS + 4, KS = NB + 4, CX = NB / TN;
-    static_assert((ROWS / 8) * CX == 256, "256 threads, 8 rows (2 queries x 4 heads) each");
-    static_assert(TN % 4 == 0 && KC % 4 == 0 && IDX_DIM % KC == 0, "float4 loads");
-    __shared__ __align__(16) float Qs[KC][QS];
-    __shared__ __align__(16) float Ks[KC][KS];
-    const int64_t q0 = (int64_t) blockIdx.y * QT, b0 = (int64_t) blockIdx.x * NB;
-    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
-    if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;   // n_bid rises with the position
-    const int tid = threadIdx.x, tx = tid % CX, ty = tid / CX;
-    float acc[8][TN] = {};
-    for (int kc = 0; kc < IDX_DIM; kc += KC) {
-        for (int idx = tid; idx < ROWS * (KC / 4); idx += 256) {   // the query rows: ROWS x KC/4 float4
-            const int r = idx / (KC / 4), k4 = idx % (KC / 4);
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (q0 + (r >> 2) < nq)
-                v = *reinterpret_cast<const float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + kc + k4 * 4);
-            Qs[k4 * 4 + 0][r] = v.x; Qs[k4 * 4 + 1][r] = v.y; Qs[k4 * 4 + 2][r] = v.z; Qs[k4 * 4 + 3][r] = v.w;
-        }
-        for (int idx = tid; idx < NB * (KC / 4); idx += 256) {   // the pooled keys: NB x KC/4 float4
-            const int c = idx / (KC / 4), k4 = idx % (KC / 4);
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + c < reach) v = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
-            Ks[k4 * 4 + 0][c] = v.x; Ks[k4 * 4 + 1][c] = v.y; Ks[k4 * 4 + 2][c] = v.z; Ks[k4 * 4 + 3][c] = v.w;
-        }
-        __syncthreads();
-#pragma unroll 8
-        for (int k = 0; k < KC; ++k) {
-            float qr[8], kr[TN];
-            *reinterpret_cast<float4*>(&qr[0]) = *reinterpret_cast<const float4*>(&Qs[k][ty * 8]);
-            *reinterpret_cast<float4*>(&qr[4]) = *reinterpret_cast<const float4*>(&Qs[k][ty * 8 + 4]);
-#pragma unroll
-            for (int t = 0; t < TN; t += 4)
-                *reinterpret_cast<float4*>(&kr[t]) = *reinterpret_cast<const float4*>(&Ks[k][tx * TN + t]);
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(qr[i], kr[j], acc[i][j]);
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int64_t q = q0 + ty * 2 + i;
-        if (q >= nq) continue;
-        const int64_t n_bid = steps[q * kStepCount + kStepNBid];
-#pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int64_t b = b0 + tx * TN + j;
-            if (b >= n_bid || b >= max_blocks) continue;
-            float sc = 0.0f;
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float d = acc[i * 4 + h][j];
-                sc += d > 0.0f ? d : 0.0f;
-            }
-            out[q * max_blocks + b] = sc;
-        }
-    }
-}
-
-// The FP32 tiled scores and the tail block; false when the grid does not fit.  `rdna2_tiles`: gfx103x's tiling.
-static bool block_scores_simt(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                              int64_t nq, int64_t max_blocks, int64_t reach, float* scores, cudaStream_t stream,
-                              bool rdna2_tiles) {
-    const int64_t qt = 32, nb = rdna2_tiles ? 128 : 64;
-    const dim3 grid((unsigned) ((reach + nb - 1) / nb), (unsigned) ((nq + qt - 1) / qt));
-    if (grid.y > 65535) return false;
-    if (rdna2_tiles)
-        block_scores_simt_kernel<32, 128, 16, 8><<<grid, 256, 0, stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    else
-        block_scores_simt_kernel<32, 64, 32, 4><<<grid, 256, 0, stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, stream>>>(dead, q_idx, steps, max_blocks, scores);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt): %s\n", cudaGetErrorString(e)); std::exit(1); }
-    return true;
-}
-
-// block_scores_simt_kernel with larger tiles (QT queries x NB blocks, RI x CJ products per thread) and the next K
-// chunk's loads in registers while the current one is used.  Every (row, block) dot is the same fmaf chain over
-// k = 0..127 from 0, and the relu sum over the heads in the same order: the same bits as block_scores_simt_kernel.
-// STRATA_SELECT_SIMT=2.
-constexpr int S2_KC = 32;
-template <int QT, int NB>
-__global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float* __restrict__ pooled,
-                                                                    const float* __restrict__ q_idx,
-                                                                    const int32_t* __restrict__ steps, int64_t nq,
-                                                                    int64_t max_blocks, int64_t reach,
-                                                                    float* __restrict__ out) {
-    constexpr int ROWS = QT * IDX_HEADS, RI = ROWS / 16, CJ = NB / 16, QS = ROWS + 4, KS = NB + 4;
-    constexpr int QL = ROWS * S2_KC / 4 / 256, KL = NB * S2_KC / 4 / 256;   // float4 loads per thread
-    static_assert(RI % 4 == 0 && CJ % 4 == 0 && QL >= 1 && KL >= 1, "tile");
-    __shared__ __align__(16) float Qs[S2_KC][QS];
-    __shared__ __align__(16) float Ks[S2_KC][KS];
-    const int64_t q0 = (int64_t) blockIdx.y * QT, b0 = (int64_t) blockIdx.x * NB;
-    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
-    if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;   // n_bid rises with the position
-    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    float acc[RI][CJ];
-#pragma unroll
-    for (int i = 0; i < RI; ++i)
-#pragma unroll
-        for (int j = 0; j < CJ; ++j) acc[i][j] = 0.0f;
-    float4 qv[QL], kv[KL];
-    auto load = [&](int kc) {
-#pragma unroll
-        for (int i = 0; i < QL; ++i) {
-            const int idx = tid + i * 256, r = idx >> 3, k4 = idx & 7;
-            qv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (q0 + (r >> 2) < nq)
-                qv[i] = *reinterpret_cast<const float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + kc + k4 * 4);
-        }
-#pragma unroll
-        for (int i = 0; i < KL; ++i) {
-            const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
-            kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + c < reach) kv[i] = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
-        }
-    };
-    load(0);
-#pragma unroll 1
-    for (int kc = 0; kc < IDX_DIM; kc += S2_KC) {
-#pragma unroll
-        for (int i = 0; i < QL; ++i) {
-            const int idx = tid + i * 256, r = idx >> 3, k4 = idx & 7;
-            Qs[k4 * 4 + 0][r] = qv[i].x; Qs[k4 * 4 + 1][r] = qv[i].y; Qs[k4 * 4 + 2][r] = qv[i].z; Qs[k4 * 4 + 3][r] = qv[i].w;
-        }
-#pragma unroll
-        for (int i = 0; i < KL; ++i) {
-            const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
-            Ks[k4 * 4 + 0][c] = kv[i].x; Ks[k4 * 4 + 1][c] = kv[i].y; Ks[k4 * 4 + 2][c] = kv[i].z; Ks[k4 * 4 + 3][c] = kv[i].w;
-        }
-        __syncthreads();
-        if (kc + S2_KC < IDX_DIM) load(kc + S2_KC);   // in flight during this chunk's products
-#pragma unroll 4
-        for (int k = 0; k < S2_KC; ++k) {
-            float qr[RI], kr[CJ];
-#pragma unroll
-            for (int m = 0; m < RI / 4; ++m) {
-                const float4 a = *reinterpret_cast<const float4*>(&Qs[k][ty * RI + 4 * m]);
-                qr[4 * m] = a.x; qr[4 * m + 1] = a.y; qr[4 * m + 2] = a.z; qr[4 * m + 3] = a.w;
-            }
-#pragma unroll
-            for (int g = 0; g < CJ / 4; ++g) {
-                const float4 b = *reinterpret_cast<const float4*>(&Ks[k][g * 64 + tx * 4]);
-                kr[4 * g] = b.x; kr[4 * g + 1] = b.y; kr[4 * g + 2] = b.z; kr[4 * g + 3] = b.w;
-            }
-#pragma unroll
-            for (int i = 0; i < RI; ++i)
-#pragma unroll
-                for (int j = 0; j < CJ; ++j) acc[i][j] = fmaf(qr[i], kr[j], acc[i][j]);
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int qi = 0; qi < RI / 4; ++qi) {
-        const int64_t q = q0 + ty * (RI / 4) + qi;
-        if (q >= nq) continue;
-        const int64_t n_bid = steps[q * kStepCount + kStepNBid];
-#pragma unroll
-        for (int j = 0; j < CJ; ++j) {
-            const int64_t b = b0 + (j >> 2) * 64 + tx * 4 + (j & 3);
-            if (b >= n_bid || b >= max_blocks) continue;
-            float sc = 0.0f;
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float d = acc[qi * 4 + h][j];
-                sc += d > 0.0f ? d : 0.0f;
-            }
-            out[q * max_blocks + b] = sc;
-        }
-    }
-}
-
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -1354,14 +1162,10 @@ block_topk_reg512_kernel(const float* __restrict__ scores, const int32_t* __rest
             if (w0 + j * 32 >= w1) break;
             const int b = w0 + j * 32 + lane;
             const int w = b < w1 ? (b < n_bid ? R : w_tail) : 0;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
             const int bin = (w > 0 && (key[j] & hi_mask) == (prefix & hi_mask)) ? (int) ((key[j] >> shift) & 255u) : -1;
             const unsigned same = __match_any_sync(0xffffffffu, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[warp][bin], __popc(same) * R);
             if (bin >= 0 && b == n_bid) atomicAdd(&hist[warp][bin], w_tail - R);
-#else
-            if (w > 0 && (key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255u], w);
-#endif
         }
         __syncthreads();
         if (t < 256) {
@@ -1921,13 +1725,9 @@ __device__ __forceinline__ void ad102_topk_rows(
             const int b = base + 32 * j;
             const bool hit = key[j] != 1u && (key[j] & mask) == prefix;
             const int d = hit ? int((key[j] >> shift) & 255u) : -1;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
             const unsigned same = __match_any_sync(0xffffffffu, d);
             if (hit && lane == __ffs(same) - 1) atomicAdd(&hist[warp][d], __popc(same) * R);
             if (hit && b == n_bid) atomicAdd(&hist[warp][d], tail - R);
-#else
-            if (hit) atomicAdd(&hist[warp][d], b == n_bid ? tail : R);
-#endif
         }
         __syncthreads();
         // Sum the histograms and scan bins in descending order in 8 warps.
@@ -3429,9 +3229,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
     }
 }
 
-// #1825: the prompt path's thread-per-head scorer (bitwise the warp kernel's scores).  Default: Turing with
-// STRATA_SM75_PERF=1 (the P100 gain measured here is +1..3% at 30-60K tokens, under the 3% bar for a new default);
-// STRATA_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
+// #1825: the prompt path's thread-per-head scorer (bitwise the warp kernel's scores).  The Turing default
+// went with the ranks this tree no longer builds; STRATA_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
 // Cache device properties only. Different owners on one thread can use
 // different policies, even when the current CUDA ordinal has not changed.
 struct SelectorDevice {
@@ -3453,11 +3252,11 @@ static SelectorDevice selector_device() {
 }
 
 bool scores_thread_on(const ::strata::operations::SelectorOp& op) {
-    return op.thread>=0 ? op.thread!=0 : op.score_defaults(selector_device().effective_cc);
+    return op.thread>=0 && op.thread!=0;
 }
 
 bool scores_halve_on(const ::strata::operations::SelectorOp& op) {
-    return op.halve>=0 ? op.halve!=0 : op.score_defaults(selector_device().effective_cc);
+    return op.halve>=0 && op.halve!=0;
 }
 
 void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -3596,42 +3395,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             dev_cc_val = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 75 : strata::cc_of(major, minor);
             dev_cc[dev].store(dev_cc_val, std::memory_order_release);
         }
-        if (dev_cc_val < 80) {
-            // no TF32 tensor cores: the FP32 tiled kernel, opt-in (STRATA_SELECT_SIMT=1): its sum order differs from the
-            // warp kernel's, so the default stays the caller's warp kernel and the output bytes stay the same
-            // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
-            static const int simt = [] {
-                const char* v = std::getenv("STRATA_SELECT_SIMT");
-                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
-            }();
-            if (!simt) return false;
-            const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-            if (simt == 2) {
-                // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
-                static const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
-                if (tile != 2) {
-                    const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
-                    if (grid.y > 65535) return false;
-                    strata::dispatch::Stats::get().note("qsa_pf_simt2");
-                    block_scores_simt2_kernel<32, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
-                                                                                               max_blocks, reach, scores);
-                } else {
-                    const dim3 grid((unsigned) ((reach + 63) / 64), (unsigned) ((nq + 63) / 64));
-                    if (grid.y > 65535) return false;
-                    strata::dispatch::Stats::get().note("qsa_pf_simt2");
-                    block_scores_simt2_kernel<64, 64><<<grid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
-                                                                                              max_blocks, reach, scores);
-                }
-                block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks,
-                                                                                        scores);
-                const cudaError_t e = cudaGetLastError();
-                if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt): %s\n", cudaGetErrorString(e)); std::exit(1); }
-                return true;
-            }
-            strata::dispatch::Stats::get().note("qsa_pf_simt1");
-            return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (cudaStream_t) stream,
-                                     false);
-        }
+        if (dev_cc_val < 80) return false;   // the FP32 tiled SIMT scorers went with the ranks this tree no longer builds
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     // STRATA_SELECT_TC_V2 (#8211's scorer, claimed bitwise the TF32 kernel's): the user's 0 / 1 wins; unset, a card of the #8211 table
@@ -3781,13 +3545,6 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
     block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
-}
-
-// Only Turing has a retained model measurement for this CUDA dispatch. Other CUDA devices keep the capacity rule
-// (the RTX 5070 regression below). Cache the properties per calling thread; layer-split device switches are checked.
-static bool topk_active_turing_device(const ::strata::operations::SelectorOp& op) {
-    const auto device=selector_device();
-    return op.active_bound(device.raw_cc,device.effective_cc);
 }
 
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4069,7 +3826,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
 bool topk_split_device(const ::strata::operations::SelectorOp& op) {
     if (op.split==0) return false;
     const int cc=selector_device().effective_cc;
-    return cc && (op.split==1 || (cc==75 && op.sm75_perf));
+    return cc && op.split==1;
 }
 
 bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4294,13 +4051,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     }
 }
 
-// The prompt path's one-read top-k: STRATA_TOPK_SAMPLE=0 / 1 forces it off / on for any card; unset it is a Turing kernel
-// of the series (STRATA_SM75_PERF=1), or enabled on sm_80..sm_120 at >=128K context under STRATA_QSA_LSA_SCAN=1 / STRATA_Q4_ARCH=1.
+// The prompt path's one-read top-k: STRATA_TOPK_SAMPLE=0 / 1 forces it off / on for any card; unset it is
+// enabled on sm_80..sm_120 at >=128K context under STRATA_QSA_LSA_SCAN=1 / STRATA_Q4_ARCH=1.
 bool topk_sample_on(const ::strata::operations::SelectorOp& op) {
     if (op.sample>=0) return op.sample!=0;
     const auto device=selector_device();
-    return op.score_defaults(device.effective_cc) ||
-           (device.raw_cc>=80 && device.raw_cc<130 && op.lsa);
+    return device.raw_cc>=80 && device.raw_cc<130 && op.lsa;
 }
 
 bool qsa_try_split_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4346,8 +4102,7 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     // STRATA_TOPK_ACTIVE_ANY=1 (tests): the Turing dispatch on any CUDA card, so qsa_topk_active_parity checks it
     // on whatever card runs the tests (the kernels are the same on every architecture)
     const bool any_card=dispatch_policy.any_card;
-    const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
-                         (any_card || topk_active_turing_device(dispatch_policy));
+    const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks && any_card;
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
     constexpr int64_t kWideMinBlocks = 4608;   // RTX 3060: a prompt batch below ~18K cells is faster on the ref
@@ -4407,10 +4162,6 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-static bool legacy_sm70_default_on(int major, int minor) {
-    return strata::cc_of(major, minor)==70 && ::strata::execution::PolicyBinding::get().selector.sm70_perf;
-}
-
 #if STRATA_SELECT_LONG_BUILT
 // STRATA_SCORES_DX: 0 off, 1 on for any CUDA/HIP card; unset: on for compute capability 6.x (off on HIP so SELECT_WMMA stays active).
 // `sms`: the device's multiprocessors (the grid: as many CTAs as fit on each).
@@ -4441,7 +4192,7 @@ static bool scores_dx_device(int& sms) {
         int major = 0, minor = 0;
         pascal = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                 (strata::cc_major_of(major) == 6 || legacy_sm70_default_on(major, minor));
+                 (strata::cc_major_of(major) == 6);
         if (cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cached_sms = 0;
         cudaGetLastError();
         cached_device = dev;
@@ -4545,7 +4296,7 @@ static int topk_multi_mode() {
         int major = 0, minor = 0;
         mode = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-               (strata::cc_major_of(major) == 6 || legacy_sm70_default_on(major, minor)) ? 2 : 0;
+               (strata::cc_major_of(major) == 6) ? 2 : 0;
         cudaGetLastError();
         cached_device = dev;
     }
@@ -5143,13 +4894,8 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             const bool tail = hit && !unit && blk[i] == n_bid;
             const int d = (int) ((k >> shift) & 255u);
             const int g = hit && !tail ? d : 256;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-            // no __match_any_sync on 6.x: one add per thread (integer atomics: the same sums, only more of them)
-            if (g < 256) atomicAdd(&hist[d], unit ? 1 : R);
-#else
             const unsigned grp = __match_any_sync(0xffffffffu, g);   // one add per digit and warp
             if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], (unit ? 1 : R) * __popc(grp));
-#endif
             if (tail) atomicAdd(&hist[d], w_tail);
         }
         __syncthreads();

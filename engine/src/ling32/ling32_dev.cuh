@@ -205,23 +205,15 @@ struct Stage {
 // cp.async exists from sm_80; on sm_75 (Turing) the 4-byte copy goes through a register like on AMD (commit / wait are no-ops; the stage loop is correct either way, only the overlap of the
 // copy with the arithmetic of the previous stage is lost)
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gsrc);
-#else
     const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(gsrc));
-#endif
 }
 __device__ __forceinline__ void cp_async_commit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
-#endif
 }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-#endif
 }
 template <int CODE>
 __device__ __forceinline__ void stage_issue(uint8_t* stage, const uint8_t* wbase, int row0, int rows, int nsb, int sb, int tid) {
@@ -247,32 +239,18 @@ __device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const 
 // m16n8k16 exists from sm_80.  Turing (sm_75) has m16n8k8 only: the k16 step is two k8 steps on the same accumulators (A registers {a0, a1} and B register b0 carry k 0..7, {a2, a3} and b1
 // carry k 8..15 in the same fragment layout), fp32 accumulation.  ldmatrix exists from sm_75.  Volta (sm_70) has neither: its kernels are the WMMA ones (ling32_volta.cu); this path never runs there.
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ >= 750
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(b0));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[2]), "r"(a[3]), "r"(b1));
-#endif
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-#endif
 }
 // ---- Volta (sm_70): WMMA 16x16x16 fp16 with fp32 accumulation.  Volta has no mma.sync m16n8k8 / m16n8k16 and no ldmatrix; the group step of the trunk GEMM and of the grouped experts (the 4 k16 steps of one
 // 64-wide group over a 16-row weight tile and TN tokens, all from the shared tiles the kernels already stage) runs on the WMMA API instead, and the accumulators are handed back in the m16n8 layout
 // the kernels' scale step expects (cg[2 q + h][0..3] = rows g / g + 8, tokens 16 q + 8 h + 2 t, +1), through a small per-warp shared tile (the fragment layout of WMMA is opaque).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
-#define L32_VOLTA_PATH 1
-#endif
 constexpr int kVoltaCwLd = 20;                                  // floats per row of the per-warp accumulator tile (a multiple of 4 for store_matrix_sync; 20 keeps the 8 x 4 lane reads on different banks)
 constexpr size_t kVoltaCwBytes = 4 * 16 * kVoltaCwLd * 4;       // four warps
 inline size_t volta_extra_smem() {   // extra shared memory of the tensor-core kernels on the current device (sm_70 only)

@@ -15,7 +15,7 @@
 
 namespace strata::ink::rtx5090 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void mma_bf16_m16n8k16(
     float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_sm120(
     int M,
     float* __restrict__ out,              // [M, 24, 128]
     float* __restrict__ d_amax_out = nullptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 64;
     constexpr int D  = kInkHeadDim;       // 128
     constexpr int NK8  = BN / 8;          // 4 (BN=32) or 8 (BN=64)

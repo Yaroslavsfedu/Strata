@@ -606,14 +606,6 @@ void launch_hit_swiglu_q8(bool fast, float* gate_up, uint8_t* h_q8_0, float* h_s
             gate_up, pairs, h_q8_0, h_scales);
         check("moe_hit_grouped_s2/swiglu_q8", stream);
     } else {
-#if defined(STRATA_EXPERIMENTAL_SM60)
-        if (strata::kernels::fuse_decode()) {
-            if (x_scales != nullptr)
-                swilu_quantize_q8_0_scaled(gate_up, gate_up + pairs, gate_up, pairs, 1, h_q8_0, h_scales, stream);
-            else
-                swilu_quantize_q8_0(gate_up, gate_up + pairs, gate_up, pairs, 1, h_q8_0, stream);
-        } else
-#endif
         {
             swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
             check("moe_hit_grouped_s2/swiglu", stream);
@@ -1385,14 +1377,6 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
         check("moe_grouped_s2/swiglu_q8", stream);
     } else {
         const long long pairs = cap_entries * (long long) FF;
-#if defined(STRATA_EXPERIMENTAL_SM60)
-        if (strata::kernels::fuse_decode()) {
-        if (x_scales != nullptr)
-            swilu_quantize_q8_0_scaled(gate_up, gate_up + pairs, gate_up, pairs, 1, h_q8_0, h_scales, stream);
-        else
-            swilu_quantize_q8_0(gate_up, gate_up + pairs, gate_up, pairs, 1, h_q8_0, stream);
-        } else
-#endif
         {
         swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
         check("moe_grouped_s2/swiglu", stream);

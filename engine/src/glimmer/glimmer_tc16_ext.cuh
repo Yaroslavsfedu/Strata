@@ -131,7 +131,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq2xs_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -237,7 +237,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq2xxs_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -347,7 +347,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q2k_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -446,7 +446,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q3k_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -550,7 +550,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q6k_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -667,7 +667,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q2_0_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -754,7 +754,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_nvfp4_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -854,7 +854,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq4xs_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -966,7 +966,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q8_0_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1065,7 +1065,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq1s_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1171,7 +1171,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq1m_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1296,7 +1296,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q8_0_splitk_s1(
     const uint8_t* __restrict__ weights, const Q81Block* xq,
     float* part, int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.z) * BN;
     const int t_rem = T - t_base;

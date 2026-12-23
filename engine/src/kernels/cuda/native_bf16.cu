@@ -901,7 +901,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 }
 
 
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 #define STRATA_BF16_TC_SM80 1
 #else
 #define STRATA_BF16_TC_SM80 0

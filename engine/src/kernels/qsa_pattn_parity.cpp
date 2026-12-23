@@ -249,14 +249,8 @@ int main(int argc, char** argv) {
                     long long nz = 0;
                     const int r = hx.run(cap, n_q, scr_q, widths, rng, on_pascal, nz);
                     if (r < 0) {
-#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
-                        std::printf("FAIL: qsa_pattn_batch_any_arch declined cap %lld n_q %d scratch %d\n",
-                                    (long long) cap, n_q, scr_q);
-                        return 1;
-#else
                         std::puts("SKIP: this build has no sm_6x kernels (CUDA with STRATA_EXPERIMENTAL_SM60)");
                         return 77;
-#endif
                     }
                     nonzero_total += nz;
                     ++cases;

@@ -2233,7 +2233,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_pf_mma(
     const float* __restrict__ gate_attn,  // [M, 24, 128]
     int slot0, int p0, int M, bool is_swa,
     float* __restrict__ out) {            // [M, 24, 128]
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kStr = 136;
     __shared__ alignas(16) __half s_k[32][kStr];
     __shared__ alignas(16) __half s_v[32][kStr];

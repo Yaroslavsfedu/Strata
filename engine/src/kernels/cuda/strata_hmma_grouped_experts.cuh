@@ -19,7 +19,6 @@
 // Included only from q4s_expert.cu under CUDA (!STRATA_USE_HIP && !__HIPCC__).
 #pragma once
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -48,7 +47,7 @@ constexpr size_t smem_bytes() {
 }
 
 __device__ __forceinline__ void bar_arrive(int id, int count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
     asm volatile("bar.arrive %0, %1;" : : "r"(id), "r"(count) : "memory");
 #else
     (void) id; (void) count;
@@ -56,7 +55,7 @@ __device__ __forceinline__ void bar_arrive(int id, int count) {
 }
 
 __device__ __forceinline__ void bar_sync(int id, int count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
     asm volatile("bar.sync %0, %1;" : : "r"(id), "r"(count) : "memory");
 #else
     (void) id; (void) count;
@@ -100,177 +99,11 @@ k_q4s_hmma_4p8c(const unsigned long long* __restrict__ grp_ptr,
                 int rows, int K,
                 const uint32_t* __restrict__ e8p,
                 const uint32_t* __restrict__ trit) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750)
-    extern __shared__ __align__(128) uint8_t smem[];
-    const int ti = static_cast<int>(blockIdx.y);
-    if (ti >= ntiles[0]) return;
-    const int gidx = tile_g[ti];
-    const int jt = tile_j[ti];
-    const uint8_t* blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(grp_ptr[gidx]));
-    if (!blob) return;
-    const int g0 = grp_start[gidx];
-    const int g1 = grp_start[gidx + 1];
-    const int first = g0 + jt * kMCap;
-    const int nt = min(kMCap, g1 - first);
-    if (nt <= 0) return;
-
-    const auto* hdr = reinterpret_cast<const ::strata::core::Q4sBlobHeader*>(blob);
-    const uint8_t* wbase = blob + ::strata::core::kQ4sHeaderBytes + (DN ? hdr->dn_off : hdr->gu_off);
-
-    __half* s_act[2];
-    __half* s_wgt[2];
-    s_act[0] = reinterpret_cast<__half*>(smem);
-    s_wgt[0] = s_act[0] + kStageActElems;
-    s_act[1] = s_wgt[0] + kStageWgtElems;
-    s_wgt[1] = s_act[1] + kStageActElems;
-    uint32_t* s_tab = reinterpret_cast<uint32_t*>(smem + kRingBytes);
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int row0 = static_cast<int>(blockIdx.x) * kBN;
-    const int nstages = K / kKS;
-    const int nsb = K >> 8;
-    constexpr int kSbb = ::strata::q4lite::sb_bytes(C);
-
-    if constexpr (C == 7) {
-        for (int i = tid; i < 512; i += kNT) s_tab[i] = e8p[i];
-    } else if constexpr (C == 1) {
-        for (int i = tid; i < 512; i += kNT) s_tab[i] = trit[i];
-    }
-    __syncthreads();
-
-    if (warp >= kCW) {
-        // ---- Producer warps 8..11 (128 threads): decode weights & convert activations to FP16 ----
-        const int ptid = tid - kCW * 32;  // 0..127
-        const int w_row = ptid;           // 1 weight row per producer thread (128 rows total)
-        const int g_row = (row0 + w_row < rows) ? (row0 + w_row) : row0;
-        const bool w_ok = (row0 + w_row < rows);
-        const uint8_t* rowp = wbase + static_cast<size_t>(g_row) * static_cast<size_t>(nsb) * kSbb;
-
-        for (int st = 0; st < nstages; ++st) {
-            const int b = st & 1;
-            if (st >= 2) bar_sync(3 + b, kNT);
-
-            // 1) Activations: 192 tokens x 64 floats -> 128 producer threads each convert 96 floats (6 rows x 16)
-            __half* adst = s_act[b];
-            for (int r = ptid >> 2; r < kMCap; r += 32) {
-                const int c16 = (ptid & 3) * 16;
-                __half2* out2 = reinterpret_cast<__half2*>(adst + r * kAP + c16);
-                if (r < nt) {
-                    const int e = first + r;
-                    const int tok = DN ? e : ent_tok[e];
-                    const float4* xp = reinterpret_cast<const float4*>(
-                        x_f32 + static_cast<size_t>(tok) * static_cast<size_t>(K) + st * kKS + c16);
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const float4 v = __ldg(xp + q);
-                        out2[2 * q + 0] = __float22half2_rn(make_float2(v.x, v.y));
-                        out2[2 * q + 1] = __float22half2_rn(make_float2(v.z, v.w));
-                    }
-                } else {
-                    const __half2 z = __float2half2_rn(0.0f);
-#pragma unroll
-                    for (int q = 0; q < 8; ++q) out2[q] = z;
-                }
-            }
-
-            // 2) Weights: 128 weight rows x 64 values (1 sub-block of a 256-value super-block)
-            const int sb = st >> 2;
-            const int g_sub = st & 3;
-            const uint8_t* blk = rowp + static_cast<size_t>(sb) * kSbb;
-            const float D = w_ok ? __half2float(__ushort_as_half(
-                                       static_cast<unsigned short>(blk[0] | (static_cast<uint32_t>(blk[1]) << 8))))
-                                 : 0.0f;
-            const float uf = __uint_as_float(static_cast<uint32_t>(blk[2 + g_sub]) | 0x4B000000u) - 8388608.0f;
-            const float eff = w_ok ? (D * (uf * (1.0f / 255.0f))) : 0.0f;
-            __half2* wdst2 = reinterpret_cast<__half2*>(s_wgt[b] + w_row * kWP);
-#pragma unroll
-            for (int seg = 0; seg < 8; ++seg) {
-                uint32_t w0 = 0, w1 = 0;
-                ::strata::kernels::unpack8_public<C>(blk, g_sub * 8 + seg, s_tab, w0, w1);
-                __half2 h2[4];
-                decode8_scaled_h2<C>(w0, w1, eff, h2);
-                wdst2[seg * 4 + 0] = h2[0];
-                wdst2[seg * 4 + 1] = h2[1];
-                wdst2[seg * 4 + 2] = h2[2];
-                wdst2[seg * 4 + 3] = h2[3];
-            }
-
-            bar_arrive(1 + b, kNT);
-        }
-    } else {
-        // ---- Consumer warps 0..7 (256 threads): 2 row-halves (96 each) x 4 col-quarters (32 each) ----
-        using namespace nvcuda::wmma;
-        const int wm = warp >> 2;   // 0..1 (96 token rows each = 6 x 16)
-        const int wn = warp & 3;    // 0..3 (32 weight rows each = 2 x 16)
-
-        fragment<accumulator, 16, 16, 16, float> acc[6][2];
-#pragma unroll
-        for (int mi = 0; mi < 6; ++mi)
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) fill_fragment(acc[mi][ni], 0.0f);
-
-        for (int st = 0; st < nstages; ++st) {
-            const int b = st & 1;
-            bar_sync(1 + b, kNT);
-
-            const __half* abase = s_act[b] + (wm * 96) * kAP;
-            const __half* wbase_s = s_wgt[b] + (wn * 32) * kWP;
-
-#pragma unroll
-            for (int ks = 0; ks < kKS; ks += 16) {
-                fragment<matrix_b, 16, 16, 16, __half, col_major> fb[2];
-                load_matrix_sync(fb[0], wbase_s + 0 * kWP + ks, kWP);
-                load_matrix_sync(fb[1], wbase_s + 16 * kWP + ks, kWP);
-#pragma unroll
-                for (int mi = 0; mi < 6; ++mi) {
-                    fragment<matrix_a, 16, 16, 16, __half, row_major> fa;
-                    load_matrix_sync(fa, abase + (mi * 16) * kAP + ks, kAP);
-                    mma_sync(acc[mi][0], fa, fb[0], acc[mi][0]);
-                    mma_sync(acc[mi][1], fa, fb[1], acc[mi][1]);
-                }
-            }
-
-            if (st + 2 < nstages) bar_arrive(3 + b, kNT);
-        }
-
-        // Epilogue: consumers sync on barrier 5 (256 threads), reuse SMEM as 8 x (16 x 20) FP32 staging
-        bar_sync(5, kCW * 32);
-        constexpr int kEpLd = 20;
-        float* ep_warp = reinterpret_cast<float*>(smem) + warp * (16 * kEpLd);
-
-        for (int mi = 0; mi < 6; ++mi) {
-            const int m0 = wm * 96 + mi * 16;
-            if (m0 >= nt) break;
-            for (int ni = 0; ni < 2; ++ni) {
-                const int n0 = row0 + wn * 32 + ni * 16;
-                if (n0 >= rows) continue;
-                store_matrix_sync(ep_warp, acc[mi][ni], kEpLd, mem_row_major);
-                __syncwarp();
-                // 32 lanes write 16 rows x 16 floats via coalesced float4 stores (2 lanes/row -> 4 float4/row)
-                for (int idx = lane; idx < 16 * 4; idx += 32) {
-                    const int rm = idx >> 2;
-                    const int c4 = (idx & 3) * 4;
-                    if (m0 + rm < nt && n0 + c4 < rows) {
-                        const int e = first + m0 + rm;
-                        const size_t dst_row = DN ? static_cast<size_t>(ent_dst ? ent_dst[e] : e) : static_cast<size_t>(e);
-                        const float4 v = *reinterpret_cast<const float4*>(ep_warp + rm * kEpLd + c4);
-                        *reinterpret_cast<float4*>(out_f32 + dst_row * static_cast<size_t>(rows) + n0 + c4) = v;
-                    }
-                }
-                __syncwarp();
-            }
-        }
-    }
-#else
     (void) grp_ptr; (void) grp_start; (void) tile_g; (void) tile_j; (void) ntiles;
     (void) ent_dst; (void) ent_tok; (void) x_f32; (void) out_f32; (void) rows; (void) K;
     (void) e8p; (void) trit;
     __trap();
-#endif
 }
 
 }  // namespace hmma_grouped
 
-#endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

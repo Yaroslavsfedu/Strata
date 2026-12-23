@@ -513,11 +513,6 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(low_vram_rules_test PRIVATE include)
   add_test(NAME low_vram_rules_test COMMAND low_vram_rules_test)
 
-  # the Turing (sm_75) kernel series is on by default, STRATA_SM75_PERF=0 turns it off (#7041, #7076): header-only rule
-  add_executable(sm75_series_test src/core/sm75_series_test.cpp)
-  target_include_directories(sm75_series_test PRIVATE include)
-  add_test(NAME sm75_series_test COMMAND sm75_series_test)
-
   # the 4-row dot kernels of the native expert path follow the token count (STRATA_DOT_X4=1 / 0 force them; #6552, #7075): header-only rule
   add_executable(dot_x4_policy_test src/core/dot_x4_policy_test.cpp)
   target_include_directories(dot_x4_policy_test PRIVATE include)
@@ -649,11 +644,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(switch_point_rule_test tests/prefill/switch_point_rule_test.cpp)
   target_include_directories(switch_point_rule_test PRIVATE include)
   add_test(NAME switch_point_rule_test COMMAND switch_point_rule_test)
-
-  # STRATA_PREFILL_DENSE_DP4A (on by default for GTX 16xx non-TC sm_75, opt-in =1 on sm_61+, =0 off): header-only rule
-  add_executable(dense_dp4a_rule_test tests/prefill/dense_dp4a_rule_test.cpp)
-  target_include_directories(dense_dp4a_rule_test PRIVATE include)
-  add_test(NAME dense_dp4a_rule_test COMMAND dense_dp4a_rule_test)
 
   # whether the CUDA fused prompt kernels take the Gyro trellis experts by default (STRATA_PF_FUSED_TQ unset: the sm_86 cards with 80+ SMs; =1 any card; =0 off): the pure
   # rule, pinned for every card class (header-only, no GPU)

@@ -2,7 +2,7 @@
 # "mma with block scale not supported on sm_120"). This maps a CUDA architecture list to the list that translation unit is built for.
 #
 # An entry is a number with an optional "a" and an optional "-real" / "-virtual" suffix, as CMAKE_CUDA_ARCHITECTURES writes it
-# ("61-real;120-real;89-real" is what a build that passes CMAKE_CUDA_ARCHITECTURES without STRATA_INK_CUDA_ARCHS inherits). The suffix is kept:
+# ("86-real;120-real" is what a build that passes CMAKE_CUDA_ARCHITECTURES without STRATA_INK_CUDA_ARCHS inherits). The suffix is kept:
 # 120 -> 120a, 120-real -> 120a-real, 120-virtual -> 120a-virtual, 121 -> 121a. Entries for other cards drop out; a list without a Blackwell
 # entry is returned as it is (the file then builds, to stubs, for the cards it is given).
 function(ink_sm120a_archs out_var)

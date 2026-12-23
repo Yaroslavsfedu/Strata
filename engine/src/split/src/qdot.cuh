@@ -19,13 +19,8 @@
 
 #include <cstdint>
 
-#if FNX_HIP
-#define GGML_COMMON_DECL_HIP
-#define GGML_COMMON_IMPL_HIP
-#else
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#endif
 #include "strata/quant/strata-quant-common.h"
 
 #include "gguf.hpp"   // GgmlType (T_Q4_K, ...: the ggml type numbers)
@@ -33,7 +28,7 @@
 namespace fnx {
 
 // ggml common.cuh: FP16_AVAILABLE (HIP, or CUDA 6.0+) and not 6.1 -> the half2 product in the Q5_1 dot
-#if FNX_HIP || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
+#if defined(__CUDA_ARCH__)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 610
 #define FNX_QD_FAST_FP16 1
 #endif
@@ -41,55 +36,16 @@ namespace fnx {
 
 // ggml common.cuh ggml_cuda_dp4a: four signed byte products added to c
 static __device__ __forceinline__ int qd_dp4a(const int a, const int b, int c) {
-#if FNX_HIP
-#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__) || defined(__gfx906__) || defined(__gfx1030__) || \
-    defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
-    defined(__gfx1037__)
-    c = __builtin_amdgcn_sdot4(a, b, c, false);   // CDNA, RDNA2, gfx906
-#elif defined(__GFX11__) || defined(__GFX12__)
-    c = __builtin_amdgcn_sudot4( true, a, true, b, c, false);   // RDNA3, RDNA4
-#else
-    const int8_t * a8 = (const int8_t *) &a;
-    const int8_t * b8 = (const int8_t *) &b;
-    c += a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
-#endif
-    return c;
-#else
-#if __CUDA_ARCH__ >= 610
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;
     return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
 #endif
-#endif
 }
 
-#if FNX_HIP
-// ggml vendors/hip.h __vsubss4: per signed byte, saturating a - b (the Q6_K dot's "- 32")
-typedef int8_t qd_int8x4_t __attribute__((ext_vector_type(4)));
-static __device__ __forceinline__ int qd_vsubss4(const int a, const int b) {
-    const qd_int8x4_t va = reinterpret_cast<const qd_int8x4_t&>(a);
-    const qd_int8x4_t vb = reinterpret_cast<const qd_int8x4_t&>(b);
-#if __has_builtin(__builtin_elementwise_sub_sat)
-    const qd_int8x4_t c = __builtin_elementwise_sub_sat(va, vb);
-    return reinterpret_cast<const int &>(c);
-#else
-    qd_int8x4_t c;
-    int16_t tmp;
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        tmp = va[i] - vb[i];
-        if(tmp > 127) tmp = 127;
-        if(tmp < -128) tmp = -128;
-        c[i] = tmp;
-    }
-    return reinterpret_cast<int &>(c);
-#endif
-}
-#else
 #define qd_vsubss4 __vsubss4
-#endif
 
 // ---------------------------------------------------------------- the formats' block constants (ggml common.cuh ggml_cuda_type_traits)
 template <GgmlType T> struct qtraits;
@@ -125,25 +81,6 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
 
 // q4 contains 8 indices with 4 bit each; returns the table bytes at the even indices (x) and the odd ones (y)
 static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, const int8_t * table) {
-#if FNX_HIP
-    const uint32_t *values = (const uint32_t *)table;
-
-    const uint32_t q_even = q4;
-    const uint32_t q_odd  = (q4 >> 4);
-
-    uint32_t v_even_low = __builtin_amdgcn_perm(values[1], values[0], q_even & 0x07070707);
-    uint32_t v_odd_low = __builtin_amdgcn_perm(values[1], values[0], q_odd & 0x07070707);
-
-    uint32_t v_even_high = __builtin_amdgcn_perm(values[3], values[2], q_even & 0x07070707);
-    uint32_t v_odd_high = __builtin_amdgcn_perm(values[3], values[2], q_odd & 0x07070707);
-
-    uint32_t mask_even = 0x03020100 | ((q_even & 0x08080808) >> 1);
-    uint32_t res_x = __builtin_amdgcn_perm(v_even_high, v_even_low, mask_even);
-    uint32_t mask_odd = 0x03020100 | ((q_odd & 0x08080808) >> 1);
-    uint32_t res_y = __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd);
-
-    return make_int2(res_x, res_y);
-#else
     // __byte_perm selects with 3-bit indices: look up in the low and the high 8 table bytes, then pick by the 4th bit
     const uint32_t * table32 = (const uint32_t *) table;
 
@@ -159,7 +96,6 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
     }
 
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-#endif
 }
 
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {

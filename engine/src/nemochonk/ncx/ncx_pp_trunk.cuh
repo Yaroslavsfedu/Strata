@@ -7,7 +7,7 @@
 namespace pptrunk {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void cp16(uint32_t dst, const void* src, bool pred) {
     const int sz = pred ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(sz) : "memory");
@@ -19,23 +19,9 @@ __device__ __forceinline__ void cp4(uint32_t dst, const void* src, bool pred) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing: no cp.async; the copy is a plain load + store (the stage is complete when the call returns)
-__device__ __forceinline__ void cp16(uint32_t dst, const void* src, bool pred) {
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (pred) v = *reinterpret_cast<const uint4*>(src);
-    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-__device__ __forceinline__ void cp4(uint32_t dst, const void* src, bool pred) {
-    const unsigned v = pred ? *reinterpret_cast<const unsigned*>(src) : 0u;
-    asm volatile("st.shared.u32 [%0], %1;" ::"r"(dst), "r"(v) : "memory");
-}
-__device__ __forceinline__ void cp_commit() {}
-template <int N>
-__device__ __forceinline__ void cp_wait() {}
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void ldsm_x4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
@@ -106,7 +92,7 @@ template <bool X16, int PP_STAGES>
 __global__ void __launch_bounds__(PP_THREADS, 1)
     k_pp_gemm(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
               const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__)
     constexpr int NA = X16 ? 2 : 1;
     constexpr int STAGE_BYTES = (NA + 1) * PP_TILE + 2 * 128 * 4;
     extern __shared__ __align__(128) uint8_t pp_smem[];
@@ -270,7 +256,7 @@ template <bool X16>
 __global__ void __launch_bounds__(PP_THREADS, 2)
     k_pp_gemm_sm86(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
                    const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     constexpr int NA = X16 ? 2 : 1;
     constexpr int STAGE_BYTES = NA * PP86_ATILE + PP86_BTILE + (64 + 128) * 4;
     extern __shared__ __align__(128) uint8_t pp_smem[];

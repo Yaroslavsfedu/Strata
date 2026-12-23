@@ -17,7 +17,7 @@
 
 #pragma once
 
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 
 // Evaluate Q6_K superblock rows (lr0, lr1) across n in [n_lo .. n_hi) with 4x qh/ql reuse per n.
 template <int NTILES>
@@ -145,7 +145,7 @@ __device__ __forceinline__ void load_q81_chunk_to_smem(
     }
 }
 
-#endif  // !__HIPCC__ && __CUDA_ARCH__ >= 800
+#endif
 
 // ---- BM=16 Double-Buffered Weight cp.async.cg Q6_K Decode Kernel (T=1..64, 256 threads) ----
 // Total static SMEM (+1 KiB runtime <= 32 KiB on every config -> 4-6 CTAs/SM, 0 SMEM bucket cliff):
@@ -158,7 +158,7 @@ template <int KW, int TW, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_q6k_bm16_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     static_assert(KW * TW == 8, "8 warps per CTA");
     static_assert(KW == 8 || KW == 2, "KW must be 8 or 2");
     constexpr int BN_W = NTILES * 8;
@@ -299,7 +299,7 @@ template <int TW, int NTILES>
 __global__ void __launch_bounds__(256, 3) dense_i8_tc_q6k_wide_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 32;
     static_assert(2 * TW == 8, "MW=2 x TW=4 == 8 warps per CTA");
     constexpr int BN_W = NTILES * 8;
@@ -450,7 +450,7 @@ __global__ void __launch_bounds__(256, 3) dense_i8_tc_q6k_wide_cpasync_kernel(
 __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 64;
     constexpr int BN = 64;
     constexpr int NTILES = 4;

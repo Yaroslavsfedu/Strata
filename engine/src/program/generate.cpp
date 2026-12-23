@@ -34,7 +34,6 @@
 #include "strata/core/kfd_settle.hpp"
 #include "strata/core/kfd_quiet.hpp"
 #include "strata/core/kpack_path.hpp"
-#include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
@@ -3608,13 +3607,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata: STRATA_RTX30_Q4: setting CUDA_MODULE_LOADING=LAZY (explicit CUDA_MODULE_LOADING or STRATA_RTX30_LAZY_MODULES=0 overrides)\n");
     }
 #endif  // STRATA_RTX30_CUDA
-    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM — EXCEPT when
-    // running on sm_70 (V100 / Titan V) through the volta-forever libcuda shim, where EAGER forces multi-minute JIT
-    // translation of unused sm_80+/sm_90+/sm_120 kernels (volta_forever.hpp switches the default to LAZY).
-    if (strata::core::apply_default_cuda_module_loading()) {
-        std::fprintf(stderr, "strata: volta-forever detected (%s): setting CUDA_MODULE_LOADING=LAZY\n",
-                     strata::core::volta_forever_version_str() ? strata::core::volta_forever_version_str() : "env");
-    }
+    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM (EAGER
+    // reserves ~30 MiB of code VRAM upfront).
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     if (launch_blocking())
         std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
                              "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
@@ -4288,7 +4283,7 @@ int main(int argc, char** argv) {
     strata::cuda_provider::DeviceProviders cuda_providers;
     strata::cuda_provider::ExpertDefaults cuda_experts;
 #endif
-    {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
+    {   // CUDA sm_86 / sm_120: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
         // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
         int nd = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
@@ -4305,7 +4300,6 @@ int main(int argc, char** argv) {
                 // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
                 uint64_t main_vram = 0;
                 int main_sms = 0;
-                bool main_sm75_tc = false;
                 {
                     const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
                     const int pd = pv != nullptr ? std::atoi(pv) : 0;
@@ -4313,24 +4307,22 @@ int main(int argc, char** argv) {
                     if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
                         main_vram = (uint64_t) mp.totalGlobalMem;
                         main_sms = mp.multiProcessorCount;
-                        main_sm75_tc = strata::core::sm75_tensor_core_card(mp.name);
                         // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
                         strata::core::nv8211_main_card_flag() =
                             strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
                     } else {
                         (void) cudaGetLastError();
-                        main_sm75_tc = false;
                         strata::core::nv8211_main_card_flag() = 0;
                     }
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start,
-                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
+                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sms));
 #endif
-                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
+                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sms);
 #else
-                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
+                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sms);
 #endif
                 if (!user_device_hits_env) {
                     const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
@@ -9785,11 +9777,9 @@ int main(int argc, char** argv) {
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
         const int cc = strata::cc_of(p.major, p.minor);
-        const bool vf_remap = !strata::emulated_cc() && strata::volta_forever_active() && p.major == 7 && p.minor == 5;
-        std::fprintf(stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s%s\n", dev, name,
+        std::fprintf(stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s\n", dev, name,
                      cc / 10, cc % 10,
-                     strata::emulated_cc() ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)" : "",
-                     vf_remap ? (std::string(" (volta-forever ") + strata::volta_forever_version() + ": remapped from reported 7.5)").c_str() : "");
+                     strata::emulated_cc() ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)" : "");
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
         {   // #542: a build whose libcudart is older than its headers (a CUDA 13 kit with a dangling libcudart.so that
             // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly

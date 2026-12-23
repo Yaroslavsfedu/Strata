@@ -504,7 +504,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
     }
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
         asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
@@ -633,14 +633,14 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
-#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
 __global__ __maxnreg__(96)
 #else
 __global__ __launch_bounds__(S * RG)
 #endif
 void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv) {
-#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
     asm volatile (".pragma \"enable_smem_spilling\";");
 #endif
     __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];

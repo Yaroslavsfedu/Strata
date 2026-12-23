@@ -6,10 +6,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "strata/kernels/dp4a.hpp"
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
-#undef __dp4a
-#define __dp4a(a, b, c) strata_dp4a((a), (b), (c))
-#endif
 __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) { return __ldcs(p); }
 __device__ __forceinline__ int ncx_atomic_add_agent(int* addr, int val) { return atomicAdd(addr, val); }
 __device__ __forceinline__ int ncx_atomic_add_system(int* addr, int val) { return atomicAdd_system(addr, val); }

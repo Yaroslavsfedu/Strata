@@ -1,5 +1,5 @@
 // Shared body of native_kernel / native_kernel_dm16 (included inline to avoid helper call-frame stack spills).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__)
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
     constexpr int WLDX = F16 ? WLDH : local_ld;

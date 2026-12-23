@@ -15,7 +15,6 @@
 #include <atomic>
 #include <cstdint>
 
-#if !defined(STRATA_USE_HIP)
 
 constexpr int kUnifiedMaxTilesSmem = 4096;
 
@@ -100,9 +99,6 @@ k_tc8_unified(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ d
               const int* __restrict__ ntiles, int top_k, int rows, int K, int I,
               const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
               float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
@@ -126,7 +122,6 @@ k_tc8_unified(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ d
     case 8: tc8_body_ni<8, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     default: break;
     }
-#endif
 }
 
 // Lock-free cached attribute setup + unified single-grid launch (zero per-layer std::mutex or cudaFuncSetAttribute overhead!)
@@ -370,9 +365,6 @@ k_gdn_in_fused_12352_clean(const uint8_t* __restrict__ w_qkv, int code_qkv, int 
                            float* __restrict__ out_qkv, float* __restrict__ out_z,
                            float* __restrict__ out_a,   float* __restrict__ out_b,
                            const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int qkv_blks = (rows_qkv + kTcM - 1) / kTcM;
     const int z_blks   = (rows_z   + kTcM - 1) / kTcM;
@@ -423,7 +415,6 @@ k_gdn_in_fused_12352_clean(const uint8_t* __restrict__ w_qkv, int code_qkv, int 
             }
         }
     }
-#endif
 }
 
 template <int NS, int TN>
@@ -462,4 +453,3 @@ void launch_gdn_in_fused_t(const int8_t* x1, const int8_t* x2, const float* xs,
         x1, x2, xs, x_f32, out_qkv, out_z, out_a, out_b, e8p_dev());
 }
 
-#endif  // !defined(STRATA_USE_HIP)

@@ -12,50 +12,9 @@
 // stock native_gu_fused_kernel / native_down_lds_kernel XOR-tree FP32 reduction -> 0.000000 ULP!
 #pragma once
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define KQP_MOE_WMMA_GFX12 1
-#define KQP_MOE_WMMA_GFX11 0
-#define KQP_MOE_HAS_WMMA   1
-using kqp_moe_i8_frag_t = int __attribute__((ext_vector_type(2)));
-using kqp_moe_i32x8_t   = int __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ int kqp_moe_row_of(int k, int hi) { return hi * 8 + k; }
-__device__ __forceinline__ kqp_moe_i32x8_t kqp_moe_wmma_s8_16(
-    int a0, int a1, int a2, int a3, int b0, int b1, int b2, int b3, kqp_moe_i32x8_t c, int hi) {
-    const kqp_moe_i8_frag_t fa = (hi == 0) ? kqp_moe_i8_frag_t{a0, a1} : kqp_moe_i8_frag_t{a2, a3};
-    const kqp_moe_i8_frag_t fb = (hi == 0) ? kqp_moe_i8_frag_t{b0, b1} : kqp_moe_i8_frag_t{b2, b3};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa, true, fb, c, false);
-}
-__device__ __forceinline__ kqp_moe_i32x8_t kqp_moe_wmma_s8_8(
-    int a0, int a1, int b0, int b1, kqp_moe_i32x8_t c, int hi) {
-    const kqp_moe_i8_frag_t fa = (hi == 0) ? kqp_moe_i8_frag_t{a0, a1} : kqp_moe_i8_frag_t{0, 0};
-    const kqp_moe_i8_frag_t fb = (hi == 0) ? kqp_moe_i8_frag_t{b0, b1} : kqp_moe_i8_frag_t{0, 0};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, fa, true, fb, c, false);
-}
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
-      defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
-#define KQP_MOE_WMMA_GFX12 0
-#define KQP_MOE_WMMA_GFX11 1
-#define KQP_MOE_HAS_WMMA   1
-using kqp_moe_i8_frag_t = int __attribute__((ext_vector_type(4)));
-using kqp_moe_i32x8_t   = int __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ int kqp_moe_row_of(int k, int hi) { return 2 * k + hi; }
-__device__ __forceinline__ kqp_moe_i32x8_t kqp_moe_wmma_s8_16(
-    int a0, int a1, int a2, int a3, int b0, int b1, int b2, int b3, kqp_moe_i32x8_t c, int) {
-    const kqp_moe_i8_frag_t fa = {a0, a1, a2, a3};
-    const kqp_moe_i8_frag_t fb = {b0, b1, b2, b3};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa, true, fb, c, false);
-}
-__device__ __forceinline__ kqp_moe_i32x8_t kqp_moe_wmma_s8_8(
-    int a0, int a1, int b0, int b1, kqp_moe_i32x8_t c, int) {
-    const kqp_moe_i8_frag_t fa = {a0, a1, 0, 0};
-    const kqp_moe_i8_frag_t fb = {b0, b1, 0, 0};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa, true, fb, c, false);
-}
-#else
 #define KQP_MOE_WMMA_GFX12 0
 #define KQP_MOE_WMMA_GFX11 0
 #define KQP_MOE_HAS_WMMA   0
-#endif
 
 __device__ __forceinline__ uint32_t kqp_moe_ld32_u(const uint8_t* p) {
     uint32_t v;

@@ -11,7 +11,6 @@
 //   - 100% cleanroom: zero third-party types, zero copied codebook arrays.
 #pragma once
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 #include "strata/kernels/dp4a.hpp"
 #include <cuda_fp16.h>
@@ -232,4 +231,3 @@ inline bool launch_pascal_q4k(const void* weights, const void* x_q8_1, float* y,
 
 }  // namespace strata::kernels::pascal_dp4a
 
-#endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

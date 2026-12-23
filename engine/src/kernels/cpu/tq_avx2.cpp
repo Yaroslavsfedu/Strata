@@ -45,9 +45,7 @@ void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, con
             const uint8_t* qs = blk + 2;
             const uint64_t wr = tq_wrap<KB>(qs);
             __m256i wv[8];   // wv[m] = weights 16m .. 16m+15 (states 4m .. 4m+3)
-#if defined(__GNUC__)
 #pragma GCC unroll 8
-#endif
             for (int m = 0; m < 8; ++m)
                 wv[m] = rows4(tab, tq_state<KB>(qs, wr, 4 * m), tq_state<KB>(qs, wr, 4 * m + 1),
                               tq_state<KB>(qs, wr, 4 * m + 2), tq_state<KB>(qs, wr, 4 * m + 3));

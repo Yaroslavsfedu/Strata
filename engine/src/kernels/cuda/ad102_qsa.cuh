@@ -1,5 +1,4 @@
 #pragma once
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <cstring>
@@ -23,4 +22,3 @@ inline bool ad102_qsa_enabled() {
     return cached[d] > 0;
 }
 }
-#endif

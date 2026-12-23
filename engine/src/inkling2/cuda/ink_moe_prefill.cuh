@@ -25,7 +25,7 @@ __global__ void __launch_bounds__(256) k_ink_moe_pf_fp16tc(
     const float* __restrict__ act_f32,        // GU: x_f32 [M, 2304]; DN: h_f32 [P, 1152]
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out_buf) {            // GU: h_f32 [P, 1152]; DN: y_pair [P, 2304]
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kWR    = 128;
     constexpr int TR     = 8 * NT;
     constexpr int K      = GU ? kInkHidden : kInkInter;       // 2304 or 1152

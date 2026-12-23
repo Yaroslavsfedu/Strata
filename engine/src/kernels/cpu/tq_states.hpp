@@ -42,16 +42,12 @@ template <int KB>
 inline void tq_states(const uint8_t* qs, uint32_t* st) {
     if constexpr (KB == 8) {
         st[0] = (((uint32_t) qs[31] << 8) | qs[0]) & kTqStateMask;
-#if defined(__GNUC__)
 #pragma GCC unroll 31
-#endif
         for (int t = 1; t < 32; ++t) st[t] = (((uint32_t) qs[t - 1] << 8) | qs[t]) & kTqStateMask;
     } else {
         constexpr int NB = 4 * KB;
         const uint64_t wrap = (uint64_t) tq_ld32(qs + NB - 4) | ((uint64_t) tq_ld32(qs) << 32);
-#if defined(__GNUC__)
 #pragma GCC unroll 32
-#endif
         for (int t = 0; t < 32; ++t) {
             const int off = (31 - t) * KB, b = off >> 3;
             const uint32_t v = b + 4 <= NB ? tq_ld32(qs + b) >> (off & 7) : (uint32_t) (wrap >> (off - 8 * (NB - 4)));
@@ -74,9 +70,7 @@ inline uint32_t tq_state_tqp(const uint8_t* qs, int t) {
 }
 template <int KB>
 inline void tq_states_tqp(const uint8_t* qs, uint32_t* st) {
-#if defined(__GNUC__)
 #pragma GCC unroll 64
-#endif
     for (int t = 0; t < 64; ++t) st[t] = tq_state_tqp<KB>(qs, t);
 }
 // All 64 states, the form of PR #5873 (STRATA_TQP_AVX2_FAST=1, AVX2 rows only): the stream copied once with its first 4 bytes
@@ -87,9 +81,7 @@ inline void tq_states_tqp_fast(const uint8_t* qs, uint32_t* st) {
     uint8_t buf[NB + 4];
     std::memcpy(buf, qs, NB);
     std::memcpy(buf + NB, qs, 4);
-#if defined(__GNUC__)
 #pragma GCC unroll 64
-#endif
     for (int t = 0; t < 64; ++t) {
         const uint32_t off = (uint32_t) (63 - t) * (uint32_t) KB;
         st[t] = (tq_ld32(buf + (off >> 3)) >> (off & 7)) & kTqStateMask;

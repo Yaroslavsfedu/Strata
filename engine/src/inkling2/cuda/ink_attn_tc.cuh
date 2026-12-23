@@ -47,9 +47,6 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)_
 
 // ldmatrix and mma.m16n8k16 need sm_80 or newer (Turing / Volta device passes of a multi-arch build must still assemble: the bodies are a trap there, the host never
 // selects the tensor-core attention below sm_120: it is a fast-set part of the RTX 50 rows)
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-#define INK_TC_ATTN_NO_MMA 1
-#endif
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
 #ifdef INK_TC_ATTN_NO_MMA
     r[0] = r[1] = r[2] = r[3] = 0u; (void)p; __trap();

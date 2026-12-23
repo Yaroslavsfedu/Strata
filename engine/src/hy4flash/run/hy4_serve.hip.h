@@ -67,9 +67,6 @@ struct ServeOpts {
 };
 
 // ---- protocol output: one line at a time, flushed -------------------------------------------------------------------------------------------------------------
-#ifndef _MSC_VER
-inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-#endif
 inline void proto(const char* fmt, ...) {
     char buf[512];
     va_list ap;

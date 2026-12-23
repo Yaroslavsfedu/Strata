@@ -13,12 +13,6 @@
 //   gfx12: a fragment is 8 halves per lane, lane l holds row / token l % 16 and k = 8 (l / 16) .. + 7; accumulator element
 //          i of lane l is (row 8 (l / 16) + i, token l % 16).
 
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#define Q4S_HW_GFX12 1
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-#define Q4S_HW_GFX11 1
-#endif
 
 #if defined(Q4S_HW_GFX12)
 typedef _Float16 q4s_wfrag_t __attribute__((ext_vector_type(8)));

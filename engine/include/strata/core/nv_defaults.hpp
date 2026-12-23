@@ -1,22 +1,13 @@
-// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_86 and sm_60.
+// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_86 and sm_120.
 //
-// 148-nv measured every switch of the 0.1.45 bit-exact ON set, one at a time and in the stacked set, on an RTX 3060, an RTX A4000
-// (sm_86) and a Tesla P100 (sm_60): a switch is in a table only when its token ids equal the default's and it was faster on that
-// architecture (5+ interleaved pairs of fresh engines, noise arm, equal expert-cache slots; notes-148-nv.md).  The identity gate
-// (10 prompts + exact_pp 4K/20K, fixed flags) is IDENTICAL with the whole table on.  Switches that change bits, hang or lost speed
-// on a card (STRATA_EXCHANGE_ROTATE, STRATA_PCIE_BALANCE, STRATA_QSA_WARP, ...) are not in any table.
+// 148-nv measured every switch of the 0.1.45 bit-exact ON set, one at a time and in the stacked set: a switch is in a table
+// only when its token ids equal the default's and it was faster on that architecture (5+ interleaved pairs of fresh engines,
+// noise arm, equal expert-cache slots; notes-148-nv.md).  The identity gate (10 prompts + exact_pp 4K/20K, fixed flags) is
+// IDENTICAL with the whole table on.  Switches that change bits, hang or lost speed on a card (STRATA_EXCHANGE_ROTATE,
+// STRATA_PCIE_BALANCE, STRATA_QSA_WARP, ...) are not in any table.
 //
 //   STRATA_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
-//   STRATA_SM75_PERF=0   turns the sm_75 table off (Turing with FP16 tensor cores: RTX 20 / TITAN RTX / Quadro RTX /
-//                        Tesla T; also off under STRATA_DEFAULTS=026).  Its switches change the prompt's rounding (FP16
-//                        tensor-core projections, SIMT block scorer, v2 prompt attention) and were measured on an RTX 2060
-//                        SUPER.  GTX 16 and the other sm_75 parts without tensor cores do not take the table
-//                        (sm75_tensor_core_card)
-//   STRATA_SM70_PERF=0   turns the sm_70 table off (Volta: Tesla V100 / Titan V / Quadro GV100; also off under STRATA_DEFAULTS=026)
-//   STRATA_SM60_PERF=0   turns the sm_60 table off (Pascal GP100: Tesla P100)
-//   STRATA_SM121_PERF=0  turns the sm_121 table off (GB10: NVIDIA DGX Spark; new in 0.2.7.1, also off under STRATA_DEFAULTS=026).  Its
-//                        switches are measured speed settings, not bit-exact ones: the fused prompt kernels and the FP4-activation NVFP4
-//                        prompt round differently from the paths they replace (24 of 24 greedy answers identical; no KL run yet).
+//   STRATA_SM120_PERF=0  turns the sm_120 table off (RTX 50 / PRO Blackwell)
 //
 // A switch the user set (to anything, including 0) is never overridden.  Applied once at start, before any engine code reads its
 // switches; the table is used only when every visible CUDA device has the same compute capability.
@@ -30,39 +21,32 @@
 namespace strata::core {
 
 /// STRATA_ADAPT_FETCH=2 as a default (0.2.17, owner yes 11-19; BW-9 on 2x RTX 5060 Ti 16 GB, phaseA-tests/bw/RESULTS-BW-F.md;
-/// 0.2.20 extended to <= 13 GiB sm_86/sm_89 consumer cards: RTX 3060/3060 Ti/3070/3080, RTX 4060/4060 Ti 8G/4070/4070 Ti):
-/// compute capability 12.x cards with at most kAdaptFetchMaxVramBytes (16 GiB), or sm_86/sm_89 cards with at most
-/// kAdaptFetchLowVramBytes (13 GiB). A card with more VRAM keeps it opt-in. The switch is read once per process and only a
-/// one-card run uses it (a layer split, helper cards, a peer tier, --batch, resident RAM mode and the other cases the start-up
-/// line names turn it off), so the card that decides is the engine's main one (STRATA_PRIMARY_DEVICE).
+/// 0.2.20 extended to <= 13 GiB sm_86 consumer cards: RTX 3060/3060 Ti/3070/3080): compute capability 12.x cards with at
+/// most kAdaptFetchMaxVramBytes (16 GiB), or sm_86 cards with at most kAdaptFetchLowVramBytes (13 GiB). A card with more
+/// VRAM keeps it opt-in. The switch is read once per process and only a one-card run uses it (a layer split, helper
+/// cards, a peer tier, --batch, resident RAM mode and the other cases the start-up line names turn it off), so the card
+/// that decides is the engine's main one (STRATA_PRIMARY_DEVICE).
 constexpr uint64_t kAdaptFetchMaxVramBytes = 16ull << 30;
 constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// Whether STRATA_ADAPT_FETCH=2 is the default of a card with compute capability major.minor (raw) and `vram_bytes` of memory
 /// (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches are in nv_default_env.
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 
-/// Whether an sm_75 (Turing) card has FP16 tensor cores: RTX 20, TITAN RTX, Quadro RTX and Tesla T-series.  GTX 16
-/// (TU116/TU117), Quadro T/T1000/T2000/T400/T600/T1200, MX450/MX550 and unknown names return false.  The numerics-
-/// changing sm_75 default table was measured on an RTX 2060 SUPER and is left off the cards without tensor cores.
-bool sm75_tensor_core_card(const char* name);
-
 /// The environment settings that are the defaults of a card with compute capability major.minor (raw, as the driver reports it);
 /// empty for every other card and when its off switch is 0.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);
-/// The same with the answer of STRATA_DEFAULTS=026 given (the sm_121 table is empty then), so a test can check both without the environment.
+/// The same with the answer of STRATA_DEFAULTS=026 given (the sm_120 additions are off then), so a test can check both without the environment.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026);
 /// The same for a main card with `main_vram_bytes` of memory: a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes also gets
 /// STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).  main_vram_bytes = 0 (the two overloads above) leaves it out.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version);
-/// The same with `sm75_tensor_cores` from sm75_tensor_core_card(cudaDeviceProp::name) for the main card: false leaves
-/// the sm_75 table out.  `main_sm_count` separates sm_120 BW_BIG (>= 160 SMs) from BW_SMALL (< 160 SMs); 0 = unknown (BW_BIG).
-std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count = 0);
+/// The same with `main_sm_count` separating sm_120 BW_BIG (>= 160 SMs) from BW_SMALL (< 160 SMs); 0 = unknown (BW_BIG).
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, int main_sm_count);
 
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
-/// sm75_tensor_cores: whether the main sm_75 card has FP16 tensor cores (sm75_tensor_core_card); false keeps the sm_75 table off.
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0, bool sm75_tensor_cores = false, int main_sm_count = 0);
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0, int main_sm_count = 0);
 /// Whether the engine's main card takes the #8211 (0.1.76) sm_120 additions of the table (STRATA_GRAPH_PRIO, STRATA_LFUSE_PAIR=0, the three STRATA_BATCH_*
 /// switches, STRATA_DF_PLE): strata/core/nv8211.hpp decides per card (the measured desktop SKUs, STRATA_NV8211 / STRATA_SM120_5070 / STRATA_SM120_UNMEASURED).
 /// The engine sets it before apply_nv_defaults (0 no, 1 yes); -1 (not set, the table tests) reads as yes.
@@ -73,7 +57,8 @@ inline int& nv8211_main_card_flag() { static int v = -1; return v; }
 inline bool& adapt_fetch_default_flag() { static bool v = false; return v; }
 inline bool adapt_fetch_is_default() { return adapt_fetch_default_flag(); }
 
-/// Whether apply_nv_defaults put STRATA_GDN_SPLIT in the environment (the sm_70 table), as opposed to the user's own setting.
+/// Whether apply_nv_defaults put STRATA_GDN_SPLIT in the environment (the user's own setting is never touched here;
+/// no table of this tree carries the switch any more, so this stays false), as opposed to the user's own setting.
 inline bool& gdn_split_default_flag() { static bool v = false; return v; }
 inline bool gdn_split_is_default() { return gdn_split_default_flag(); }
 

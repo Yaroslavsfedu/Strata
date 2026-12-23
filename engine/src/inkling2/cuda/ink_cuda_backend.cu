@@ -19,7 +19,6 @@
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
 #include "strata/core/ink_kv_rule.hpp"
-#include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -772,11 +771,6 @@ public:
             }
         }
 
-        const bool vf_graph_ok = strata::core::allow_1024_thread_cuda_graphs(
-            prop.major, prop.minor, strata::core::volta_forever_active());
-        if (!vf_graph_ok) {
-            std::fprintf(stderr, "[inkling-cuda] sm_70 under volta-forever: disabling 1024-thread CUDA Graph capture by default\n");
-        }
         // Memory ledger (what each start-up step took from the card), so a plan that leaves too little can be seen in the log (#6644 #6792).
         auto free_mib = [&]() -> double {
             size_t vf = 0, vt = 0;
@@ -799,7 +793,7 @@ public:
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
-            runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+            runner_->use_cuda_graph = !model_.ep2_active && !model_.ls_active;
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
                 runner_->use_cuda_graph = false;

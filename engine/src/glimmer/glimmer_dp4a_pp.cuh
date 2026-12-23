@@ -70,7 +70,7 @@ __device__ __forceinline__ void decode_q4k_group_scales(
     ndmin1 = ndmin * static_cast<float>(m1);
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void accum_col4_f32(
     float& a0, float& a1, float& a2, float& a3,
     int32_t d0, int32_t d1, int32_t d2, int32_t d3,
@@ -163,7 +163,7 @@ struct alignas(16) Bk64Stage<BM, BN, 0> {
 };
 
 template <int BM, int BN, int TM, int TN, int MIN_BLOCKS, bool PAD_POW2>
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 __global__ void __launch_bounds__((BM / TM) * (BN / TN))
 #else
 __global__ void __launch_bounds__((BM / TM) * (BN / TN), MIN_BLOCKS)
@@ -174,7 +174,7 @@ k_dp4a_prefill_q4k_bk64_v2(
     float* __restrict__ y,
     int K, int N, int T,
     int gx, int gy) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     constexpr int TX        = BM / TM;
     constexpr int TY        = BN / TN;
     constexpr int THREADS   = TX * TY;

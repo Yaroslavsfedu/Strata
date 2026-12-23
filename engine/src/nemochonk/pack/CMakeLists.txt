@@ -2,8 +2,7 @@
 # engine/src/nemochonk/CMakeLists.txt
 #
 # Standalone build & CTest orchestration for NemoChonk-Nano-95B-A7B (`strata-nemochonk`):
-#   1. NEMOCHONK_CUDA=ON  (`NEMOCHONK_CUDA_ARCH`, default "75;86;89;120a;121a", plus
-#      `STRATA_EXPERIMENTAL_SM60=ON` admitting Pascal/Volta "60;61;70")
+#   1. NEMOCHONK_CUDA=ON  (`NEMOCHONK_CUDA_ARCH`, default "86;120a")
 #   2. Default (`NEMOCHONK_SIM_GPU=ON` when CUDA is OFF):
 #      compiles all `.cpp` and `.cu` sources as C++20 (`-DNEMOCHONK_SIM_GPU=1`)
 # =============================================================================
@@ -28,8 +27,7 @@ endif()
 message(STATUS "strata-nemochonk version ${NEMOCHONK_VERSION}")
 
 option(NEMOCHONK_CUDA "Build the NVIDIA CUDA engine" OFF)
-set(NEMOCHONK_CUDA_ARCH "75;86;89;120a;121a" CACHE STRING "CUDA architectures (semicolon list)")
-option(STRATA_EXPERIMENTAL_SM60 "Admit Pascal/Volta CUDA architectures (sm_60;sm_61;sm_70)" OFF)
+set(NEMOCHONK_CUDA_ARCH "86;120a" CACHE STRING "CUDA architectures (semicolon list)")
 
 option(NEMOCHONK_VENDORED_ZSTD "Link the bundled zstd decoder even when system libzstd exists" OFF)
 option(STRATA_KEEP_SYMBOLS "Preserve host debug symbols in release binaries" OFF)
@@ -119,13 +117,6 @@ set(_nc_cu_srcs
   ${CMAKE_CURRENT_SOURCE_DIR}/nemochonk_ep_multigpu.cu)
 if(NEMOCHONK_CUDA)
   set(_nc_cuda_arches ${NEMOCHONK_CUDA_ARCH})
-  if(STRATA_EXPERIMENTAL_SM60)
-    foreach(_sm IN ITEMS 60 61 70)
-      if(NOT "${_sm}" IN_LIST _nc_cuda_arches)
-        list(PREPEND _nc_cuda_arches "${_sm}")
-      endif()
-    endforeach()
-  endif()
   set(CMAKE_CUDA_ARCHITECTURES ${_nc_cuda_arches})
   set(CMAKE_CUDA_STANDARD 20)
   enable_language(CUDA)
@@ -137,9 +128,6 @@ if(NEMOCHONK_CUDA)
     # NEMOCHONK_CUDA_REAL: host-compiled .cpp TUs (tests, CLI) must see the same real-GPU
     # Stream/Event/VmmArena layout as the nvcc-compiled .cu files (ODR).
     target_compile_definitions(ncpack_gpu PUBLIC NEMOCHONK_HAVE_GPU=1 NEMOCHONK_CUDA_REAL=1)
-    if(STRATA_EXPERIMENTAL_SM60)
-      target_compile_definitions(ncpack_gpu PUBLIC STRATA_EXPERIMENTAL_SM60=1)
-    endif()
     # Resource usage per kernel in the build log (spill / stack audit)
     target_compile_options(ncpack_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--resource-usage>)
     target_link_libraries(ncpack_gpu PUBLIC ncpack_core CUDA::cudart CUDA::cuda_driver)

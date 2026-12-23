@@ -16,7 +16,7 @@ template <int Tokens, bool Narrow>
 __global__ void __launch_bounds__(128, 4) k_dp4a_t16_q4k(
     const uint4* __restrict__ weights, const int* __restrict__ x,
     float* __restrict__ y, int chunks, int N, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     constexpr int groups = Narrow ? 4 : 1;
     constexpr int rows = 16 / groups;
     constexpr int cols = Tokens / groups;

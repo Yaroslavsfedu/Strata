@@ -90,7 +90,7 @@ struct VerSbStage {
 };
 
 __device__ __forceinline__ void ver_cp16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::
                  "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem_dst))), "l"(gmem_src));
 #else
@@ -99,7 +99,7 @@ __device__ __forceinline__ void ver_cp16(void* smem_dst, const void* gmem_src) {
 }
 
 __device__ __forceinline__ void ver_cp_commit_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n cp.async.wait_group 0;\n" ::: "memory");
 #endif
 }
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(128, 3) k_bw_ver_dense_qp(
     const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const int8_t* __restrict__ x3,
     const float* __restrict__ xs,
     float* __restrict__ out, int out_stride, size_t zstride) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     __shared__ __align__(16) int8_t s_w[64][kActRowPad];             // 17,408 B (64 rows x 256B + 16B odd pad)
     __shared__ float s_ep[64][4];                                    //  1,024 B
     __shared__ __align__(16) int8_t s_x1[16][kActRowPad];            //  4,352 B
@@ -444,7 +444,7 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_dense_wire(
     const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const int8_t* __restrict__ x3,
     const float* __restrict__ xs,
     float* __restrict__ out, int out_stride, size_t zstride) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     __shared__ __align__(16) uint8_t s_w[VerSbStage<C>::kBytes];
     __shared__ __align__(16) int8_t  s_x1[16][kActRowPad];
     __shared__ __align__(16) int8_t  s_x2[NS >= 2 ? 16 : 1][kActRowPad];
@@ -677,7 +677,7 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
     const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const int8_t* __restrict__ x3,
     const float* __restrict__ xs, float* __restrict__ out,
     const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int tile = static_cast<int>(blockIdx.y);
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile];

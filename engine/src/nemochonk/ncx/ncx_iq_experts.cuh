@@ -473,23 +473,15 @@ __global__ void __launch_bounds__(256) k_iq_w2_dedup(
 // 3. Grouped INT8 Tensor Core Prefill (T>=32, sm_80+) & Grouped dp4a Fallback (sm_70/sm_75)
 // ============================================================================
 __device__ __forceinline__ void iq_mma_s8_m16n8k32(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
-    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-#endif
 }
 
 __device__ __forceinline__ void iq_mma_s8_m16n8k16(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(b0));
-#else
-    (void)c; (void)a0; (void)a1; (void)b0;
-#endif
 }
 
 // Decode 16-subblock raw IQ* row for mma.m16n8k16: tig in 0..3 -> a_lo = elems [4*tig..+3] (scale s_lo), a_hi = elems [16+4*tig..+3] (scale s_hi)
@@ -711,7 +703,6 @@ __global__ void __launch_bounds__(256) k_iq_tc_w1(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int PLANE = (8 * NT) * IQ_TC_XS1;
     const int rtile = blockIdx.x & 31;
     const int it = blockIdx.x >> 5;
@@ -777,9 +768,6 @@ __global__ void __launch_bounds__(256) k_iq_tc_w1(
             if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[rtile * 4 + (lane >> 3)] = ds;
         }
     }
-#else
-    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)zq; (void)zd; (void)K10; (void)clamp_scale; (void)aq;
-#endif
 }
 
 // Grouped INT8 TC W2 (sm_80+)
@@ -788,7 +776,6 @@ __global__ void __launch_bounds__(256) k_iq_tc_w2(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const int8_t* __restrict__ aq, float* __restrict__ y) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int ROWS = 768, COLS = 4096, PLANE = (8 * NT) * IQ_TC_XS2;
     const int it = blockIdx.x / 6;
     const int rtile = blockIdx.x - it * 6;
@@ -846,9 +833,6 @@ __global__ void __launch_bounds__(256) k_iq_tc_w2(
             if (q < cnt) y[(size_t)order[s0 + q] * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
         }
     }
-#else
-    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)aq; (void)y;
-#endif
 }
 
 // Grouped dp4a prefill fallback for pre-Ampere GPUs (Turing sm_75, Volta sm_70, Pascal sm_61):

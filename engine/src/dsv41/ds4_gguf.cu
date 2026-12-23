@@ -707,7 +707,7 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
         __nanosleep(200);
 #endif
     }
@@ -832,7 +832,6 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
 constexpr int kLdT = 40;   // halves a tile row (32 + 8: WMMA wants a multiple of 8; the pad spreads the banks)
 template <bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
@@ -920,9 +919,6 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
         if (GATE_UP) a.h[lr * a.ldo + c0 + c] = __float2half_rn(swiglu(O.g[r][c], O.u[r][c], a.limit));
         else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
     }
-#else
-    (void) a;
-#endif
 }
 bool tc_ok() {   // sm_70 and later (WMMA F16) / AMD gfx11, gfx12 (wave32 WMMA); STRATA_DS4_NO_TC=1 keeps the F32 kernel
     static std::atomic<int> state[16];

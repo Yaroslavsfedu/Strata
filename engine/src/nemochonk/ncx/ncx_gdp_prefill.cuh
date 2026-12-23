@@ -274,7 +274,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_scan_prompt(
 }
 
 __device__ __forceinline__ uint32_t f32_to_tf32(float f) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
     return r;
@@ -284,7 +284,7 @@ __device__ __forceinline__ uint32_t f32_to_tf32(float f) {
 }
 
 __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -296,7 +296,7 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], const uint32_t (
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -323,7 +323,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     uint8_t* __restrict__ ws_base,
     int t_base, int T, int H, float decay_lower_bound) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int ch = blockIdx.x;
     const int h = blockIdx.y;
     const int t0 = t_base + ch * 16;
@@ -528,7 +528,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ out,
     int t_base, int T, int sub_chunks, int H) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
@@ -684,7 +684,7 @@ __global__ void __launch_bounds__(128, 3) k_gdp_scan_tc(
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int h = blockIdx.x;
     const int dv0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
@@ -1066,21 +1066,21 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 
 // Fast-math helpers matching nemochonk_core's --use_fast_math PTX for bit-exact verify/commit parity with T=1 decode.
 __device__ __forceinline__ float fm_expf(float x) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     return __expf(x);
 #else
     return expf(x);
 #endif
 }
 __device__ __forceinline__ float fm_divf(float a, float b) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     return __fdividef(a, b);
 #else
     return a / b;
 #endif
 }
 __device__ __forceinline__ float fm_rsqrtf(float x) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     float r;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;

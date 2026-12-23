@@ -31,7 +31,7 @@ constexpr int kBwLd = 80;   // 64 bytes + 16 pad (bank-conflict free for ldmatri
 constexpr int kBwCl = 68;   // epilogue column stride (64 + 4 pad)
 
 __device__ __forceinline__ void bw_cp16(void* smem, const void* gmem) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                  :: "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))), "l"(gmem));
 #else
@@ -40,20 +40,20 @@ __device__ __forceinline__ void bw_cp16(void* smem, const void* gmem) {
 }
 
 __device__ __forceinline__ void bw_cp_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void bw_cp_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 #endif
 }
 
 __device__ __forceinline__ void bw_ldsm_x4(uint32_t (&r)[4], const void* smem) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))));
@@ -63,7 +63,7 @@ __device__ __forceinline__ void bw_ldsm_x4(uint32_t (&r)[4], const void* smem) {
 }
 
 __device__ __forceinline__ void bw_mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -92,9 +92,6 @@ k_bw_dense_qp(const int8_t* __restrict__ qp, const float* __restrict__ ep,
               const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
               const float* __restrict__ xs,
               float* __restrict__ out, int out_stride, size_t zstride) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-    return;
-#else
     constexpr int NQ = TN / 16;
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* Ws[2] = { smem, smem + kBwM * kBwLd };
@@ -273,7 +270,6 @@ k_bw_dense_qp(const int8_t* __restrict__ qp, const float* __restrict__ ep,
             dst_z[static_cast<size_t>(tok0 + c) * out_stride + row0 + r] = Cb[c * kBwCl + r];
         }
     }
-#endif
 }
 
 __global__ void k_bw_sum_z(const float* __restrict__ part, int nz, size_t zstride,

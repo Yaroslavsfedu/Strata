@@ -1,6 +1,5 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
-#include "dense_dp4a.cuh"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
@@ -495,9 +494,9 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // slices, into the instance's own buffers, and the product runs as the FP16 GEMM (fp32 accumulate) on the tensor
 // cores.  Finite values beyond FP16's range are clamped to +-65504 (#540) instead of becoming Inf.  A beta = 1
 // product (STRATA_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
-//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental STRATA_EXPERIMENTAL_SM60 build runs
-//   there), OFF for 7.5 (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has
-//   been gated).  STRATA_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
+//   Default: on for compute capability 7.0 - 7.4 (Volta: no build of this tree runs there any more), OFF for 7.5
+//   (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has been gated).
+//   STRATA_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
@@ -514,16 +513,6 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) 
     if (n <= 0) return;
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
-__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
-}
-void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
-    if (n <= 0) return;
-    bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
-}
-#endif
 // The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
 // known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
 int current_cc() {
@@ -567,195 +556,8 @@ bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-by
 }
 constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
-// ---- Pascal, opt-in (STRATA_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
-// Measured on a Tesla P40 (sm_61) with cuBLAS 12.4.5.8 (bench/results/2026-10-12-p40-sm61-kernels).  For FP16
-// operands with FP32 sums cuBLAS has two Maxwell kernels there, maxwell_sgemm_fp16_64x64 and _32x128, and picks the
-// slow one for most chunk sizes: the 10240 x 2560 qkv projection runs at 7.6 TFLOPS for T 7030-7040 and at 4.3 from
-// T 7041 (49 -> 85 ms), and at 4.3-4.6 for two thirds of the T between 256 and 8192; the 12288-row query projection
-// likewise.  A 7K-token prompt reads in 16.3 or 19.5 s by its token count.  cublasSgemm on FP32 copies
-// (maxwell_sgemm_128x64) runs at 8.4-9.8 TFLOPS for every T from 512 (6.7+ from 256).  The copies are exact
-// (FP16 -> FP32), and for the shapes and sizes taken here the two kernels add every output's products in the same
-// order: the result is bitwise the cuBLAS FP16 call's (gemm_f32_parity: 5,201 chunk sizes on a P40 with cuBLAS 12.4, a
-// measurement of this library, not a guarantee of cuBLAS's; below the sizes taken here - T under
-// ~144 at 6144+ rows, under ~408 at 2560 rows - cuBLAS switches one of them to another kernel family and the bits
-// differ, so those keep the FP16 call).  The weight goes through the BF16 path's conversion buffer (126 MiB for the
-// largest, 21 MiB more than that path's own), the activations through its slices.
-// Opt-in, and on Pascal (compute capability 6.x) only: the equality belongs to the cuBLAS build, so run
-// gemm_f32_parity with yours before turning it on; newer cards have tensor cores for the FP16 call.
-__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __half2float(__ushort_as_half(in[i]));
-}
-void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
-    if (n <= 0) return;
-    f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
-}
-int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
-bool dense_f32_on() {
-    static const bool env = [] {
-        const char* v = std::getenv("STRATA_DENSE_F32");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    if (g_dense_f32 >= 0) return g_dense_f32 != 0;
-    if (!env) return false;
-    const int cc = current_cc();
-    return cc >= 60 && cc < 70;
-}
-// The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
-// qkv (10240 rows), query (12288) and gate (6144) projections, the 2560-row output projections (6144 and 4096
-// columns) and the two q4_lite input projections below, each from a T where the FP32 route (its conversions
-// included) is the faster one or within ~7% of the FP16 call (the gate projection below ~1300 tokens, the
-// 4096-column output projection near 4096) and well above the T where the two stop agreeing bitwise.  Every other
-// shape (a row slice of a weight too) keeps the FP16 call.
-int64_t dense_f32_min_t(int64_t N, int64_t K) {
-    if (K == 2560 && (N == 10240 || N == 12288)) return 256;
-    if (K == 2560 && N == 6144) return 512;
-    if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
-    // Qwen4-35B-A3B (q4_lite, n_embd 2048): the GDN / QSA input projections - attn_qkv and attn_q at 8192 rows,
-    // attn_gate at 4096.  Measured with gemm_f32_parity --quick --bench on a Tesla P40 (sm_61, cuBLAS 12.4.5.8), the
-    // conversions included, FP32 route / FP16 call, three runs: 8192x2048 is 1.00 at T 560 and 1.05-1.20 from 2048;
-    // 4096x2048 is 0.95-0.99 at 2048, 1.11-1.18 at 4096 and 7040, and 0.97-0.98 at 7041.  Each starts at the first
-    // benchmarked size where the route is the faster one, and elsewhere stays inside the ~7% tolerance above.  The
-    // output projections (ssm_out / attn_output, 2048x4096) measured 0.86-1.00 over 560 to 7041, never faster, so
-    // they keep the FP16 call.
-    if (K == 2048 && N == 8192) return 2048;
-    if (K == 2048 && N == 4096) return 4096;
-    return 0;
-}
-
-// ---- Tesla P100 (sm_60 only), opt-in (STRATA_HGEMM_SM60=1|2|3): native 18.7 TFLOPS HFMA2 cublasHgemm ----------------
-__device__ unsigned long long g_hgemm_nonfinite_sm60 = 0;
-
-__global__ void widen_rows_f16_inplace_sm60(float* __restrict__ Y, int N, int ldy, int check_nf) {
-    float* row = Y + (int64_t) blockIdx.x * ldy;
-    const uint4* h4 = reinterpret_cast<const uint4*>(row);
-    float4* f4 = reinterpret_cast<float4*>(row);
-    const int n8 = N >> 3;
-    const int tid = threadIdx.x;
-    const int stride = blockDim.x;
-    uint4 v[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int idx = tid + k * stride;
-        if (idx < n8) v[k] = h4[idx];
-    }
-    __syncthreads();
-    int bad = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int idx = tid + k * stride;
-        if (idx < n8) {
-            const __half2* h2 = reinterpret_cast<const __half2*>(&v[k]);
-            const float2 a = __half22float2(h2[0]);
-            const float2 b = __half22float2(h2[1]);
-            const float2 c = __half22float2(h2[2]);
-            const float2 d = __half22float2(h2[3]);
-            if (check_nf) {
-                bad += (!isfinite(a.x)) + (!isfinite(a.y)) + (!isfinite(b.x)) + (!isfinite(b.y)) +
-                       (!isfinite(c.x)) + (!isfinite(c.y)) + (!isfinite(d.x)) + (!isfinite(d.y));
-            }
-            f4[2 * idx + 0] = make_float4(a.x, a.y, b.x, b.y);
-            f4[2 * idx + 1] = make_float4(c.x, c.y, d.x, d.y);
-        }
-    }
-    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
-}
-
-template<int S>
-__global__ void reduce_widen_sm60(const __half* __restrict__ partials, float* __restrict__ Y, int N, int ldy,
-                                  int64_t stride_h, int check_nf) {
-    const int row = blockIdx.x;
-    float4* dst4 = reinterpret_cast<float4*>(Y + (int64_t) row * ldy);
-    const int n8 = N >> 3;
-    int bad = 0;
-    for (int idx = threadIdx.x; idx < n8; idx += blockDim.x) {
-        float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const uint4* src4 = reinterpret_cast<const uint4*>(partials + s * stride_h + (int64_t) row * N);
-            const uint4 v = src4[idx];
-            const __half2* h2 = reinterpret_cast<const __half2*>(&v);
-            const float2 a = __half22float2(h2[0]);
-            const float2 b = __half22float2(h2[1]);
-            const float2 c = __half22float2(h2[2]);
-            const float2 d = __half22float2(h2[3]);
-            s0.x += a.x; s0.y += a.y; s0.z += b.x; s0.w += b.y;
-            s1.x += c.x; s1.y += c.y; s1.z += d.x; s1.w += d.y;
-        }
-        if (check_nf) {
-            bad += (!isfinite(s0.x)) + (!isfinite(s0.y)) + (!isfinite(s0.z)) + (!isfinite(s0.w)) +
-                   (!isfinite(s1.x)) + (!isfinite(s1.y)) + (!isfinite(s1.z)) + (!isfinite(s1.w));
-        }
-        dst4[2 * idx + 0] = s0;
-        dst4[2 * idx + 1] = s1;
-    }
-    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
-}
-
-int hgemm_sm60_mode() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_HGEMM_SM60");
-        return v ? std::atoi(v) : 0;
-    }();
-    if (env <= 0 || current_cc() != 60) return 0;
-    return env;
-}
-
-int hgemm_sm60_check() {
-    static const int chk = [] {
-        const char* v = std::getenv("STRATA_HGEMM_CHECK");
-        const int on = v && std::atoi(v) != 0 ? 1 : 0;
-        if (on) {
-            std::atexit([] {
-                unsigned long long nf = 0;
-                if (cudaMemcpyFromSymbol(&nf, g_hgemm_nonfinite_sm60, sizeof nf) == cudaSuccess)
-                    std::fprintf(stderr, "prefill hgemm sm60: total non-finite FP16 outputs = %llu\n", nf);
-            });
-        }
-        return on;
-    }();
-    return chk;
-}
-
-bool hgemm_sm60_takes_dense(int mode, int64_t T, int64_t N, int64_t K) {
-    if (mode >= 1) {
-        if (K == 2560 && (N == 10240 || N == 12288 || N == 6144)) return T >= 128;
-        if (N == 2560 && (K == 6144 || K == 4096)) return T >= 256;
-        if (K == 2048 && (N == 8192 || N == 4096)) return T >= 128;                  // q4_lite GDN/QSA/gate
-        if (N == 2048 && K == 4096) return T >= 256;                                 // q4_lite Out proj
-    }
-    if (mode >= 3) {
-        if ((N == 320 && K == 10240) || (N == 10240 && K == 320)) return T >= 256;
-        if ((N == 256 && K == 8192) || (N == 8192 && K == 256)) return T >= 256;     // q4_lite HC down/up
-    }
-    return false;
-}
-
-int hgemm_sm60_moe_splitk(int mode, int64_t T, int64_t N, int64_t K) {
-    if (mode < 2) return 0;
-    if ((N == 1280 && K == 2560) || (N == 1024 && K == 2048)) {
-        if (T < 48) return 0;
-        if (T < 256) return 8;
-        if (T < 768) return 4;
-        return 2;
-    }
-    if ((N == 2560 && K == 640) || (N == 2048 && K == 512)) {
-        if (T < 48) return 0;
-        if (T < 224) return 4;
-        if (T < 448) return 2;
-        return 1;
-    }
-    return 0;
-}
-#endif
 }  // namespace
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
-#else
 void gemm_set_dense_f32(int) {}
-#endif
 
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
     (void) X; (void) ldx; (void) W; (void) Y; (void) T; (void) N; (void) K;
@@ -764,11 +566,7 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
-    return false;
-#else
     return bf16_path() == 1;
-#endif
 }
 __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -780,11 +578,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
     const float alpha = 1.0f;
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    constexpr bool kPascalPath = true;
-#else
     constexpr bool kPascalPath = false;
-#endif
     if (const int path = K > 0 ? bf16_path() : 0; (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
         // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
         // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
@@ -813,18 +607,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             for (int64_t n0 = 0; n0 < N; n0 += w_rows) {
                 const int64_t nn = std::min<int64_t>(w_rows, N - n0);
                 if (path == 2) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
-                    float* const wf = reinterpret_cast<float*>(tc_w_);
-                    float* const xf = reinterpret_cast<float*>(tc_x_);
-                    bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
-                    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
-                        const int64_t n = std::min<int64_t>(x_rows, T - t0);
-                        bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
-                        ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) nn, (int) n, (int) K, &alpha,
-                                       wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy + n0, (int) ldy),
-                           "cublasSgemm (bf16 on Pascal)");
-                    }
-#endif
                 } else {
                     bf16_to_f16(W + n0 * K, tc_w_, nn * K, (cudaStream_t) stream_);
                     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
@@ -947,15 +729,6 @@ void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float*
 }
 void* Gemm::ensure_handle_nows() {
     if (handle_nows_) return handle_nows_;
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    cublasHandle_t h0 = nullptr;
-    if (cublasCreate(&h0) == CUBLAS_STATUS_SUCCESS) {
-        note(cublasSetStream(h0, (cudaStream_t) stream_), "cublasSetStream (nows)");
-        note(cublasSetWorkspace(h0, nullptr, 0), "cublasSetWorkspace (nows)");
-        note(cublasSetMathMode(h0, CUBLAS_DEFAULT_MATH), "cublasSetMathMode (nows)");
-        handle_nows_ = h0;
-    }
-#endif
     return handle_nows_;
 }
 
@@ -969,99 +742,6 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     const float alpha = 1.0f;
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    // Tesla P100 (sm_60 only), opt-in STRATA_HGEMM_SM60=1|2|3: native 18.7 TFLOPS HFMA2 cublasHgemm
-    if (const int hm = beta == 0.0f ? hgemm_sm60_mode() : 0;
-        hm > 0 && N <= 16384 && (N & 7) == 0 && (ldy & 3) == 0 && ((uintptr_t) Y & 15u) == 0) {
-        const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
-        if (!from_native) {
-            if (int S = hgemm_sm60_moe_splitk(hm, T, N, K); S > 0) {
-                if (cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows(); h0 != nullptr) {
-                    static bool said_moe = false;
-                    if (!said_moe) {
-                        said_moe = true;
-                        std::fprintf(stderr, "prefill gemm: Tesla P100 DMA-free Split-K HFMA2 MoE active (STRATA_HGEMM_SM60=%d)\n", hm);
-                    }
-                    const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
-                    while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) T * 2 > ws_bytes_)) S >>= 1;
-                    if (S > 1) {
-                        const int64_t ks = K / S;
-                        const int64_t stride_h = N * T;
-                        ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) ks, &ha1,
-                                                     reinterpret_cast<const __half*>(W), (int) K, (long long) ks,
-                                                     reinterpret_cast<const __half*>(X), (int) K, (long long) ks, &hb0,
-                                                     reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
-                           "cublasHgemmStridedBatched (STRATA_HGEMM_SM60)");
-                        const unsigned threads = (unsigned) std::min<int64_t>(512, (((N >> 3) + 31) & ~31));
-                        const int chk = hgemm_sm60_check();
-                        if (S == 8)
-                            reduce_widen_sm60<8><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
-                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
-                        else if (S == 4)
-                            reduce_widen_sm60<4><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
-                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
-                        else
-                            reduce_widen_sm60<2><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
-                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
-                        return;
-                    }
-                    cublasStatus_t st1 = cublasGemmEx(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1, W,
-                                                      CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &hb0, Y, CUDA_R_16F,
-                                                      (int) (2 * ldy), CUBLAS_COMPUTE_16F, CUBLAS_GEMM_ALGO1);
-                    if (st1 != CUBLAS_STATUS_SUCCESS) {
-                        st1 = cublasHgemm(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
-                                          reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X),
-                                          (int) K, &hb0, reinterpret_cast<__half*>(Y), (int) (2 * ldy));
-                    }
-                    ck(st1, "cublasGemmEx/Hgemm f16 no-ws (STRATA_HGEMM_SM60)");
-                    const unsigned blk = (N <= 2048) ? 256u : 512u;
-                    widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
-                    return;
-                }
-            }
-        } else if (hgemm_sm60_takes_dense(hm, T, N, K)) {
-            static bool said_h = false;
-            if (!said_h) {
-                said_h = true;
-                std::fprintf(stderr, "prefill gemm: Tesla P100 native HFMA2 dense cublasHgemm + in-place widen active (STRATA_HGEMM_SM60=%d)\n", hm);
-            }
-            ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
-                           reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X), (int) K, &hb0,
-                           reinterpret_cast<__half*>(Y), (int) (2 * ldy)),
-               "cublasHgemm (STRATA_HGEMM_SM60)");
-            const unsigned blk = (N <= 2048) ? 256u : 512u;
-            widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
-            return;
-        }
-    }
-    // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
-    if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
-        const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
-        const int64_t x_rows = (T + n_sl - 1) / n_sl;
-        // grow() frees a buffer an earlier GEMM on this stream may still read
-        if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * x_rows * K) cudaStreamSynchronize((cudaStream_t) stream_);
-        if (grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
-            static bool said = false;
-            if (!said) {
-                said = true;
-                std::fprintf(stderr, "prefill gemm: the dense projections' FP16 GEMMs run as cublasSgemm on FP32 copies "
-                                     "(STRATA_DENSE_F32=1; gemm_f32_parity checks the bits against this cuBLAS)\n");
-            }
-            float* const wf = reinterpret_cast<float*>(tc_w_);
-            float* const xf = reinterpret_cast<float*>(tc_x_);
-            f16_to_f32(W, wf, N * K, (cudaStream_t) stream_);
-            for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
-                const int64_t n = std::min<int64_t>(x_rows, T - t0);
-                f16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
-                ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf, (int) K,
-                               xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-                   "cublasSgemm (FP16 operands, STRATA_DENSE_F32)");
-            }
-            return;
-        }
-        cudaGetLastError();   // no room for the copies: the FP16 call below
-    }
-#endif
     const auto f16_gemm = [&](cublasGemmAlgo_t algo) {
         return cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha,
                             W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
@@ -1104,11 +784,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         std::fprintf(stderr, "prefill gemm: a padded X (ldx %lld, K %lld) has no path on this card and could not be "
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
-    }
-    if (strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
-                                             scratch_, scratch_elems_, stream_)) {
-        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
-        return;
     }
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {

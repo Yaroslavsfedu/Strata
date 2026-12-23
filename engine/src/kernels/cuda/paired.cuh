@@ -10,7 +10,7 @@ template<int K>
 __global__ void __launch_bounds__(1024,1)
 paired_w32(const uint8_t* w0,float* y0,int n0,const uint8_t* w1,float* y1,int n1,
            const uint8_t* w2,float* y2,int n2,const uint8_t* x,int cols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     static_assert(K==2048 || K==4096);
     extern __shared__ __align__(16) unsigned char space[];
     auto* buf=reinterpret_cast<Stage*>(space);

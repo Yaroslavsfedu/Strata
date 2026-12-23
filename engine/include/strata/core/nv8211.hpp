@@ -17,8 +17,6 @@
 //   STRATA_SM121_PERF=1   12.1 (GB10, DGX Spark)
 //   STRATA_SM89_PERF=1    8.9 (RTX 40 / Ada)
 //   STRATA_SM86_PERF=1    8.6 (RTX 30 / RTX A-series)
-//   STRATA_SM70_PERF=1    7.0 (Volta; a V100 4K prompt was 4.8 % slower with them, review S6)
-//   STRATA_SM60_PERF=1    6.0 / 6.1 (Pascal)
 // Other architectures (7.5, 8.0, 9.0 ...) only with STRATA_NV8211=1.  The SM*_PERF switches also govern the released per-architecture bundles
 // of nv_defaults (unset or "1": on, as in 0.1.75.1; "0": off), so "1" changes nothing there.  NOTE: STRATA_SM120_PERF=0 is NOT the released
 // path: 0.1.75.1 itself turns its sm_120 bundle off with it (slower, as the gate saw); STRATA_NV8211=0 or nothing set is the released path.
@@ -94,8 +92,6 @@ inline const char* nv8211_arch_env(int cc) {
         case 121: return std::getenv("STRATA_SM121_PERF");
         case 89: return std::getenv("STRATA_SM89_PERF");
         case 86: return std::getenv("STRATA_SM86_PERF");
-        case 70: return std::getenv("STRATA_SM70_PERF");
-        case 60: case 61: return std::getenv("STRATA_SM60_PERF");
         default: return nullptr;
     }
 }

@@ -46,11 +46,7 @@ inline bool supports_kv_fmt(int kv_fmt) noexcept {
 
 namespace detail {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
-#define GLIMMER_ADA_ATTN_DEV 1
-#else
 #define GLIMMER_ADA_ATTN_DEV 0
-#endif
 
 constexpr int kHeadDim = 128;
 constexpr float kLog2e = 1.4426950408889634074f;

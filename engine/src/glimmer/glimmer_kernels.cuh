@@ -22,7 +22,7 @@ enum class KvCacheFmt : int {
 
 // Pre-SM80 safe BF16 <-> FP32 bit-shift shims (works cleanly on SM70/SM75 as well as SM80+).
 __host__ __device__ __forceinline__ float glimmer_bf16_to_f32(__nv_bfloat16 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __bfloat162float(v);
 #else
     uint16_t raw;
@@ -39,7 +39,7 @@ __host__ __device__ __forceinline__ float glimmer_bf16_to_f32(__nv_bfloat16 v) {
 }
 
 __host__ __device__ __forceinline__ __nv_bfloat16 glimmer_f32_to_bf16(float f) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     return __float2bfloat16_rn(f);
 #else
 #if defined(__CUDA_ARCH__)
@@ -965,7 +965,7 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
 
 __device__ __forceinline__ void mma_f16_m16n8k16(
     float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
@@ -1940,7 +1940,7 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)
+#if !defined(__CUDA_ARCH__)
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2203,7 +2203,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_q8(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2638,7 +2638,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_kvq(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
@@ -3649,7 +3649,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_qad(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -4038,7 +4038,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -6080,7 +6080,7 @@ inline void launch_dflash_selector_chain15(
 
 // Double-buffered cp.async + Q_TILE=8 FlashAttention-2 prefill (FP16 KV).
 __device__ __forceinline__ void cp_async_cg_16b(void* smem_ptr, const void* gmem_ptr, bool pred) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     const uint32_t src_bytes = pred ? 16u : 0u;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -6091,14 +6091,14 @@ __device__ __forceinline__ void cp_async_cg_16b(void* smem_ptr, const void* gmem
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 #endif
 }
@@ -6109,7 +6109,7 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_tc_prefill_q8t_async(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int Q_TILE = 8;
     constexpr int K_TILE = 32;
     constexpr int D_PAD  = 136;

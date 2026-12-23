@@ -574,7 +574,7 @@ __global__ void __launch_bounds__(128, 3) k_bp_stage1_tc(
     float* __restrict__ ub_out,
     unsigned long long* __restrict__ seed_pack,
     unsigned int* __restrict__ max_lb) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int kActPad = 272;                          // 256B + 16B odd-stride pad -> 0 bank conflicts
     __shared__ __align__(16) uint8_t s_hi[64][144];       //  9,216 B (64 rows x 128B + 16B odd pad)
     __shared__ float s_ep[64][4];                         //  1,024 B
@@ -820,7 +820,7 @@ __global__ void __launch_bounds__(128, 3) k_bp_draft_scan_tc(
     int V, int ndraft,
     float* __restrict__ cval_out,
     int32_t* __restrict__ cidx_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     __shared__ __align__(16) int8_t s_xq[8][kK];        // 16,384 B
     __shared__ __align__(16) uint8_t s_hi[64][144];     //  9,216 B (128B/row + 16B odd-stride pad -> 0 bank conflicts)
     __shared__ float s_ep[64][4];                       //  1,024 B (4 group scales per row per superblock)

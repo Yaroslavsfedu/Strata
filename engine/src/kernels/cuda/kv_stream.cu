@@ -304,7 +304,7 @@ int pow2_shift(int v) {
 
 template <typename T>
 __device__ __forceinline__ T ld_ro(const T* p) {
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     return __ldg(p);
 #else
     return *p;
@@ -312,7 +312,7 @@ __device__ __forceinline__ T ld_ro(const T* p) {
 }
 
 __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     return __ldcs(p);
 #else
     return *p;
@@ -320,7 +320,7 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
     __stcs(p, v);
 #else
     *p = v;

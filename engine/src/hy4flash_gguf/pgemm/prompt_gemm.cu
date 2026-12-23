@@ -65,7 +65,7 @@ __device__ __forceinline__ std::uint32_t ld16(const std::uint8_t* p) {
 }
 
 __device__ __forceinline__ int dp4a_(std::uint32_t a, std::uint32_t b, int c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(__CUDA_ARCH__)
     return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
 #else
     for (int i = 0; i < 4; ++i)
@@ -104,7 +104,7 @@ __device__ __forceinline__ void elem6(float& F, int isum, float f1, float da) {
     F = __fmaf_rn(__int2float_rn(isum), __fmul_rn(f1, da), F);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ void mma_k32(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
@@ -275,7 +275,7 @@ pg_kernel(const Params p) {
         }
 
         // ---- the integer products and the float scales
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
         if constexpr (MMA) {
             constexpr int MI = WM / 16, NI = WN / 8;
             const int g = lane >> 2, t = lane & 3;
@@ -383,7 +383,7 @@ pg_kernel(const Params p) {
             p.dst[o * p.ld_dst + j] = v;
         }
     };
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     if constexpr (MMA) {
         constexpr int MI = WM / 16, NI = WN / 8;
         const int g = lane >> 2, t = lane & 3;

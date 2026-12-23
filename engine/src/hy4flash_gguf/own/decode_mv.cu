@@ -40,7 +40,7 @@ constexpr int kMaxGridY = 65535;
 std::atomic<int> g_rows_override{0};
 
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;

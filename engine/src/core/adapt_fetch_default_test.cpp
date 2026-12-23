@@ -38,7 +38,7 @@ static bool in(const std::vector<std::string>& v, const char* k) {
 int main() {
     using namespace strata::core;
     const uint64_t GiB = 1ull << 30;
-    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
+    unset("STRATA_SM120_PERF"); unset("STRATA_SM86_PERF");
     unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH"); unset("STRATA_Q4_OPT"); unset("STRATA_Q4_ARCH");
 
     // the card rule: compute capability 12.x, 0 < memory <= 16 GiB
@@ -58,9 +58,6 @@ int main() {
     CHECK(adapt_fetch_default_card(8, 6, 8 * GiB));                      // RTX 3070 8 GB (Track 6A)
     CHECK(adapt_fetch_default_card(8, 6, 12 * GiB));                     // RTX 3060 12 GB (Track 6A)
     CHECK(!adapt_fetch_default_card(8, 6, 16 * GiB));                    // RTX A4000 16 GB (> 13 GiB)
-    CHECK(adapt_fetch_default_card(8, 9, 8 * GiB));                      // RTX 4060 8 GB (Track 6A)
-    CHECK(adapt_fetch_default_card(8, 9, 12 * GiB));                     // RTX 4070 / 4070 Ti 12 GB (Track 6A)
-    CHECK(!adapt_fetch_default_card(8, 9, 16 * GiB));                    // RTX 4080 16 GB (> 13 GiB)
     CHECK(!adapt_fetch_default_card(9, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(10, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(6, 0, 16 * GiB));                    // P100 16 GB
@@ -86,11 +83,9 @@ int main() {
 #ifdef STRATA_Q4_OPT
     constexpr size_t kSm120Base = 27;      // 20 base + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
     constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
-    constexpr size_t kSm121Base = 19;      // 17 base + Q4_D_PDL + SMALL_UNR
 #else
     constexpr size_t kSm120Base = 20;
     constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
-    constexpr size_t kSm121Base = 17;
 #endif
     // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + VHEAD_BITPLANE (>= 22 GiB) + kSm120BigExtra for > 16 GiB
     {
@@ -107,22 +102,16 @@ int main() {
         put("STRATA_SM120_PERF", "0");
         CHECK(nv_default_env(12, 0, false, 12 * GiB).empty());          // STRATA_SM120_PERF=0 leaves the whole table out, the switch with it
         unset("STRATA_SM120_PERF");
-        CHECK(nv_default_env(12, 1, false, 12 * GiB).size() == kSm121Base + 1);     // a 12.1 part: base + ADAPT_FETCH when <= 16 GiB
-        CHECK(nv_default_env(12, 1, false, 121 * GiB).size() == kSm121Base + 1 &&
-              has(nv_default_env(12, 1, false, 121 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1") &&
-              lacks(nv_default_env(12, 1, false, 121 * GiB), "STRATA_ADAPT_FETCH"));
     }
-    // sm_86 & sm_89 <= 13 GiB get ADAPT_FETCH=2; > 13 GiB and older/DC architectures do not
+    // sm_86 <= 13 GiB gets ADAPT_FETCH=2; > 13 GiB and every other architecture's table is gone
     CHECK(has(nv_default_env(8, 6, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
-    CHECK(has(nv_default_env(8, 9, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(lacks(nv_default_env(8, 6, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
-    CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+    CHECK(nv_default_env(12, 1, false, 12 * GiB).empty());               // GB10: no table any more
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(8, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(9, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(10, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
-    CHECK(has(nv_default_env(10, 0, false, 32 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1"));
 
     // apply_nv_defaults: sets the environment where the user has not
     {

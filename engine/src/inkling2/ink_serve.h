@@ -39,9 +39,6 @@ inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-#ifndef _MSC_VER
-inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-#endif
 inline void proto(const char* fmt, ...) {
     char buf[1024];
     va_list ap;

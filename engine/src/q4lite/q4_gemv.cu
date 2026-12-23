@@ -17,7 +17,7 @@ namespace strata::q4lite::gpu {
 namespace {
 
 __device__ __forceinline__ int s8_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     int r = c;

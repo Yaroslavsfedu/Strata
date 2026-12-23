@@ -41,7 +41,7 @@ struct __align__(4) Q81Block {
 static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes");
 
 __device__ __forceinline__ int tc16_dp4a(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     const int8_t a0 = static_cast<int8_t>(a & 0xFF);
@@ -57,7 +57,7 @@ __device__ __forceinline__ int tc16_dp4a(int a, int b, int c) {
 }
 
 __device__ __forceinline__ void tc16_cp_async_16(void* smem_dst, const void* gmem_src, bool ok) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     const unsigned smem = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                  :: "r"(smem), "l"(gmem_src), "r"(ok ? 16 : 0) : "memory");
@@ -68,14 +68,14 @@ __device__ __forceinline__ void tc16_cp_async_16(void* smem_dst, const void* gme
 }
 
 __device__ __forceinline__ void tc16_cp_async_commit() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void tc16_cp_async_wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     if constexpr (N == 0) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
     } else if constexpr (N == 1) {
@@ -116,7 +116,7 @@ __device__ __forceinline__ float smem_f16_a2(const uint8_t* p) {
 
 // Turing SM75+ INT8 Tensor Core m8n8k16 primitive.
 __device__ __forceinline__ void mma_s8_m8n8k16(int32_t d[2], uint32_t a0, uint32_t b0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     asm volatile(
         "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
         "{%0, %1}, {%2}, {%3}, {%4, %5};"
@@ -248,7 +248,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q4k_cpasync(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -424,7 +424,7 @@ template <int QTYPE, int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq3_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS (18) or IQ3_S (21)");
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -636,7 +636,7 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
     const uint8_t* __restrict__ w2, float* y2, int n2,
     const uint8_t* __restrict__ w3, float* y3, int n3,
     const Q81Block* xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -827,7 +827,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_q5k_cpasync(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1009,7 +1009,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256) k_tc16_iq2s_2stage(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1293,7 +1293,7 @@ inline bool launch_tc16_iq2s(const void* weights, const void* x_q8_1, float* y,
 static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int T, int N, int K) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = 32;
     constexpr int BN = 64;
     const int tid = static_cast<int>(threadIdx.x);
@@ -1448,7 +1448,7 @@ template <int QTYPE>
 __global__ void __launch_bounds__(256) k_tc_prefill_iq3_smem(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int T, int N, int K) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS (18) or IQ3_S (21)");
     constexpr int BM = 32;
     constexpr int BN = 64;

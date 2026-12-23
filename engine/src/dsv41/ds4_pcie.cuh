@@ -55,7 +55,7 @@ __device__ __forceinline__ unsigned long long pull_clock() {
 }
 
 __device__ __forceinline__ void pull_nap() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
     __nanosleep(500);
 #endif
 }

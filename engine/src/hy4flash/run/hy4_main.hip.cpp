@@ -11,7 +11,6 @@
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_serve.hip.h"
-#include "strata/core/volta_forever.hpp"
 #if defined(__linux__) && !HY4_CUDA
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -348,9 +347,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #if HY4_CUDA
-    if (strata::core::apply_default_cuda_module_loading()) {
-        std::fprintf(stderr, "[gpu] volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
-    }
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     std::string model, engram, tok_path, out_dir = ".", vision_path, dfly_override;
     std::vector<std::string> image_files;

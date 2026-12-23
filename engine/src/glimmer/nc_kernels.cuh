@@ -15,7 +15,7 @@ namespace strata::nemochonk {
 
 // Cleanroom DP4A intrinsic: hardware __dp4a on SM61+, exact 4-byte software dot otherwise.
 __device__ __forceinline__ int glimmer_dp4a_impl(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     const int8_t a0 = static_cast<int8_t>(a & 0xFF);

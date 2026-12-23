@@ -16,14 +16,8 @@ inline std::string no_gpu_code_message(const std::string& engine, const std::str
     const int cc = cc_major * 10 + cc_minor;
     std::string m = "this " + engine + " has no GPU code for " + card + " (compute capability " + std::to_string(cc_major) + "." +
                     std::to_string(cc_minor) + "): " + cuda_error + ". ";
-    if (cc < 75) {
-        m += "The CUDA 13 engine packages hold sm_75 and newer; a Pascal or Volta card needs the CUDA 12 engine package "
-             "(setup: --cuda 12), or a build with CUDA 12.x and -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=" +
-             std::to_string(cc);
-    } else {
-        m += "Use the engine package made for this card (strata update; setup picks it), or rebuild with -DCMAKE_CUDA_ARCHITECTURES=" +
-             std::to_string(cc);
-    }
+    m += "This engine is built for sm_86 and sm_120 only; rebuild it with -DCMAKE_CUDA_ARCHITECTURES=" +
+         std::to_string(cc) + " for this card.";
     return m;
 }
 

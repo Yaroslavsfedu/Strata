@@ -42,7 +42,7 @@ inline bool supports_kv_fmt(int kv_fmt) noexcept {
 
 namespace detail {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
 #define GLIMMER_FATC_SM80 1
 #else
 #define GLIMMER_FATC_SM80 0

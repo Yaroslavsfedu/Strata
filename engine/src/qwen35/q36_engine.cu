@@ -30,7 +30,6 @@
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/own_only_switches.hpp"
-#include "strata/core/volta_forever.hpp"
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -3619,15 +3618,6 @@ struct Engine {
             const cudaError_t ei = (ec == cudaSuccess && graph != nullptr) ? cudaGraphInstantiate(&gx, graph, 0) : ec;
             if (graph != nullptr) (void) cudaGraphDestroy(graph);
             if (ei != cudaSuccess) {
-                if (strata::core::volta_forever_active()) {
-                    (void) cudaGetLastError();
-                    std::fprintf(stderr, "strata-q36: CUDA Graph instantiate returned %s under volta-forever "
-                                         "(sm_70 512-thread graph limit); running stream launches\n",
-                                 cudaGetErrorString(ei));
-                    use_graph = false;
-                    body();
-                    return;
-                }
                 CK(ei);
             }
         }
@@ -5418,15 +5408,13 @@ int strata::qwen35::run(int argc, char** argv) {
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
-    if (strata::core::apply_default_cuda_module_loading()) {
-        std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
-    }
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     setenv("STRATA_Q8_PACKED", "1", 0);   // the packed Q8_0 decode copy unless STRATA_Q8_PACKED is set otherwise
     setenv("STRATA_MMQ_KQ", "1", 0);      // the K-quant MMQ prompt kernels (every expert of this family is a K-quant)
     // Strata's fused prompt kernels for this family's formats (moe_fused_iq_q36.cu): the K-quant, Q6_K and Q8_0 gate/up
-    // instances are opt-in for Flash-Next's packs; this engine sets them up by default (=0 keeps a format on MMQ), and in a build without MMQ the Turing set-up too
+    // instances are opt-in for Flash-Next's packs; this engine sets them up by default (=0 keeps a format on MMQ)
     // (own_only_switches.hpp, q36_entry_switches: the same switches on both entries, strata --model and the standalone strata-q36)
-    for (const char* v : strata::prefill::q36_entry_switches(MMQ::built())) {
+    for (const char* v : strata::prefill::q36_entry_switches()) {
         setenv(v, "1", 0);
     }
     // (HIP: gfx12 cards take the fused kernels through the same value: fused_tile::q36_takes_gfx12; other cards keep their route)

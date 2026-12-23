@@ -20,11 +20,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
-#if defined(__linux__)
 #include <cctype>
 #include <climits>
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 

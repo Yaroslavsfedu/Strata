@@ -12,14 +12,9 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
-#if FNX_HIP
-#include "hip/rccl.h"
-#endif
 
 #include <cublas_v2.h>
-#if !FNX_HIP
 #include <cublasLt.h>
-#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -350,15 +345,6 @@ struct Engine::Pf {
     std::vector<std::function<void()>> post;
     int dev = 0;
     unsigned seq = 0;
-#if FNX_HIP
-    // FNX_PF_PEER small-chunk sum (pf_common.cuh k_pfa_*): this card's mailbox [2 sets][NCARD senders][a2a_rows * N] f32 and flags [NCARD], the peers' pointers, the push kernel's counter
-    int a2a_rows = 0;
-    float4* a2a_box = nullptr;
-    unsigned* a2a_flag = nullptr;
-    unsigned* a2a_cnt = nullptr;
-    float4** a2a_peer_box_d = nullptr;     // device arrays of the peers' pointers (kernel arguments)
-    unsigned** a2a_peer_flag_d = nullptr;
-#endif
     // attention partials (attn_prompt's blocks per owner card) and those received from the other cards; each card's
     // receive slots and flags (slot k: from card + k + 1). FNX_PF_ATTN_DEC=1: the decode attention
     bool attn_dec = false;
@@ -406,7 +392,6 @@ struct Engine::Pf {
     // sets by the swap's number), hg_flags[set][piece] set by the other card's stream (the swap's number); rg_*: the same for the residual
     // streams R at the end of the pass (the draft layer reads every row of R).
     bool down_lt = false;                // the cublasLt algorithm was found (NVIDIA only; HIP never sets it, but the hyper-connection checks read it)
-#if !FNX_HIP
     // the hyper-connection down GEMM (320 x 10240, K = 10240) through cublasLt with ONE algorithm whose rows do not depend on the number of rows
     // (found at start by pf_lt_calibrate: equal to cublasGemmEx's choice at 4096 rows, and the same rows at 2048); FNX_PF_HCSPLIT only. cublasGemmEx
     // picks split-K 5 at 4096 rows and a k16 kernel at 2048, which rounds differently
@@ -421,7 +406,6 @@ struct Engine::Pf {
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 0;
     std::vector<LtShape> lt_shapes;
-#endif
     bool hcs = false;
     int hcs_mode = 0;                    // FNX_PF_HCSPLIT=1: only passes of whole 4096-row chunks are split (bit-identical to the unsplit path when the calibration found an algorithm); 2: any chunk of 512 rows or more (the last bits differ)
     int hg_pieces = 4;
@@ -500,7 +484,6 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
     const float one = 1.0f, zero = 0.0f;
     ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, cols, x, cols, &zero, out, ldo), "sgemm");
 }
-#if !FNX_HIP
 // the Lt problem for n rows of the down GEMM (cached): out[t][r] = W[r] . X[t], W f16 [LR][D], X f16 [n][D], out f32 [n][LR]
 Engine::Pf::LtShape& pf_lt_shape(Engine::Pf& p, int n) {
     for (Engine::Pf::LtShape& s : p.lt_shapes)
@@ -618,16 +601,13 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
                  p.down_lt ? "through cublasLt with an algorithm that gives the same rows at 2048 and 4096 rows (and cublasGemmEx's at 4096)"
                            : "has no row-count-independent algorithm: the split's results differ in the last bits from the unsplit path's");
 }
-#endif
 
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr) {
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
-#if !FNX_HIP
     if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, p.xh, C, p.lo32, s)))
-#endif
         pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
     k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
     k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
@@ -723,34 +703,6 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool own_out = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C);
-#if FNX_HIP
-    if (p.rccl) {
-        const RcclApi& api = *(const RcclApi*) p.rc_api;
-        const size_t n = (size_t) C * N;
-        if (p.rc_f32) {   // FNX_PF_RCCL_F32=1: the f32 rows summed in place (twice the bytes of the f16 sum, no rounding of the cards' parts)
-            const int r = api.AllReduce(x, x, n, RCCL_FLOAT32, RCCL_SUM, p.rc_comm, (void*) s);
-            if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
-            return;
-        }
-        __half* buf = p.ring_ce.dag[seq & 1u];
-        k_pfr_pack<<<grid_for(n / 2), 256, 0, s>>>((const float2*) x, (int) (n / 2), (__half2*) buf, err);
-        const int r = api.AllReduce(buf, buf, n, RCCL_FLOAT16, RCCL_SUM, p.rc_comm, (void*) s);
-        if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
-        p.post.push_back([&p, buf, x, n, err, s] { k_pfr_out_chk<<<grid_for(n / 2), 256, 0, s>>>((const __half2*) buf, (float2*) x, (int) (n / 2), err); });
-        ckc(cudaGetLastError(), "ring");
-        return;
-    }
-#endif
-#if FNX_HIP
-    if (p.a2a_rows > 0 && C <= p.a2a_rows && !own_out) {   // a small chunk: all-to-all and a local sum, one cross-card latency (bit-identical to the ring)
-        const size_t slot4 = (size_t) p.a2a_rows * N / 4, set_off4 = (size_t) (seq & 1u) * NCARD * slot4;
-        const int n4 = C * N / 4;
-        k_pfa_push<<<grid_for((size_t) n4), 256, 0, s>>>((const float4*) x, n4, p.a2a_peer_box_d, p.a2a_peer_flag_d, p.a2a_cnt, g, seq, set_off4, slot4);
-        k_pfa_sum<<<grid_for((size_t) n4), 256, 0, s>>>(x, C, p.a2a_box, p.a2a_flag, g, seq, set_off4, slot4, err);
-        ckc(cudaGetLastError(), "ring (small chunk)");
-        return;
-    }
-#endif
     pf_ring_run(p.ring_ce, p.dev, g, x, C, seq, err, s, own_out);
     ckc(cudaGetLastError(), "ring");
 }
@@ -837,9 +789,6 @@ void Engine::pf_seq_reset(unsigned start) {
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
         ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
-#if FNX_HIP
-        if (p.a2a_flag) ckc(cudaMemset(p.a2a_flag, 0, NCARD * sizeof(unsigned)), "small-chunk sum flags");
-#endif
         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
         if (p.hcs) {
             for (unsigned* f : p.hg_flags) std::memset(f, 0, 8 * sizeof(unsigned));
@@ -978,12 +927,6 @@ void Engine::prefill_alloc() {
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
             r.send = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
-#if FNX_HIP
-                if (pf_peer_) {   // device memory on this card: the previous card's kernels store into it
-                    for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = ppalloc<__half>(share);
-                    r.ag[k] = ppalloc<__half>((size_t) pf_c_ * N);
-                } else
-#endif
                 {
                     for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = hpalloc<__half>(share);   // a slot per reduce hop
                     r.ag[k] = hpalloc<__half>((size_t) pf_c_ * N);
@@ -991,34 +934,9 @@ void Engine::prefill_alloc() {
                 for (int h = 0; h < NCARD - 1; ++h) r.din[h][k] = palloc<__half>(share);
                 r.dag[k] = palloc<__half>((size_t) pf_c_ * N);
             }
-#if FNX_HIP
-            if (pf_peer_) r.flags = ppalloc<unsigned>(2 * PF_RING_STEPS);
-            else
-#endif
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
-#if FNX_HIP
-            if (pf_peer_) {   // the small-chunk sum: FNX_PF_A2A_ROWS rows at most (0: always the ring)
-                const long long ar = env_int("FNX_PF_A2A_ROWS", 256);
-                p->a2a_rows = (int) std::min<long long>(std::max<long long>(ar, 0), pf_c_);
-                if (p->a2a_rows > 0) {
-                    p->a2a_box = ppalloc<float4>((size_t) 2 * NCARD * p->a2a_rows * N / 4);
-                    p->a2a_flag = ppalloc<unsigned>(NCARD);
-                    p->a2a_cnt = palloc<unsigned>(1);
-                    p->a2a_peer_box_d = palloc<float4*>(NCARD);
-                    p->a2a_peer_flag_d = palloc<unsigned*>(NCARD);
-                }
-            }
-#endif
         }
         p->dev = b.dev;
-#if FNX_HIP
-        if (rccl_on_) {
-            p->rccl = true;
-            p->rc_f32 = env_int("FNX_PF_RCCL_F32", 0) != 0;
-            p->rc_api = &static_cast<RcclState*>(rccl_.get())->api;
-            p->rc_comm = static_cast<RcclState*>(rccl_.get())->comm[(size_t) c];
-        }
-#endif
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
         p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
@@ -1040,13 +958,7 @@ void Engine::prefill_alloc() {
             ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
             own_event(e);
         }
-#if FNX_HIP
-        // HIP: the copy-engine receive is opt-in (FNX_PF_DMA=1, see r.dma above: a DMA read of a peer's host stores was not always complete on gfx1201), so the attention
-        // partials' copy is opt-in too: FNX_PFX_ATTN_DMA=1 turns it on
-        p->attn_dma = env_int("FNX_PFX_ATTN_DMA", 0) != 0;
-#else
         p->attn_dma = env_int("FNX_PFX_ATTN_DMA", 1) != 0;   // on by default (3.3-5.6% on 32K and 62.9K IQ3_S prompts, bit-identical logits); FNX_PFX_ATTN_DMA=0 turns it off
-#endif
         if (p->attn_dma) {
             for (int s2 = 0; s2 < 2; ++s2) {
                 p->arecv_dev[s2] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
@@ -1063,9 +975,7 @@ void Engine::prefill_alloc() {
         {
             // the hyper-connection split (below) wants 4 chunks to a pass: a chunk's swap and sum then hide behind the other chunks' work (2: no gain)
             bool hcs_wanted = false;
-#if !FNX_HIP
             hcs_wanted = NCARD == 2 && !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0 && env_int("FNX_PF_HCSPLIT", 1) != 0;
-#endif
             const long long pass = env_int("FNX_PF_PASS", pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2));   // with an ExpertCache, staging amortizes over more
             if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
             p->pass = (int) pass;
@@ -1088,18 +998,14 @@ void Engine::prefill_alloc() {
                     }
             }
             // FNX_PF_HCSPLIT (NVIDIA, two cards, the copy-engine ring): see Pf
-#if !FNX_HIP
             p->hcs_mode = (int) env_int("FNX_PF_HCSPLIT", 2);   // on by default (mode 2 since owner 11-03; mode 1 is bit-identical to the unsplit path): used only if the calibration finds the algorithm
             p->hcs = NCARD == 2 && p->overlap && !p->ring_sm && p->hcs_mode != 0;
-#endif
             if (p->hcs) {
                 const long long np = env_int("FNX_PF_HCSPLIT_PIECES", 4);
                 if (np < 1 || np > 8) throw std::runtime_error("FNX_PF_HCSPLIT_PIECES: 1 to 8, got " + std::to_string(np));
                 p->hg_pieces = (int) np;
                 p->hf16 = env_int("FNX_PF_HCSPLIT_F16", 0) != 0;
-#if !FNX_HIP
                 if (env_int("FNX_PF_HCSPLIT_LT", 1) != 0) pf_lt_calibrate(*p, b.st);
-#endif
                 ckc(cudaStreamCreateWithFlags(&p->ag_st, cudaStreamNonBlocking), "swap stream");
                 own_stream(p->ag_st);
                 if (p->hf16)
@@ -1179,16 +1085,6 @@ void Engine::prefill_alloc() {
         }
         r.nflags = n.ring_ce.flags;
         r.next_dev = n.dev;
-#if FNX_HIP
-        if (p.a2a_rows > 0) {
-            ckc(cudaSetDevice(p.dev), "set");
-            float4* boxes[NCARD];
-            unsigned* flags[NCARD];
-            for (int d = 0; d < NCARD; ++d) boxes[d] = pf_[d]->a2a_box, flags[d] = pf_[d]->a2a_flag;
-            ckc(cudaMemcpy(p.a2a_peer_box_d, boxes, sizeof boxes, cudaMemcpyHostToDevice), "a2a boxes");
-            ckc(cudaMemcpy(p.a2a_peer_flag_d, flags, sizeof flags, cudaMemcpyHostToDevice), "a2a flags");
-        }
-#endif
         if (p.hcs) {
             for (int k = 0; k < 2; ++k) p.nhg_in[k] = n.hg_in[k], p.nhg_flags[k] = n.hg_flags[k];
             for (int k = 0; k < 2; ++k) p.nrg_in[k] = n.rg_in[k];
@@ -1201,18 +1097,10 @@ void Engine::prefill_alloc() {
         // the all-gather: HIP defaults to the direct gather (a ring of host-to-host forwards costs 1/3 of the prompt time on four cards),
         // CUDA to the ring; FNX_PF_GATHER=ring|direct chooses
         const char* gather = std::getenv("FNX_PF_GATHER");
-#if FNX_HIP
-        r.direct = !(gather && std::strcmp(gather, "ring") == 0);
-#else
         r.direct = gather && std::strcmp(gather, "direct") == 0;
-#endif
         // HIP: the copy-engine receive/gather is opt-in (FNX_PF_DMA=1). On gfx1201 a DMA read of a peer's host stores was not always complete when the flag
         // said so (FNX_PF_DMA_CHECK=1 finds it; answers varied from start to start), and it was not faster; the kernel reads are repeatable
-#if FNX_HIP
-        r.dma = env_int("FNX_PF_DMA", 0) != 0;
-#else
         r.dma = env_int("FNX_PF_DMA", 1) != 0;   // (FNX_HIP is defined only by the HIP build: an expression use of it does not compile on NVIDIA)
-#endif
         r.dma_check = env_int("FNX_PF_DMA_CHECK", 0) != 0;
         if (env_int("FNX_PF_DMA_BARRIER", 0) != 0) {
             ckc(cudaSetDevice(p.dev), "set");
@@ -1411,25 +1299,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
     auto each = [&](auto&& f) {
-#if FNX_HIP
-        const RcclApi* rc = rccl_on_ ? &static_cast<RcclState*>(rccl_.get())->api : nullptr;
-        if (rc) rc->GroupStart();
-#endif
         for (int c = 0; c < NCARD; ++c) {
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
         }
-#if FNX_HIP
-        if (rc) {   // the group's collectives launch now; what follows each sum on its stream is enqueued after them
-            const int r = rc->GroupEnd();
-            if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclGroupEnd: ") + rc->ErrorString(r));
-            for (int c = 0; c < NCARD; ++c) {
-                ckc(cudaSetDevice(cb_[c]->dev), "set");
-                for (auto& fn : pf_[c]->post) fn();
-                pf_[c]->post.clear();
-            }
-        }
-#endif
     };
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;

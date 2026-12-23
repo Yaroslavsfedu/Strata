@@ -16,7 +16,7 @@ constexpr int kI8Ld = 80;   // bytes per row of the int8 weight / activation til
 #endif
 
 __device__ __forceinline__ void mma16832_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -64,7 +64,7 @@ struct Tc8Stage {
     static constexpr int kBytes = ((64 * kRowBytes) + 127) / 128 * 128;
 };
 __device__ __forceinline__ void tc8_cp16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(static_cast<unsigned>(__cvta_generic_to_shared(smem_dst))), "l"(gmem_src));
 #else
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
@@ -337,9 +337,6 @@ __global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, c
                                              const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                              const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                              const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;   // the host launches this on sm_80+ only
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
@@ -349,21 +346,13 @@ __global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, c
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
-#if !defined(STRATA_USE_HIP)
     tc8_body<C, DN, NS, TN, NST, CP16, L>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p);
-#else
-    tc8_body<C, DN, NS, TN, L>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p);
-#endif
-#endif
 }
 
 // Packed S8_K dense Tensor Core body (qp int8 [rows][K], ep fp32 [rows][K / 64]): no 262-byte superblock staging needed (10 KiB smem vs 33 KiB).
 template <int NS, int TN>
 __global__ void __launch_bounds__(128) k_tc8_dense_p(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                                      const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;
-#else
     constexpr int NQ = TN / 16;
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* Ws = smem;
@@ -474,22 +463,13 @@ __global__ void __launch_bounds__(128) k_tc8_dense_p(const int8_t* __restrict__ 
         const int c = i / kTcM, r = i % kTcM;
         if (c < nt && row0 + r < rows) out_z[static_cast<size_t>(tok0 + c) * out_stride + row0 + r] = Cb[c * kTcCl + r];
     }
-#endif
 }
 
 template <int C, int NS, int TN, int NST = Q4I8_NST, int L = 0>
 __global__ void __launch_bounds__(128) k_tc8_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
                                                    float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int nsb = K >> 8, per = nsb / gridDim.z;
     const int tok0 = blockIdx.y * TN;
-#if !defined(STRATA_USE_HIP)
     tc8_body<C, true, NS, TN, NST, false, L>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, x1, x2, xs, out + blockIdx.z * zstride, out_stride, e8p);
-#else
-    tc8_body<C, true, NS, TN, L>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, x1, x2, xs, out + blockIdx.z * zstride, out_stride, e8p);
-#endif
-#endif
 }

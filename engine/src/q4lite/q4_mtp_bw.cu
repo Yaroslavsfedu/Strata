@@ -13,7 +13,7 @@ namespace strata::q4lite::gpu {
 namespace {
 
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__)
     return __dp4a(a, b, c);
 #else
     const int8_t* pa = reinterpret_cast<const int8_t*>(&a);

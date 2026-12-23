@@ -386,7 +386,7 @@ template <int MODE, int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_r4_32_tc_3stage(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -524,7 +524,7 @@ template <int MODE, int RM, int NTILES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256) k_r4_16_tc_3stage(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits = 1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -675,7 +675,7 @@ __global__ void __launch_bounds__(256) k_r4_ffn_gu_swiglu_q8_1(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
     constexpr int RM = 2;
     constexpr int BM = 32;
     constexpr int BN = NTILES * 8;
@@ -1068,7 +1068,7 @@ __global__ void __launch_bounds__(256) k_dequant_r4_tile(
     const size_t base_out = static_cast<size_t>(local_row) * n_in + static_cast<size_t>(c) * 256 +
                             static_cast<size_t>(b) * 32 + static_cast<size_t>(j) * 4;
     if constexpr (TO_BF16) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__)
         auto* out = static_cast<__nv_bfloat16*>(dst_void);
         __nv_bfloat162 lo0 = __floats2bfloat162_rn(
             ds_lo * static_cast<float>(static_cast<int8_t>(w_lo & 0xFFu)),

@@ -40,12 +40,11 @@ constexpr operations::PrefillSchedule qualify_schedule(operations::PrefillSchedu
 }
 
 enum class Tuning {
-    unsupported, maxwell, sm60, sm61, volta, volta_proxy, turing, sm80, sm86, ada,
+    unsupported, maxwell, sm60, sm61, volta, turing, sm80, sm86, ada,
     hopper, blackwell_10, sm120_small, sm120_large, sm121
 };
 
 struct Compatibility {
-    bool volta_forever;
     int emulate; // Parsed once by the startup adapter.
 };
 
@@ -93,22 +92,18 @@ constexpr std::size_t block_limit(int cc) noexcept {
 constexpr Profile snapshot(const execution::DeviceCapabilities& d, Compatibility c) noexcept {
     if (d.backend != execution::Backend::cuda)
         return {d, 0, 0, 0, Tuning::unsupported, false, false, false, false, 0};
-    const bool proxy = c.volta_forever && (d.reported_code == 70 || d.reported_code == 75);
-    const int hw = proxy ? 70 : d.reported_code;
+    const int hw = d.reported_code;
     const int policy = c.emulate ? c.emulate : hw;
-    const int threads = proxy && d.limits().graph_threads > 512 ? 512 : d.limits().graph_threads;
+    const int threads = d.limits().graph_threads;
     const bool known = tuning_for(hw, d.limits().processors) != Tuning::unsupported;
-    // GB10 simulation on 12.0 is a policy test only. Neither 12.0a nor
-    // family-specific code is allowed under any emulated profile.
-    const bool upward = policy > hw && !(hw == 120 && policy == 121);
-    const auto tuning = !known || upward ? Tuning::unsupported :
-        proxy && policy == 70 ? Tuning::volta_proxy : tuning_for(policy, d.limits().processors);
     // The policy may narrow physical eligibility. It cannot authorize a new ISA.
+    const bool upward = policy > hw;
+    const auto tuning = !known || upward ? Tuning::unsupported : tuning_for(policy, d.limits().processors);
     const bool valid = tuning != Tuning::unsupported;
     return {d, hw, policy, threads, tuning, valid && hw >= 61 && policy >= 61,
-            valid && hw >= 75 && policy >= 75, proxy, c.emulate != 0,
-            (std::min)(d.limits().shared_per_block, c.emulate || proxy ? block_limit(policy)
-                                                                    : d.limits().shared_per_block)};
+            valid && hw >= 75 && policy >= 75, false, c.emulate != 0,
+            (std::min)(d.limits().shared_per_block, c.emulate ? block_limit(policy)
+                                                             : d.limits().shared_per_block)};
 }
 
 // Describe a single implementation's linked image. A successful device query,
@@ -147,7 +142,6 @@ struct ProviderPolicy {
     int expert_mode;
     bool explicit_mode;
     Tier ceiling;
-    bool table_mode = false;
     bool malformed = false;
 };
 constexpr ProviderPolicy resolve_policy(PolicyInputs in) noexcept {
@@ -159,16 +153,12 @@ struct ExpertDefaults {
     int requested = -1, table = -1, nt512 = -1;
     bool legacy_routes = false;
     bool malformed = false;
-    bool p100 = true, p40 = true, volta = false, turing = true, gb10 = true;
 };
 
-constexpr ProviderPolicy resolve_experts(int reported, int policy, ExpertDefaults d, Tier ceiling) noexcept {
+constexpr ProviderPolicy resolve_experts(ExpertDefaults d, Tier ceiling) noexcept {
     const bool table = d.table >= 0 && d.requested < 0 && !d.malformed;
-    const bool use8 = (reported == 60 && d.p100) || (reported == 61 && d.p40) ||
-                      (reported >= 70 && reported < 75 && d.volta) || (policy == 121 && d.gb10);
-    const int intrinsic = use8 ? 8 : policy == 75 && d.turing ? 4 : 0;
-    return {d.requested >= 0 ? d.requested : table ? d.table : intrinsic,
-            d.requested >= 0, ceiling, table, d.malformed};
+    return {d.requested >= 0 ? d.requested : table ? d.table : 0,
+            d.requested >= 0, ceiling, d.malformed};
 }
 
 struct RoutePrediction {
@@ -176,17 +166,14 @@ struct RoutePrediction {
     bool supported;
 };
 
-// A call may stride over multiple groups. The down projection has a separate
-// Turing exception only for its implicit default. No live counts enter the plan.
-constexpr RoutePrediction predict_route(ProviderPolicy p, int policy_code, std::int64_t capacity,
+// A call may stride over multiple groups. No live counts enter the plan.
+constexpr RoutePrediction predict_route(ProviderPolicy p, std::int64_t capacity,
                                         std::int64_t grid, int bench) noexcept {
     if (capacity <= 0 || grid < 0 || bench < -1 || bench > 8 || p.malformed ||
         p.expert_mode < 0 || p.expert_mode > 8) return {-1, -1, false};
     const bool strided = grid > 0 && grid < capacity;
     const int gate = strided ? 0 : bench >= 0 ? bench : p.expert_mode;
-    const bool down0 = gate == 4 && policy_code == 75 && capacity > 30 &&
-                       bench < 0 && !p.explicit_mode && !p.table_mode;
-    return {gate, down0 ? 0 : gate, true};
+    return {gate, gate, true};
 }
 
 struct CudaExecutionConfig {
@@ -199,7 +186,7 @@ struct CudaExecutionConfig {
     Tier ceiling;
 };
 
-enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0 };
+enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4 };
 struct RoutedCall {
     const operations::MoEBlockDesc& op;
     std::int64_t capacity, grid;
@@ -440,12 +427,12 @@ public:
             call.capacity != std::int64_t(op.rows) * shape.routes || (op.all_resident && !call.vram) ||
             !((op.gate_up_type == 12 && (op.down_type == 13 || op.down_type == 14)) ||
               (op.gate_up_type == 13 && op.down_type == 14))) return {};
-        const auto mode = predict_route(policy_, profile_.policy_code, call.capacity, call.grid, bench);
+        const auto mode = predict_route(policy_, call.capacity, call.grid, bench);
         if (!mode.supported) return {};
         RoutedPath path = RoutedPath::legacy_passthrough;
         if (mode.gate == 8) path = RoutedPath::fused_gu_m8;
         if (mode.gate == 0) path = RoutedPath::split_m0;
-        if (mode.gate == 4) path = mode.down == 0 ? RoutedPath::turing_m4_d0 : RoutedPath::split_m4;
+        if (mode.gate == 4) path = RoutedPath::split_m4;
         const int threads = mode.gate == 8 && nt512_ ? 512 : 256;
         if (threads > profile_.graph_threads) return {};
         return {path, mode.gate, mode.down, threads, op.gate_up_type, op.down_type, call.capacity, call.grid,
@@ -486,7 +473,7 @@ inline std::optional<Provider> make_cuda_provider(const CudaExecutionConfig& cfg
         knobs.table < -1 || knobs.table > 8 || knobs.nt512 < -1 || knobs.nt512 > 1) return std::nullopt;
     if (!cfg.homogeneous) knobs.table = -1;
     const int reported = cfg.device.reported_code;
-    const auto policy = resolve_experts(reported, profile.policy_code, knobs, cfg.ceiling);
+    const auto policy = resolve_experts(knobs, cfg.ceiling);
     const bool nt512 = knobs.nt512 >= 0 ? knobs.nt512 != 0 : (reported == 120 || reported == 89);
     return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes);
 }

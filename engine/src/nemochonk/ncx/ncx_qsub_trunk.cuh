@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(pptrunk::PP_THREADS, 1)
     k_pp_gemm_qsub(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs,
                    const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
                    const uint32_t* __restrict__ su, int M, int N, int K, OutT* __restrict__ y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__)
     constexpr int NA = X16 ? 2 : 1;
     constexpr int B_BYTES = (CODE == DC_MX) ? 4096 : pptrunk::PP_TILE;
     constexpr int SC_BYTES = (CODE == DC_MX) ? (512 + 1024) : (512 + 512);
