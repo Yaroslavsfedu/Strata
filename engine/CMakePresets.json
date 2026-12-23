@@ -37,7 +37,7 @@
         "STRATA_Q6K_EXPERTS": "ON",
         "STRATA_BUILD_HY4_FLASH": "ON",
         "STRATA_EXPERIMENTAL_SM60": "OFF",
-        "CMAKE_CUDA_ARCHITECTURES": "86-real;89-real;89-virtual"
+        "CMAKE_CUDA_ARCHITECTURES": "86-real;120-real"
       }
     }
   ],

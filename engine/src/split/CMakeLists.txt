@@ -32,6 +32,11 @@ if(NOT STRATA_SPLIT_ARCH)
     set(STRATA_SPLIT_ARCH 86)
   endif()
 endif()
+# this fork builds the split engine for the RTX 3000 (sm_86) and the RTX 5070 (sm_120) only
+string(REGEX REPLACE "(a|-.*$)" "" _split_arch_base "${STRATA_SPLIT_ARCH}")
+if(NOT _split_arch_base STREQUAL "86" AND NOT _split_arch_base STREQUAL "120")
+  message(FATAL_ERROR "STRATA_SPLIT_ARCH '${STRATA_SPLIT_ARCH}': strata-split builds for 86 (RTX 30) or 120 (RTX 50) only")
+endif()
 
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine

@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.24)
 project(q4_kexp LANGUAGES C CXX)
 
 option(Q4K_CUDA "Build the CUDA kernels and their tests" OFF)
-set(Q4K_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
+set(Q4K_CUDA_ARCH "86;120" CACHE STRING "CUDA architectures (semicolon list)")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)

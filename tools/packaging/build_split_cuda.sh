@@ -5,7 +5,8 @@
 #
 #   SRC=<checkout> B=<build dir> CUDA=/usr/local/cuda-13.1 [ARCH=86] [CARDS="2"] [JOBS=8]  tools/packaging/build_split_cuda.sh
 #
-# ARCH is one compute capability; 86 is the one that has been run (2 RTX A6000). CARDS lists the counts to build; 3 and 4 build but have
+# ARCH is one compute capability: this fork builds 86 (the RTX 3000) or 120 (the RTX 5070); the engine refuses a
+# card of any other architecture.  CARDS lists the counts to build; 3 and 4 build but have
 # not been run with the host exchange, and the launcher keeps them off unless a tester allows them (terminal/strata_control/split_engine.py).
 # After the build the script FAILS if the binary can call any CUDA peer-access function: the engine must not map one card into another.
 # Prints the binary paths, one per line, last.
@@ -14,6 +15,10 @@ SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
 B=${B:?B=<build dir>}
 CUDA=${CUDA:?CUDA=<toolkit root>}
 ARCH=${ARCH:-86}
+case "$ARCH" in
+  86|120) ;;
+  *) echo "build_split_cuda.sh: ARCH must be 86 (RTX 3000) or 120 (RTX 5070), got '$ARCH'" >&2; exit 2 ;;
+esac
 CARDS=${CARDS:-2}
 JOBS=${JOBS:-8}
 export PATH=$CUDA/bin:$PATH

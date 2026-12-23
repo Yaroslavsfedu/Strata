@@ -25,7 +25,7 @@ if(NOT Q4LITE_VERSION)
 endif()
 message(STATUS "strata-q4-lite version ${Q4LITE_VERSION}")
 
-set(Q4LITE_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
+set(Q4LITE_CUDA_ARCH "86;120" CACHE STRING "CUDA architectures (semicolon list)")
 option(Q4LITE_BW_Q4 "NVIDIA multi-gen Engine B paths (STRATA_NV_Q4 / STRATA_BW_Q4, sm_70..sm_120a): OFF = the switch is ignored and every card runs the stock path (q4_bw.hpp)" OFF)
 option(Q4LITE_VENDORED_ZSTD "Link the bundled zstd decoder even when the system has libzstd (release packages)" OFF)
 find_package(Threads REQUIRED)

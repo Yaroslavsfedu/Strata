@@ -145,14 +145,17 @@ if(STRATA_ENABLE_CUDA)
   if(NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
     if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
       set(STRATA_INK_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
-    elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-      set(STRATA_INK_CUDA_ARCHS "75;80;86;89;120")
-    elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
-      set(STRATA_INK_CUDA_ARCHS "60;61;70;75;80;86;89;120")
     else()
-      set(STRATA_INK_CUDA_ARCHS "60;61;70;75;80;86;89")
+      set(STRATA_INK_CUDA_ARCHS "86;120")
     endif()
   endif()
+  # this fork builds for the RTX 3000 (sm_86) and the RTX 5070 (sm_120) only
+  foreach(_ink_a IN LISTS STRATA_INK_CUDA_ARCHS)
+    string(REGEX REPLACE "(a|-.*$)" "" _ink_base "${_ink_a}")
+    if(_ink_base MATCHES "^[0-9]+$" AND NOT _ink_base STREQUAL "86" AND NOT _ink_base STREQUAL "120")
+      message(WARNING "strata-inkling: architecture '${_ink_a}' is outside this fork's target set (86, 120)")
+    endif()
+  endforeach()
   add_library(strata_inkling_ep_cuda STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/hybrid_doorbell.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/ep_dual_gpu.cu

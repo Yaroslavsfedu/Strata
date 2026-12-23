@@ -22,7 +22,7 @@ endif()
 message(STATUS "strata-ling32 version ${LING32_VERSION}")
 
 option(LING32_CUDA "Build the CUDA engine and its kernel tests" OFF)
-set(LING32_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
+set(LING32_CUDA_ARCH "86;120" CACHE STRING "CUDA architectures (semicolon list)")
 get_filename_component(engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

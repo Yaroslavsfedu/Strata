@@ -1,25 +1,23 @@
 #!/bin/sh
 # Build the Linux CUDA engine package for the release feed.
 #
-#   VARIANT=cuda12 tools/packaging/build_cuda_linux.sh     # CUDA 12.9: GTX 10 (Pascal), Tesla P100, V100, the newer cards up to sm_89, and sm_120
-#   VARIANT=cuda13 tools/packaging/build_cuda_linux.sh     # CUDA 13: RTX 20 and newer (sm_75 .. sm_120)
+#   VARIANT=cuda12 tools/packaging/build_cuda_linux.sh     # built with a CUDA 12.8+ toolkit
+#   VARIANT=cuda13 tools/packaging/build_cuda_linux.sh     # built with a CUDA 13 toolkit (the default)
 #   SHAPE=q4_lite tools/packaging/build_cuda_linux.sh      # the engine of a model shape, its own component (tools/packaging/shape_build.sh)
 #
 # Run it on a Linux x86_64 box with the CUDA toolkit of that variant on PATH (nvcc; CUDA_HOME=<toolkit> names its lib64 for the library bundle when it is not /usr/local/cuda) and a Python 3 venv with requirements.txt and
 # requirements-build.txt. A release build links no ggml and downloads nothing.
 # The package lands in $OUT (default ./out-engine-<variant>). Nothing is uploaded.
 #
-# The cuda12 package is the one the feed and docs/DOCKER.md offer to Pascal and Volta cards, so it needs machine code for sm_60,
-# sm_61 and sm_70 and the -DSTRATA_EXPERIMENTAL_SM60=ON build (#3503: the 0.2.1 package had sm_75 / 86 / 89 only, and a P100
-# container restarted in a loop with "this PC's GPU is sm_60"). tools/packaging/package_engine.py refuses a cuda12 package without them.
+# This fork ships machine code for two cards only: the RTX 3000 (sm_86) and the RTX 5070 (sm_120).  The two
+# variants name the toolkit generation that builds them; both carry the same architectures and the same
+# minimum driver (580.65, the one sm_120 needs).
 set -eu
 variant=${VARIANT:-cuda13}
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 case "$variant" in
-  # cuda12: 120 before 89, so the PTX (the last arch's) stays compute_89 for the cards between, and a Blackwell card that runs this
-  # package (beside a Pascal / Volta card, or on a driver under 580.65) gets machine code instead of compiling the PTX at every start (#5784)
-  cuda12) archs=${ARCHS:-60;61;70;75;80;86;120;89}; mindriver=575.51; sm60=ON ;;
-  cuda13) archs=${ARCHS:-75;86;89;120}; mindriver=580.65; sm60=OFF ;;
+  cuda12) archs=${ARCHS:-86;120}; mindriver=580.65 ;;
+  cuda13) archs=${ARCHS:-86;120}; mindriver=580.65 ;;
   *) echo "build_cuda_linux.sh: VARIANT must be cuda12 or cuda13" >&2; exit 2 ;;
 esac
 out=${OUT:-$repo/out-engine-$variant}
@@ -43,7 +41,7 @@ shape_rpath=""
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   (or -DSTRATA_GEOMETRY=<name>)
 # shellcheck disable=SC2086
 cmake -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
-    -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
+    -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DSTRATA_BUILD_HY4_FLASH=ON \
     "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $shape_rpath $sym_cmake
 # (llama.cpp's MMQ and strata_kq left the tree in 0.2.16; MMQ comparison builds come from the v0.2.15 tag)
