@@ -76,14 +76,14 @@ HOST_TEST_TARGETS = [
     "file_expert_source_test", "kv_grow_refused_test", "split_lend_complement_test",
     "expert_profile_save_test", "expert_profile_version_test", "flag_order_test",
     "platform_memory_test", "pin_budget_test", "pinned_alias_test",
-    "conversation_copy_streams_test", "ple_reader_selftest", "ple_residency_test",
+    "conversation_copy_streams_test", "ple_reader_test", "ple_residency_test",
     "auto_cache_test", "strata_reader_layout_test", "ink_vision_policy_test",
     "ink_expert_split_test", "ink_tail_skip_test", "ink_host_simd_test", "sk_tier_test",
     "nv_defaults_test", "adapt_fetch_default_test", "moe_provider_test", "arch_probe_test",
     "runtime_policy_test", "gdn_chunk_layout_test", "own_only_switches_test",
     "nv8211_rule_test", "ink_sm120_table_test", "ink_caps_test", "ssd_stream_test",
     "iq_avx2_parity", "q8k_quant_parity", "router_dot_parity", "pool_tasks_test",
-    "q2_bitplane_parity", "nvfp4_cpu_parity",
+    "q2_bitplane_parity", "nvfp4_avx512_parity",
     "quant_selftest", "nvfp4_decode_model_test", "type_geometry_oracle",
     # quant_parity is deliberately not in this list.  Its golden reference
     # (tests/quant/golden_x86.txt) was recorded with GCC 13.3, and this
@@ -94,6 +94,13 @@ HOST_TEST_TARGETS = [
     # owes its own full parity run, not something to silence here.
 ]
 PGO_BENCH_TARGETS = ["native_expert_bench", "q8_gemv_bench", "pool_rows_bench"]
+
+# Two of the targets above are registered in CTest under a different name than
+# their target (add_test(NAME ple_reader_selftest COMMAND ple_reader_test
+# --selftest), and nvfp4_cpu_parity for nvfp4_avx512_parity); the -R pattern
+# below is built from test names, so it maps through here.
+TEST_CTEST_NAMES = {"ple_reader_test": "ple_reader_selftest",
+                    "nvfp4_avx512_parity": "nvfp4_cpu_parity"}
 
 VERBOSE = False
 
@@ -787,7 +794,8 @@ def main():
             print("ctest not found - the build is done, run the tests by hand", file=sys.stderr)
             return EXIT_OK
         import re as _re
-        pattern = "^(" + "|".join(_re.escape(t) for t in host_tests) + "$)"
+        names = [TEST_CTEST_NAMES.get(t, t) for t in host_tests]
+        pattern = "^(" + "|".join(_re.escape(t) for t in names) + "$)"
         rc, out, _ = run([ctest, "--test-dir", str(build_dir), "-j", "4", "--output-on-failure",
                           "-R", pattern], capture=True)
         tail = [l for l in out.splitlines() if "tests passed" in l or "tests failed" in l]
