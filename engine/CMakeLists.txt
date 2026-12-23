@@ -376,14 +376,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(resident_ram_copy_test tests/core/resident_ram_copy_test.cpp)
   target_include_directories(resident_ram_copy_test PRIVATE include)
   add_test(NAME resident_ram_copy_test COMMAND resident_ram_copy_test)
-  # #6648: the one-pool arithmetic of Hy4-Flash's expert placement on unified memory (header-only, no GPU)
-  add_executable(hy4_uma_pool_test tests/hy4flash/hy4_uma_pool_test.cpp)
-  target_include_directories(hy4_uma_pool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
-  add_test(NAME hy4_uma_pool_test COMMAND hy4_uma_pool_test)
-  # #6744: the Hy4-Flash work arena's context-sized score buffer, as the memory plan counts it (header-only, no GPU)
-  add_executable(hy4_plan_math_test tests/hy4flash/hy4_plan_math_test.cpp)
-  target_include_directories(hy4_plan_math_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
-  add_test(NAME hy4_plan_math_test COMMAND hy4_plan_math_test)
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
@@ -857,12 +849,6 @@ strata_cpu_kernels()
 strata_ggml_resolve("${CMAKE_CURRENT_SOURCE_DIR}")
 if(STRATA_NATIVE_EXPERTS)
   enable_language(C)
-  if(STRATA_ENABLE_CUDA)
-    option(STRATA_BUILD_HY4_FLASH "Build the HY4-Flash GGUF CUDA engine (opt-in until its gates pass)" OFF)
-  else()
-    set(STRATA_BUILD_HY4_FLASH OFF)
-  endif()
-  # (the Hy4 GGUF engine needs no ggml: its CPU experts run on its own row kernels, src/hy4flash_gguf/cpu/own_rows*)
   # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle) and the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF).
   # A release engine (tests off, Strata's own pool) configures, builds and links no ggml; the ggml tools below exist only with it.
   if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT)
@@ -875,9 +861,6 @@ if(STRATA_NATIVE_EXPERTS)
   strata_quant_layer()
   if(STRATA_ENABLE_CUDA)
     strata_cuda_pf_own()   # Strata's own prompt kernels
-    if(STRATA_BUILD_HY4_FLASH)
-      include(cmake/hy4_flash_gguf.cmake)
-    endif()
     strata_cuda_prompt_tests()
   endif()
   if(TARGET ggml-cpu)   # (the programs against ggml, to the matching endif: only in a build that has ggml)
@@ -1055,80 +1038,11 @@ if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
 endif()
 
-# ---- strata-ling32: inclusionAI Ling-3.2-Air .strata v1.1 engine (src/ling32: 35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE, CUDA) ----
-# OFF by default.  A standalone project (own zstd lookup, own tests): `cmake -S engine/src/ling32 -B build-ling32 -DLING32_CUDA=ON`, or turn this on to build it
-# inside the engine tree (the CUDA targets also need -DLING32_CUDA=ON).  No existing target depends on it.
-option(STRATA_BUILD_LING32 "Build strata-ling32: Ling-3.2-Air .strata v1.1 engine (CUDA, Mode A)" OFF)
-if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeLists.txt")
-  add_subdirectory(src/ling32 ling32)
-endif()
-
-# ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+) ----
-# OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
-option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA)" OFF)
-if(STRATA_BUILD_HY4)
-  if(NOT STRATA_ENABLE_CUDA)
-    message(FATAL_ERROR "STRATA_BUILD_HY4 requires STRATA_ENABLE_CUDA=ON")
-  endif()
-  find_path(STRATA_HY4_ZSTD_INCLUDE_DIR zstd.h)
-  find_library(STRATA_HY4_ZSTD_LIBRARY NAMES zstd libzstd zstd_static)
-  set(_strata_hy4_zstd_bundled OFF)
-  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
-    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
-  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
-    enable_language(C)
-    set(_hy4_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
-    if(NOT TARGET strata_zstd_dec)
-      add_library(strata_zstd_dec STATIC
-        ${_hy4_zstd_dir}/common/debug.c
-        ${_hy4_zstd_dir}/common/entropy_common.c
-        ${_hy4_zstd_dir}/common/error_private.c
-        ${_hy4_zstd_dir}/common/fse_decompress.c
-        ${_hy4_zstd_dir}/common/xxhash.c
-        ${_hy4_zstd_dir}/common/zstd_common.c
-        ${_hy4_zstd_dir}/decompress/huf_decompress.c
-        ${_hy4_zstd_dir}/decompress/zstd_ddict.c
-        ${_hy4_zstd_dir}/decompress/zstd_decompress.c
-        ${_hy4_zstd_dir}/decompress/zstd_decompress_block.c
-      )
-      target_include_directories(strata_zstd_dec PUBLIC ${_hy4_zstd_dir} ${_hy4_zstd_dir}/common ${_hy4_zstd_dir}/decompress)
-      target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
-    endif()
-    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
-    set(_strata_hy4_zstd_bundled ON)
-    message(STATUS "STRATA_BUILD_HY4: using bundled third_party/zstd-dec (strata_zstd_dec) for native .strata manifest decompression")
-  else()
-    message(FATAL_ERROR "STRATA_BUILD_HY4: libzstd not found and third_party/zstd-dec is missing; install libzstd or restore the bundled decoder")
-  endif()
-  set(_strata_hy4_gpu_srcs src/hy4flash/run/hy4_main.hip.cpp src/hy4flash/run/mla_attn.hip.cpp)
-  set_source_files_properties(${_strata_hy4_gpu_srcs} PROPERTIES LANGUAGE CUDA)
-  add_executable(strata-hy4 ${_strata_hy4_gpu_srcs}
-    src/hy4flash/run/hy4_engram.cpp src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp ${_strata_hy4_reader})
-  target_include_directories(strata-hy4 PRIVATE include src/hy4flash/run)
-  set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  find_package(Threads REQUIRED)
-  target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(strata-hy4 PRIVATE strata_quant CUDA::cudart CUDA::cublas Threads::Threads)
-  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
-    target_include_directories(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_INCLUDE_DIR}")
-    target_link_libraries(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
-  elseif(_strata_hy4_zstd_bundled)
-    target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
-  endif()
-endif()
-
 # ---- strata-inkling: the Inkling-2-Mini (.strata v1.1) core library + its host tests (CMake component `inkling2`) ----
 option(STRATA_BUILD_INKLING "Build the Inkling-2-Mini core library and its host tests (alias of STRATA_BUILD_INKLING2)" ON)
 option(STRATA_BUILD_INKLING2 "Build the Inkling-2-Mini (.strata v1.1) core library + host tests (the standalone binary and its CUDA plug-in went with the Blackwell removal)" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
-endif()
-
-# ---- NemoChonk pack libraries (.strata v1.2/v3.1 loader, verifier, tiers, DMTP-5, EP planner; CPU sim or GPU) ----
-# OFF in the root build; the runtime itself is src/nemochonk (STRATA_BUILD_NEMOCHONK below).
-option(STRATA_BUILD_NEMOCHONK_PACK "Build the NemoChonk pack libraries + strata-nemochonk-pack + CTest suite" OFF)
-if(STRATA_BUILD_NEMOCHONK_PACK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/pack/CMakeLists.txt")
-  add_subdirectory(src/nemochonk/pack ncpack)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
@@ -1159,35 +1073,4 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(runtime_policy_test PRIVATE Threads::Threads)
   target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
-endif()
-
-# ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
-# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
-option(STRATA_BUILD_NEMOCHONK "Build strata-nemochonk: Mistral 5 NemoChonk native CUDA+AVX2 engine" OFF)
-if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
-  if(NOT STRATA_ENABLE_CUDA)
-    message(FATAL_ERROR "STRATA_BUILD_NEMOCHONK requires STRATA_ENABLE_CUDA=ON")
-  endif()
-  add_subdirectory(src/nemochonk nemochonk)
-endif()
-
-# ---- strata-glimmer: Meta Muse-Glimmer 1.5 30B GGUF + DFlash-2 + Vision engine (src/glimmer, CUDA + AVX2/AVX-512) ----
-# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
-option(STRATA_BUILD_MUSE_GLIMMER "Deprecated alias for STRATA_BUILD_GLIMMER (strata-glimmer)" OFF)
-if(STRATA_BUILD_MUSE_GLIMMER)
-  message(WARNING "STRATA_BUILD_MUSE_GLIMMER is deprecated and merged into strata-glimmer; enable -DSTRATA_BUILD_GLIMMER=ON instead.")
-endif()
-option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 native CUDA + AVX2/AVX-512 engine" ${STRATA_BUILD_MUSE_GLIMMER})
-if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
-  if(NOT STRATA_ENABLE_CUDA)
-    message(FATAL_ERROR "STRATA_BUILD_GLIMMER requires STRATA_ENABLE_CUDA=ON")
-  endif()
-  add_subdirectory(src/glimmer glimmer)
-endif()
-
-# ---- strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA + AVX2/AVX-512 engine (src/dsv41) ----
-# OFF by default so existing CI presets stay unchanged; zero ggml / zero llama.cpp / zero MMQ dependencies.
-option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA + AVX2/AVX-512 engine" OFF)
-if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
-  add_subdirectory(src/dsv41 dsv41)
 endif()

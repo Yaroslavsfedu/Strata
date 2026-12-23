@@ -640,13 +640,7 @@ def pgo_train(build_dir, model, jobs, report):
         report.append(f"training: strata generate --pack {model} -> rc={rc}")
         trained.append(("strata generate", rc))
     else:
-        hy4 = build_dir / "strata-hy4"
-        if hy4.exists():
-            rc, out, err = run([str(hy4), "--help"], capture=True)
-            report.append(f"training: strata-hy4 --help -> rc={rc} (its CLI decides the invocation; "
-                          f"a GGUF run is adapted here by hand until the family CLI is pinned)")
-        else:
-            report.append(f"training: {model} is not a pack directory and no strata-hy4 was built - skipped")
+        report.append(f"training: {model} is not a pack directory - skipped")
     for bench in PGO_BENCH_TARGETS:
         b = build_dir / bench
         if b.exists():
