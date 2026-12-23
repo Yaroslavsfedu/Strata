@@ -5,16 +5,8 @@
 
 # CUDA: runtime library, architectures (enable_language), the architecture checks, the gpu target variables
 macro(strata_cuda_toolchain)
-  # the RTX 30 (sm_86) code of the shared sources is fenced by #ifdef STRATA_RTX30_CUDA: only this (NVIDIA) toolchain defines it, so HIP, SYCL and Metal builds preprocess to the text they had before
+  # the RTX 30 (sm_86) code of the shared sources is fenced by #ifdef STRATA_RTX30_CUDA
   add_compile_definitions(STRATA_RTX30_CUDA=1)
-  # #585: CMake links CUDA code with the STATIC runtime (cudart_static.lib) by default, while the targets below
-  # (strata, strata-inkling, strata-hy4, tests) also link CUDA::cudart (cudart.lib, the DLL import library).
-  # On MSVC this produces LNK2005 / LNK1169 duplicate cudart symbols across both CUDA 12.x and CUDA 13.x builds
-  # (especially when strata.exe builds alongside strata_inkling_cuda); GNU ld lets it pass. Link the shared CUDA
-  # runtime consistently on MSVC unless the caller overrides -DCMAKE_CUDA_RUNTIME_LIBRARY.
-  if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-  endif()
   # #4023: the default below has to be set BEFORE enable_language(CUDA): since CMake 3.18 that call fills an unset
   # CMAKE_CUDA_ARCHITECTURES with nvcc's own default (sm_75 for CUDA 13), so a test after it never saw "undefined" and
   # a build with no option was an sm_75 build.  -DCMAKE_CUDA_ARCHITECTURES and the CUDAARCHS environment variable win.
@@ -106,7 +98,7 @@ macro(strata_cuda_pf_own)
     # Clean-room MIT Blackwell mxf4nvf4 prompt-expert kernels (moe_fp4_tc.cu), compiled in their own static target with
     # 120a-real / 121a-real so strata_pf_own keeps its portable architecture list.
     set(_strata_fp4_archs)
-    if(NOT STRATA_HIP_GFX906 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
       set(_strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES})
       if("native" IN_LIST _strata_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
         list(APPEND _strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
@@ -129,9 +121,6 @@ macro(strata_cuda_pf_own)
       add_library(strata_pf_fp4 STATIC src/prefill/moe_fp4_tc.cu src/prefill/dense_fp4_tc.cu src/prefill/moe_fp8_mxf_tc.cu src/kernels/cuda/nvfp4_decode_sm120.cu)
       set_target_properties(strata_pf_fp4 PROPERTIES CUDA_ARCHITECTURES "${_strata_fp4_archs}")
       target_compile_options(strata_pf_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-      if(MSVC)
-        target_compile_options(strata_pf_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
-      endif()
       message(STATUS "Strata: Blackwell mxf4nvf4 + mxf8f6f4 prompt & hardware FP4 decode kernels enabled (${_strata_fp4_archs})")
     else()
       add_library(strata_pf_fp4 STATIC src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
@@ -147,17 +136,9 @@ macro(strata_cuda_pf_own)
     if(STRATA_CUDA_IQ_CUR_SLOT)
       target_compile_definitions(strata_pf_own PRIVATE STRATA_CUDA_IQ_CUR_SLOT=1)
     endif()
-    if(MSVC)
-      target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
-    endif()
     target_link_libraries(strata_pf_own PUBLIC strata_pf_fp4 strata_quant ${_strata_gpu_runtime_target})
     if(TARGET CUDA::cuda_driver)
       target_link_libraries(strata_pf_own PUBLIC CUDA::cuda_driver)
-    endif()
-    if(STRATA_HIP_GFX906)   # (moe_fused_iq.cu calls them; gfx906 compiles every .cu as HIP)
-      target_sources(strata_pf_own PRIVATE src/prefill/moe_f16_kq.cu)
-      target_sources(strata_pf_own PRIVATE src/prefill/moe_p1a.cu)
-      target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP)
     endif()
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
@@ -184,7 +165,7 @@ macro(strata_cuda_prompt_tests)
     endif()
     if(STRATA_BUILD_TESTS)
       # the fused prompt kernels' weight decode (moe_fused_iq.cu's load_unit / convert, compiled as the library compiles them) against
-      # stored digests: the same file on CUDA and HIP (exit 77 without a card).  Those device functions exist only for sm_75 and newer
+      # stored digests (exit 77 without a card).  Those device functions exist only for sm_75 and newer
       # (moe_fused_iq.cu's __CUDA_ARCH__ >= 750 sections), so a list with an older architecture (STRATA_EXPERIMENTAL_SM60) does not build it
       if(_strata_cuda_below75)
         message(STATUS "Strata: prefill_decode_golden not built: ${CMAKE_CUDA_ARCHITECTURES} has an architecture below sm_75")
@@ -330,7 +311,7 @@ endmacro()
 
 # the CUDA local-memory spill check of the kernel libraries (cuobjdump)
 macro(strata_cuda_spill_guard)
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     set(_strata_spill_libs)
@@ -342,10 +323,8 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
     add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_spills.py
              --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} ${_strata_spill_libs})
     set_tests_properties(cuda_spill_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    if(NOT WIN32)   # its stand-in demanglers are sh scripts
-      add_test(NAME check_cuda_spills_unit COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_check_cuda_spills
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)   # the repository root: tools/ left engine/ in the 0.2.16 layout move
-    endif()
+    add_test(NAME check_cuda_spills_unit COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_check_cuda_spills
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)   # the repository root: tools/ left engine/ in the 0.2.16 layout move
   else()
     message(STATUS "strata: no python3 - the cuda_spill_guard test is NOT registered")
   endif()
@@ -355,8 +334,7 @@ endmacro()
 option(STRATA_ENABLE_MOE_PROVIDER "Compile CUDA MoE/dense provider dispatch (runtime opt-in)" ON)
 
 function(strata_configure_moe_provider)
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906
-     AND STRATA_ENABLE_MOE_PROVIDER)
+  if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_MOE_PROVIDER)
     # Verifier has a provider member. PUBLIC on strata_kernels keeps all targets
     # including verify.hpp (strata_kernels, strata_engine, strata_prefill, strata)
     # in agreement on layout while keeping every runtime switch off by default.

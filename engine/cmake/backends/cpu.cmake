@@ -7,15 +7,14 @@
 macro(strata_cpu_kernels)
 # ---- strata_kernels_cpu (P2.S3) ----
 #
-# A SEPARATE LIBRARY from `strata_kernels`, and `/arch:AVX512` is set on the SOURCE rather than on the target
+# A SEPARATE LIBRARY from `strata_kernels`, and the AVX-512 flags are set on the SOURCE rather than on the target
 # so that the flag applies only to the TU that needs it.  Both parts matter:
 #
 #   * the CPU expert kernel uses `_mm256_dpbusd_epi32` (AVX512-VNNI) and `_mm256_multishift_epi64_epi8`
-#     (AVX512-VBMI); without the flag MSVC reports undeclared intrinsics and never mentions AVX-512;
-#   * a TU compiled WITH `/arch:AVX512` may use AVX-512 in ANY of its code, so the scalar fallback and the
-#     test drivers must NOT be in it - otherwise the fallback is not a fallback, it is the same bet with
-#     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
-#     features, and the fallback exists for tests, exactly as P2.S3 specifies.
+#     (AVX512-VBMI); a TU compiled with the AVX-512 flags may use AVX-512 in ANY of its code, so the scalar
+#     fallback and the test drivers must NOT be in it - otherwise the fallback is not a fallback, it is the
+#     same bet with worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU
+#     without the features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
@@ -42,20 +41,9 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(kpack_path_test PRIVATE include)
   add_test(NAME kpack_path_test COMMAND kpack_path_test)
   # STRATA_AMD_COMMUNITY_TUNING: the switch turns each community-made AMD change off (header only; run from the source tree)
-  add_executable(amd_community_test src/core/amd_community_test.cpp)
-  target_include_directories(amd_community_test PRIVATE include)
-  target_compile_definitions(amd_community_test PRIVATE EXPECT_DOT_BUILT=1)
-  add_test(NAME amd_community_test COMMAND amd_community_test WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_executable(amd_community_test_dot_off src/core/amd_community_test.cpp)   # the -DSTRATA_AMD_COMMUNITY_TUNING=OFF build
-  target_include_directories(amd_community_test_dot_off PRIVATE include)
-  target_compile_definitions(amd_community_test_dot_off PRIVATE EXPECT_DOT_BUILT=0 STRATA_AMD_COMMUNITY_DOT_OFF=1)
-  add_test(NAME amd_community_test_dot_off COMMAND amd_community_test_dot_off WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_executable(gfx12_extra_test src/core/gfx12_extra_test.cpp src/core/arch_defaults.cpp)   # gfx12 extra defaults and their off switches
   target_include_directories(gfx12_extra_test PRIVATE include)
   add_test(NAME gfx12_extra_test COMMAND gfx12_extra_test)
-  add_executable(r9700_switch_test src/core/r9700_switch_test.cpp)   # STRATA_R9700_Q4: unset = exact on a validated R9700 (strata), =0 off, =1 fast; q4-lite stays off
-  target_include_directories(r9700_switch_test PRIVATE include src/q4lite)
-  add_test(NAME r9700_switch_test COMMAND r9700_switch_test)
   add_executable(rtx30_switch_test src/core/rtx30_switch_test.cpp)   # STRATA_RTX30_Q4: off by default, =1 fast, _EXACT=1 exact, guarded strictly on discrete NVIDIA sm_86
   target_include_directories(rtx30_switch_test PRIVATE include)
   add_test(NAME rtx30_switch_test COMMAND rtx30_switch_test)
@@ -65,9 +53,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(rtx30_serving_policy_test src/core/rtx30_serving_policy_test.cpp)   # PR 12/13/14: decode-first fairness, lazy slot/pinned pool, explicit admission
   target_include_directories(rtx30_serving_policy_test PRIVATE include)
   add_test(NAME rtx30_serving_policy_test COMMAND rtx30_serving_policy_test)
-  add_executable(gfx11_extra_test src/core/gfx11_extra_test.cpp src/core/arch_defaults.cpp)   # discrete RDNA3 (gfx1100/1101/1102) defaults and off switches
-  target_include_directories(gfx11_extra_test PRIVATE include)
-  add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)
   add_executable(nv_defaults_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)   # the sm_121 (GB10) and sm_70 (Volta) tables and their off switches
   target_include_directories(nv_defaults_test PRIVATE include)
   target_link_libraries(nv_defaults_test PRIVATE ${CMAKE_DL_LIBS})
@@ -82,9 +67,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(kva_test src/prefill/kva_test.cpp)   # KVA: the switch, the automatic tail, the reasons a read is turned away
   target_include_directories(kva_test PRIVATE include)
   add_test(NAME kva_test COMMAND kva_test)
-  add_executable(hipblaslt_tuning_test src/prefill/hipblaslt_tuning_test.cpp)   # #6574: gfx1103 cwsr_enable guard and tuning table parser
-  target_include_directories(hipblaslt_tuning_test PRIVATE include src/prefill)
-  add_test(NAME hipblaslt_tuning_test COMMAND hipblaslt_tuning_test)
   add_executable(adapt_async_default_test src/core/adapt_async_default_test.cpp)
   target_include_directories(adapt_async_default_test PRIVATE include)
   add_test(NAME adapt_async_default_test COMMAND adapt_async_default_test)
@@ -105,11 +87,6 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME controller_test COMMAND controller_test)
   add_executable(draft_policy_test src/spec/draft_policy_test.cpp)
   target_link_libraries(draft_policy_test PRIVATE strata_spec)
-  if(MSVC)
-    # main keeps about 50 DraftPolicy objects (14.6 KB each) in its blocks, and MSVC gives each block its own stack slots: more
-    # than the 1 MiB stack a Windows program gets by default (stack overflow, 0xC00000FD).  8 MiB, as a Linux main thread has.
-    target_link_options(draft_policy_test PRIVATE /STACK:8388608)
-  endif()
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
   add_executable(ubtree_test src/spec/ubtree_test.cpp)
   target_include_directories(ubtree_test PRIVATE include)
@@ -338,51 +315,24 @@ target_include_directories(strata_kernels_cpu PUBLIC include)
 # to carry that file itself, or every program that links it fails with undefined *_avx1 symbols.
 if(STRATA_CPU_X86 AND NOT STRATA_NATIVE_EXPERTS)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q2_avx1.cpp)
-  if(MSVC)
-    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-  else()
-    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
-  endif()
+  set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
 endif()
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
-if(MSVC)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
-                                "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/clang:-mfma")
-  else()
-    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-  endif()
-  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  if(STRATA_CPU_OPT_ZNVER3)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
-                   PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
-    else()
-      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
-                   PROPERTY COMPILE_OPTIONS "/favor:AMD64")
-    endif()
-  endif()
-else()
-  # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
-  set_source_files_properties(src/kernels/cpu/expert.cpp
-                              PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  if(STRATA_CPU_OPT_ZNVER3)
-    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
-                 PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
-  endif()
+# `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
+set_source_files_properties(src/kernels/cpu/expert.cpp
+                            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+if(STRATA_CPU_OPT_ZNVER3)
+  set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+               PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
 endif()
 # AVX-VNNI (Alder Lake, Sapphire Rapids and later): the AVX-2 expert kernels' vpdpwssd / vpdpbusd copies (q2_avx2.cpp,
 # iq_avx2.cpp; *_rows.inl), taken at run time where cpu_avxvnni_ok().  GCC and Clang compile only those functions with
-# target("avxvnni") - never -mavxvnni on a file, which would let the compiler use it anywhere - and MSVC takes the
-# intrinsics under /arch:AVX2.  A compiler without them (GCC < 11, Clang < 12) builds the files without the copies.
+# target("avxvnni") - never -mavxvnni on a file, which would let the compiler use it anywhere.  A compiler without
+# them (GCC < 11, Clang < 12) builds the files without the copies.
 include(CheckCXXSourceCompiles)
-if(MSVC)
-  set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
-else()
-  set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
-endif()
+set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
 check_cxx_source_compiles([=[
 #include <immintrin.h>
 #if defined(__GNUC__) || defined(__clang__)
@@ -442,14 +392,8 @@ target_sources(strata_kernels_cpu PRIVATE
 )
 # When STRATA_NATIVE_EXPERTS=ON and STRATA_OWN_CPU_QUANT=ON, strata_quant already provides strata::quant::sk::*.
 # Otherwise supply sk_codecs.cpp here so q4_file.cpp resolves dequant_sk_row without duplicate symbols.
-# Contraction off on every compiler (MSVC: /fp:precise; clang-cl / icx: /fp:precise alone allows it, so also -ffp-contract=off).
-if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-  set(_strata_q4s_fp "/fp:precise;/clang:-ffp-contract=off")
-elseif(MSVC)
-  set(_strata_q4s_fp "/fp:precise")
-else()
-  set(_strata_q4s_fp "-ffp-contract=off")
-endif()
+# Contraction off: every multiply-add is the one written.
+set(_strata_q4s_fp "-ffp-contract=off")
 if(NOT (STRATA_NATIVE_EXPERTS AND STRATA_OWN_CPU_QUANT))
   target_sources(strata_kernels_cpu PRIVATE src/quant/sk_codecs.cpp)
   set_source_files_properties(src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
@@ -460,21 +404,13 @@ if(STRATA_CPU_X86)
   # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags (whitelisted in tools/check_isa_guard.py, no STL/COMDAT), on every compiler:
   # the engine's Q4S rows (q4s_cpu.cpp) call its kernels behind their own CPU check.  q4lite's own STRATA_RDNA23 pool
   # (q4_moe_cpu_rdna23.cpp) asks GCC / Clang's __builtin_cpu_supports for AVX-512, so only those compilers define
-  # Q4LITE_HAVE_RDNA23_AVX512 for it; on MSVC-style compilers it is compiled without its AVX-512 tier.
+  # Q4LITE_HAVE_RDNA23_AVX512 for it.
   target_sources(strata_kernels_cpu PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
-  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}")
-  elseif(MSVC)
-    # (cl.exe: that file spells restrict the GCC way)
-    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
-      COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}" COMPILE_DEFINITIONS "__restrict__=__restrict")
-  else()
-    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
-      COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
-      COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
-    set_property(SOURCE src/q4lite/q4_moe_cpu_rdna23.cpp src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
-      COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
-  endif()
+  set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
+    COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+  set_property(SOURCE src/q4lite/q4_moe_cpu_rdna23.cpp src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
 endif()
 endif()   # STRATA_HAVE_Q4S_BUILD
 find_package(Threads REQUIRED)
@@ -494,11 +430,7 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/q4s_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
     if(STRATA_CPU_X86)
       target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q4s_avx2.cpp)
-      if(MSVC)
-        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_strata_q4s_fp}")
-      else()
-        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-      endif()
+      set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
     endif()
   endif()
   if(STRATA_CPU_X86)
@@ -512,68 +444,32 @@ macro(strata_cpu_native_experts)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
-  if(MSVC)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
-                                  src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
-                                  PROPERTIES COMPILE_OPTIONS
-                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2;/clang:-mf16c;/clang:-mfma")
-    else()
-      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
-                                  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-      set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-    endif()
-    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    if(STRATA_CPU_OPT_ZNVER3)
-      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
-                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
-                     PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
-      else()
-        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
-                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
-                     PROPERTY COMPILE_OPTIONS "/favor:AMD64")
-      endif()
-    endif()
-    # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
-    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-    # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): 128-bit integer lanes,
-    # no FMA/F16C, its own #error guard; called only behind cpu_avx1_ok() && !cpu_avx2_ok()
-    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-    # the older CPUs' i-quant expert rows (iq_avx1.hpp): 128-bit SSSE3/SSE2 integer, SSE2 float, no FMA/F16C
-    set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-  else()
-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
-    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
-    # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
-    set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    if(STRATA_CPU_OPT_ZNVER3)
-      set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
-                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
-                   PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
-    endif()
-    set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
-    # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): SSE4.2 + AVX with
-    # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
-    # runs on a Sandy Bridge Xeon
-    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS
-                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
-    # the older CPUs' i-quant expert rows (iq_avx1.hpp): SSE4.2 + AVX with AVX2/FMA/F16C explicitly off, so a
-    # -march=native build host cannot leak AVX2 code into the file that runs on a Sandy Bridge Xeon
-    set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
-                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                              "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+  set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                              "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+  # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
+  set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(STRATA_CPU_OPT_ZNVER3)
+    set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
+                        src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
+                 PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
   endif()
+  set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                              "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+  # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): SSE4.2 + AVX with
+  # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
+  # runs on a Sandy Bridge Xeon
+  set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                              "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  # the older CPUs' i-quant expert rows (iq_avx1.hpp): SSE4.2 + AVX with AVX2/FMA/F16C explicitly off, so a
+  # -march=native build host cannot leak AVX2 code into the file that runs on a Sandy Bridge Xeon
+  set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                              "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_AVX=1)
@@ -706,11 +602,7 @@ endmacro()
 # the CPU-only test programs (pool, affinity, placement, ISA guard, SDE runs)
 macro(strata_cpu_tests)
 if(STRATA_BUILD_TESTS)
-  if(WIN32)
-    add_executable(pool_affinity_test src/kernels/cpu/pool_affinity_test.cpp)
-    target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
-    add_test(NAME pool_affinity_test COMMAND pool_affinity_test)
-  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pool_affinity_test src/kernels/cpu/pool_affinity_linux_test.cpp)
     target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_affinity_test COMMAND pool_affinity_test)
@@ -718,7 +610,7 @@ if(STRATA_BUILD_TESTS)
   # Plan v0.3 P6: one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
   # plan v0.3 P5: the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand or from tools/gpu_session.py)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)   # #93: it needs the device dequantizers and a GPU runtime
+  if(STRATA_ENABLE_CUDA)   # #93: it needs the device dequantizers and a GPU runtime
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
   endif()
@@ -839,15 +731,9 @@ if(STRATA_BUILD_TESTS)
   if(TARGET iq_avx2_parity)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-      if(MSVC)
-        target_link_options(iq_avx2_parity PRIVATE /MAP)
-        add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_isa_guard.py
-                 $<TARGET_FILE:iq_avx2_parity> --map $<TARGET_FILE_DIR:iq_avx2_parity>/iq_avx2_parity.map)
-      else()
-        # the library, not the binary: a Linux source build compiles ggml-cpu for the build machine on purpose
-        add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_isa_guard.py
-                 $<TARGET_FILE:strata_kernels_cpu>)
-      endif()
+      # the library, not the binary: a Linux source build compiles ggml-cpu for the build machine on purpose
+      add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_isa_guard.py
+               $<TARGET_FILE:strata_kernels_cpu>)
       set_tests_properties(isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
   endif()
@@ -871,12 +757,6 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
-  endif()
-  if(WIN32)
-    # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
-    add_executable(direct_file_ansi_path_win_test tests/platform/direct_file_ansi_path_win.cpp src/platform/direct_file.cpp)
-    target_include_directories(direct_file_ansi_path_win_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    add_test(NAME direct_file_ansi_path_win_test COMMAND direct_file_ansi_path_win_test)
   endif()
   # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)

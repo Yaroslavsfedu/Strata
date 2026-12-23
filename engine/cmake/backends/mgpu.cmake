@@ -2,12 +2,12 @@
 #
 #   strata_mgpu_core   CPU only, no GPU header: the topology data model (DeviceSet, JSON), the placement planner, the transport choice, PCIe/sysfs reading.
 #                      Built wherever tests are built or a GPU backend is on; its unit tests need no GPU and run on any CPU runner.
-#   strata_mgpu        GPU builds (CUDA, and HIP through the hip_compat shim): DeviceGuard, the topology probe, the peer-copy and host-staged transports.
+#   strata_mgpu        GPU builds (CUDA): DeviceGuard, the topology probe, the peer-copy and host-staged transports.
 #   strata-topo        the probe as a program (`strata topo --json` in the Terminal runs it).
 #
 # Called from CMakeLists.txt after strata_cpu_tests(); `_strata_gpu_runtime_target` / `_strata_gpu_include_directories` are set by then.
 macro(strata_mgpu)
-  if(STRATA_BUILD_TESTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+  if(STRATA_BUILD_TESTS OR STRATA_ENABLE_CUDA)
     add_library(strata_mgpu_core STATIC
       src/mgpu/device_set.cpp src/mgpu/placement.cpp src/mgpu/transport_choice.cpp src/mgpu/pcie_link.cpp)
     target_include_directories(strata_mgpu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -24,14 +24,13 @@ macro(strata_mgpu)
     endforeach()
   endif()
 
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+  if(STRATA_ENABLE_CUDA)
     add_library(strata_mgpu STATIC
       src/mgpu/device_guard.cpp src/mgpu/probe.cpp src/mgpu/probe_kernels.cu src/mgpu/transport_rt.cpp)
     target_include_directories(strata_mgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(strata_mgpu PUBLIC strata_mgpu_core ${_strata_gpu_runtime_target})
 
     add_executable(strata-topo src/mgpu/topo_main.cpp)
-    strata_utf8_manifest(strata-topo)
     target_link_libraries(strata-topo PRIVATE strata_mgpu)
 
     # GPU tests: a stated skip (exit 77) on a machine with too few devices, never a silent pass

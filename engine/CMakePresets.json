@@ -39,28 +39,12 @@
         "STRATA_EXPERIMENTAL_SM60": "OFF",
         "CMAKE_CUDA_ARCHITECTURES": "86-real;89-real;89-virtual"
       }
-    },
-    {
-      "name": "hip-compile",
-      "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
-      "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "STRATA_ENABLE_HIP": "ON",
-        "STRATA_ENABLE_CUDA": "OFF",
-        "STRATA_BUILD_TESTS": "OFF",
-        "STRATA_PORTABLE": "ON",
-        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1201"
-      }
     }
   ],
   "buildPresets": [
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
-    { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
-    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
+    { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [
     {
