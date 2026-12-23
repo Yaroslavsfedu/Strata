@@ -537,7 +537,20 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     bool auto_pool = pool_pick.choice == NumaPoolChoice::Auto;   // the split without STRATA_NUMA_SPLIT: only if it can run
     bool env_off = !auto_pool && (env == nullptr || *env == '\0' || std::strcmp(env, "0") == 0);
     bool env_known = auto_pool || (!env_off && (std::strcmp(env, "1") == 0 || std::strcmp(env, "test") == 0));
-    const PoolPlanInput plan_in = pool_plan_input(topo_);
+    PoolPlanInput plan_in = pool_plan_input(topo_);
+    // The worker count defaults to the profiled machine (hw_profile.h, written by configure.py); the runtime
+    // topology stays the cross-check and the fallback: a machine that disagrees with the profile keeps its own
+    // count, with a line saying so, and a topology the OS will not describe falls back to the profile's.
+    const int profiled = profiled_physical_cores();
+    int machine_cores = 0;
+    for (int c : plan_in.cores_per_package) machine_cores += c;
+    const HwProfileVerdict profile_verdict = apply_hw_profile(plan_in, profiled);
+    if (profile_verdict == HwProfileVerdict::Disagrees) {
+        static std::atomic<bool> profile_told{false};
+        if (!profile_told.exchange(true))
+            std::fprintf(stderr, "strata cpu pool: this machine has %d physical core%s, the build profile says %d; the pool uses the machine's own count\n",
+                         machine_cores, machine_cores == 1 ? "" : "s", profiled);
+    }
     const PoolPlan wplan = plan_pool_workers(plan_in);
     // --pool-cores (experimental, off by default): the person's own list of logical processors for the workers.  The plan above
     // was made from the real topology; only the cores the workers are pinned to (and, by default, their count) come from the list.

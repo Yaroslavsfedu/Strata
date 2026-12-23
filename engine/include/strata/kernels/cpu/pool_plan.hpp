@@ -21,6 +21,13 @@
 #include <string>
 #include <vector>
 
+// The machine profile configure.py writes next to the sources (hw_profile.h): the physical core count and the
+// P/E split the build was measured with.  A build without it (a bare cmake run) keeps the runtime-only rules.
+#if __has_include("strata/core/hw_profile.h")
+#include "strata/core/hw_profile.h"
+#define STRATA_POOL_HAS_HW_PROFILE 1
+#endif
+
 namespace strata::kernels::cpu {
 
 /// The most default workers: past this the layer barrier costs more than the extra cores read (see the header comment).
@@ -48,6 +55,43 @@ struct PoolPlanInput {
     /// The other bounds (reserve, hybrid, quota, cap) stay.  False: the plan above, unchanged.
     bool span_packages = false;
 };
+
+/// The profiled machine's physical core count (hw_profile.h, written by configure.py), or 0 when the build
+/// carries no profile.
+inline int profiled_physical_cores() {
+#if defined(STRATA_POOL_HAS_HW_PROFILE)
+    return HW_PHYSICAL_CORES > 0 ? HW_PHYSICAL_CORES : 0;
+#else
+    return 0;
+#endif
+}
+
+/// What folding the machine profile into a plan input did.
+enum class HwProfileVerdict {
+    Absent,     ///< the build carries no profile: the runtime topology stands alone, as before
+    Matches,    ///< the runtime topology agrees with the profile
+    Disagrees,  ///< it does not: the machine in front of us keeps its own count (the caller may say so)
+    Fallback,   ///< the OS did not describe the topology: the profile's core count stands in for it
+};
+
+/// Fold the profile into `in` before planning.  A topology the OS described keeps its own count - the profile
+/// is the cross-check, not the command (Disagrees, and `in` is untouched).  A topology the OS did not describe
+/// (cores_per_package empty) falls back to the profile instead of half the logical processors, P/E split and
+/// all.  `profiled` is profiled_physical_cores().
+inline HwProfileVerdict apply_hw_profile(PoolPlanInput& in, int profiled) {
+    if (profiled <= 0) return HwProfileVerdict::Absent;
+    if (in.cores_per_package.empty()) {
+        in.cores_per_package.assign(1, profiled);
+#if defined(STRATA_POOL_HAS_HW_PROFILE)
+        in.p_cores = strata::hw::kPCores;
+        in.e_cores = strata::hw::kECores;
+#endif
+        return HwProfileVerdict::Fallback;
+    }
+    int total = 0;
+    for (int c : in.cores_per_package) total += c;
+    return total == profiled ? HwProfileVerdict::Matches : HwProfileVerdict::Disagrees;
+}
 
 /// #3262: is a CPU an efficiency-class core?  `pmu_core` / `pmu_atom` / `pmu_lowpower` are Intel's hybrid PMU lists
 /// (/sys/devices/cpu_core/cpus, cpu_atom/cpus, cpu_lowpower/cpus; the last exists on Meteor Lake and Arrow Lake-H, where

@@ -301,6 +301,37 @@ int main() {
         expect(c.cpus.size() == 2 && c.warnings.empty(), "check: an unknown layout cannot tell siblings: no warning");
     }
 
+    // ---- the machine profile (hw_profile.h) folded into the plan ----
+    {
+        // no profile (a bare cmake build): the input stands alone
+        auto none = cpu_of(16, {8});
+        expect(cpu::apply_hw_profile(none, 0) == cpu::HwProfileVerdict::Absent &&
+                   none.cores_per_package == std::vector<int>({8}),
+               "profile 0: Absent, the input untouched");
+        // the OS described the topology and it agrees with the profile
+        auto same = cpu_of(12, {6});
+        expect(cpu::apply_hw_profile(same, 6) == cpu::HwProfileVerdict::Matches &&
+                   same.cores_per_package == std::vector<int>({6}),
+               "6 cores, profile 6: Matches");
+        // ... disagrees: the machine's own count stands (the plan's rule), the input untouched
+        auto diff = cpu_of(24, {12});
+        expect(cpu::apply_hw_profile(diff, 6) == cpu::HwProfileVerdict::Disagrees &&
+                   diff.cores_per_package == std::vector<int>({12}),
+               "12 cores, profile 6: Disagrees, the runtime count kept");
+        // two sockets: the profile counts the machine, both sockets together
+        auto two = cpu_of(48, {8, 8});
+        expect(cpu::apply_hw_profile(two, 16) == cpu::HwProfileVerdict::Matches, "2x8 cores, profile 16: Matches");
+        // the OS did not describe the topology: the profile stands in for it, and the plan then reads it
+        auto unk = cpu_of(12, {});
+        expect(cpu::apply_hw_profile(unk, 6) == cpu::HwProfileVerdict::Fallback &&
+                   unk.cores_per_package == std::vector<int>({6}),
+               "unknown layout, profile 6: Fallback fills one package of 6");
+        expect(cpu::plan_pool_workers(unk).workers == 5, "the filled-in fallback plans as 6c/12t: 5 workers");
+        // the profile the build carries (0 on a machine without hw_profile.h)
+        const int p = cpu::profiled_physical_cores();
+        expect(p >= 0 && (p == 0 || p <= 4096), "profiled_physical_cores: 0 or a sane count");
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "pool_plan_test: %d failure(s)\n", g_fail);
         return 1;
