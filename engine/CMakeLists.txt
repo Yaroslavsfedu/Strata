@@ -1117,9 +1117,9 @@ if(STRATA_BUILD_HY4)
   endif()
 endif()
 
-# ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
-option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine (alias of STRATA_BUILD_INKLING2)" ON)
-option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
+# ---- strata-inkling: the Inkling-2-Mini (.strata v1.1) core library + its host tests (CMake component `inkling2`) ----
+option(STRATA_BUILD_INKLING "Build the Inkling-2-Mini core library and its host tests (alias of STRATA_BUILD_INKLING2)" ON)
+option(STRATA_BUILD_INKLING2 "Build the Inkling-2-Mini (.strata v1.1) core library + host tests (the standalone binary and its CUDA plug-in went with the Blackwell removal)" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
 endif()

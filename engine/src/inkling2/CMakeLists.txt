@@ -116,15 +116,6 @@ if(_ink_cpu_x86)
   target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
 endif()
 
-# Standalone `strata-inkling` executable
-add_executable(strata-inkling
-  ${CMAKE_CURRENT_SOURCE_DIR}/ink_main.cpp
-)
-target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
-if(COMMAND strata_utf8_manifest)
-  strata_utf8_manifest(strata-inkling)
-endif()
-
 # The host S_K row kernels (ink_host_avx2.cpp) against a scalar reference, bit for bit (no GPU; skips itself on a CPU without AVX2)
 if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)
@@ -132,49 +123,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME ink_host_sk_test COMMAND ink_host_sk_test)
 endif()
 
-# Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
-if(STRATA_ENABLE_CUDA)
-  enable_language(CUDA)
-  find_package(CUDAToolkit REQUIRED)
-  if(NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
-    if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-      set(STRATA_INK_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
-    else()
-      set(STRATA_INK_CUDA_ARCHS "86;120")
-    endif()
-  endif()
-  # this fork builds for the RTX 3000 (sm_86) and the RTX 5070 (sm_120) only
-  foreach(_ink_a IN LISTS STRATA_INK_CUDA_ARCHS)
-    string(REGEX REPLACE "(a|-.*$)" "" _ink_base "${_ink_a}")
-    if(_ink_base MATCHES "^[0-9]+$" AND NOT _ink_base STREQUAL "86" AND NOT _ink_base STREQUAL "120")
-      message(WARNING "strata-inkling: architecture '${_ink_a}' is outside this fork's target set (86, 120)")
-    endif()
-  endforeach()
-  add_library(strata_inkling_ep_cuda STATIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/hybrid_doorbell.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/ep_dual_gpu.cu
-  )
-  target_include_directories(strata_inkling_ep_cuda PUBLIC
-    ${_ink_engine_root}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}
-  )
-  target_link_libraries(strata_inkling_ep_cuda PUBLIC strata_inkling_core CUDA::cudart CUDA::cublas)
-  target_compile_definitions(strata_inkling_ep_cuda PUBLIC INKLING_ENABLE_EP_CUDA=1)
-  set_target_properties(strata_inkling_ep_cuda PROPERTIES
-    CUDA_STANDARD 17
-    CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}"
-    CUDA_SEPARABLE_COMPILATION OFF
-    CUDA_RUNTIME_LIBRARY Shared
-    POSITION_INDEPENDENT_CODE ON
-  )
-  set_target_properties(strata-inkling PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-  target_link_libraries(strata-inkling PRIVATE strata_inkling_ep_cuda)
-  target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_EP_CUDA=1)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
-  add_subdirectory(cuda)
-endif()
+# The CUDA plug-in (strata_inkling_cuda), the EP dual-GPU library and the standalone strata-inkling binary went
+# with the Blackwell removal: the plug-in's sm_120 kernels and card tables are gone, and the binary that linked
+# them is not part of the strata engine.  The core library and the host tests above stay.
 
 # Q1-13 .strata v1.1 fixture parity test
 if(EXISTS "${_ink_engine_root}/tests/quant/strata_v1_1_inkling2_test.cpp")
@@ -231,8 +182,6 @@ if(EXISTS "${_ink_engine_root}/tests/core/ink_host_simd_bench.cpp")
   add_executable(ink_host_simd_bench ${_ink_engine_root}/tests/core/ink_host_simd_bench.cpp)
   target_link_libraries(ink_host_simd_bench PRIVATE strata_inkling_core)
 endif()
-
-install(TARGETS strata-inkling RUNTIME DESTINATION bin COMPONENT inkling2)
 
 option(STRATA_INK_BUILD_PREFIX_TESTS "Build the GPU-free shared-prefix protocol regression" OFF)
 if(STRATA_INK_BUILD_PREFIX_TESTS)
