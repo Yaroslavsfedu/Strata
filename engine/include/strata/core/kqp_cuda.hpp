@@ -79,10 +79,10 @@ inline KqpCudaRequest kqp_cuda_request() {
         std::getenv("STRATA_KQP_CUDA_FAST"));
 }
 
-/// Pure per-card capability check: discrete NVIDIA sm_86, sm_89, or sm_120 with sufficient SMs, VRAM, and opt-in SMEM.
+/// Pure per-card capability check: discrete NVIDIA sm_86 or sm_89 with sufficient SMs, VRAM, and opt-in SMEM.
 inline bool kqp_cuda_card_props_ok(int major, int minor, int integrated, uint64_t total_mem,
                                    int mp_count, int smem_optin) {
-    const bool cc_ok = (major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0);
+    const bool cc_ok = major == 8 && (minor == 6 || minor == 9);
     return cc_ok && integrated == 0 && mp_count >= kKqpCudaMinSMs &&
            total_mem >= kKqpCudaMinVramBytes && smem_optin >= kKqpCudaMinSmemOptIn;
 }
@@ -113,7 +113,7 @@ inline bool card_ok(int dev) {
         if (!ok && kqp_cuda_request().explicit_req) {
             std::fprintf(stderr,
                          "strata: STRATA_KQP_CUDA refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
-                         "requires discrete CUDA sm_86 / sm_89 / sm_120 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
+                         "requires discrete CUDA sm_86 / sm_89 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
                          dev, got ? p.name : "?", maj, min, got ? p.multiProcessorCount : 0,
                          got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kKqpCudaGiB) : 0.0,
                          eff_optin, got && p.integrated ? "integrated" : "discrete", kKqpCudaMinSMs);

@@ -1,5 +1,5 @@
 // The message an engine gives when its binary has no GPU code for the card (strata/core/arch_probe.hpp, #6759): it names the engine,
-// the card and its compute capability, the CUDA error, and the way out (rebuild for that card: the engine ships sm_86 and sm_120).
+// the card and its compute capability, the CUDA error, and the way out (rebuild for that card: the engine ships sm_86).
 #include "strata/core/arch_probe.hpp"
 
 #include <cstdio>
@@ -19,7 +19,7 @@ int main() {
     CHECK(has(v100, "Tesla V100-PCIE-32GB"));
     CHECK(has(v100, "compute capability 7.0"));
     CHECK(has(v100, "no kernel image is available"));
-    CHECK(has(v100, "sm_86 and sm_120"));
+    CHECK(has(v100, "sm_86 only"));
     CHECK(has(v100, "-DCMAKE_CUDA_ARCHITECTURES=70"));
 
     const std::string p61 = no_gpu_code_message("strata-hy4", "GeForce GTX 1080 Ti", 6, 1, "no kernel image");

@@ -52,13 +52,13 @@ int main() {
         assert(r.mode == 2 && r.explicit_req);
     }
 
-    // Supported real discrete CUDA cards: RTX 3090 (sm_86), RTX 4090 (sm_89), RTX 5090 (sm_120)
+    // Supported real discrete CUDA cards: RTX 3090 (sm_86), RTX 4090 (sm_89)
     assert(kqp_cuda_card_props_ok(8, 6, 0, 24ULL * kKqpCudaGiB, 82, 101376));   // RTX 3090
     assert(kqp_cuda_card_props_ok(8, 9, 0, 24ULL * kKqpCudaGiB, 128, 101376));  // RTX 4090
-    assert(kqp_cuda_card_props_ok(12, 0, 0, 32ULL * kKqpCudaGiB, 170, 101376)); // RTX 5090
     assert(kqp_cuda_card_props_ok(8, 6, 0, 8ULL * kKqpCudaGiB, 28, 98304));     // min supported sm_86
 
-    // Unsupported architectures refused cleanly
+    // Unsupported architectures refused cleanly; Blackwell sm_120 went with the sm_86-only build
+    assert(!kqp_cuda_card_props_ok(12, 0, 0, 32ULL * kKqpCudaGiB, 170, 101376));// RTX 5090 sm_120
     assert(!kqp_cuda_card_props_ok(7, 5, 0, 24ULL * kKqpCudaGiB, 72, 65536));   // Turing sm_75
     assert(!kqp_cuda_card_props_ok(8, 0, 0, 80ULL * kKqpCudaGiB, 108, 166912)); // A100 sm_80
     assert(!kqp_cuda_card_props_ok(9, 0, 0, 80ULL * kKqpCudaGiB, 132, 232448)); // H100 sm_90
