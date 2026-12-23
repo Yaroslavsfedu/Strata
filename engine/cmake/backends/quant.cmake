@@ -12,8 +12,10 @@ macro(strata_quant_layer)
                          ${_sq}/src/quant/act_ref.cpp ${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/dequant.cpp)
   add_library(strata_quant STATIC ${_strata_quant_srcs})
   target_include_directories(strata_quant PUBLIC ${_sq}/include PRIVATE ${_sq}/src/quant)
-  # the Generic contract is ggml's _generic C code, summed in order: no contraction into FMA whatever the target's baseline
-  set_source_files_properties(${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  # the Generic contract is ggml's _generic C code, summed in order: no contraction into FMA whatever the target's baseline.
+  # The -mno-* list also keeps a -march=native build host from vectorising these reference files wide (the order is the contract).
+  set_source_files_properties(${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS
+                              "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c;-mno-avx512f;-mno-avx512bw;-mno-avx512vl;-mno-avx512dq;-mno-avx512vnni;-mno-avx512vbmi;-mno-avx512bf16;-mno-avx512vpopcntdq")
   if(STRATA_CPU_X86)
     # the x86 tiers: ggml's own x86 code ported, each file compiled with its flavour's instruction-set flags so the #if __AVX2__ / __AVX__ branches
     # select what ggml-cpu selects for that flavour (the release builds are AVX2)
@@ -26,7 +28,7 @@ macro(strata_quant_layer)
     target_sources(strata_quant PRIVATE ${_sq}/src/quant/sk_dispatch.cpp ${_sq}/src/quant/sk_codecs_base.cpp
                                        ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
-    set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c;-mno-avx512f;-mno-avx512bw;-mno-avx512vl;-mno-avx512dq;-mno-avx512vnni;-mno-avx512vbmi;-mno-avx512bf16;-mno-avx512vpopcntdq")
     set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
     if(STRATA_CPU_OPT_ZNVER3)
       set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
@@ -62,6 +64,9 @@ macro(strata_quant_layer)
     if(STRATA_CPU_X86)
       # the run-time ISA tiers of the S_K / SF4 / MX8 codecs against each other: S_K bit-identical (no GPU); run it under qemu -cpu EPYC-Genoa for the avx512 tier
       add_executable(sk_tier_test ${_sq}/tests/quant/sk_tier_test.cpp)
+      # The test's "old sequential sum" reference is mul+add by contract (it is what the base
+      # tier's uncontracted dot must equal): a -march=native host must not contract it into FMA.
+      set_source_files_properties(${_sq}/tests/quant/sk_tier_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
       target_include_directories(sk_tier_test PRIVATE ${_sq}/src/quant)
       target_link_libraries(sk_tier_test PRIVATE strata_quant)
       add_test(NAME sk_tier_test COMMAND sk_tier_test)

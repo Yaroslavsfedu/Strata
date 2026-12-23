@@ -307,7 +307,7 @@ target_include_directories(strata_kernels_cpu PUBLIC include)
 # to carry that file itself, or every program that links it fails with undefined *_avx1 symbols.
 if(STRATA_CPU_X86 AND NOT STRATA_NATIVE_EXPERTS)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q2_avx1.cpp)
-  set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c;-mno-avx512f;-mno-avx512bw;-mno-avx512vl;-mno-avx512dq;-mno-avx512vnni;-mno-avx512vbmi;-mno-avx512bf16;-mno-avx512vpopcntdq")
 endif()
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -456,7 +456,7 @@ macro(strata_cpu_native_experts)
   # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
   # runs on a Sandy Bridge Xeon
   set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS
-                              "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+                              "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c;-mno-avx512f;-mno-avx512bw;-mno-avx512vl;-mno-avx512dq;-mno-avx512vnni;-mno-avx512vbmi;-mno-avx512bf16;-mno-avx512vpopcntdq")
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
   # ggml is linked only where the build has it (CMakeLists.txt: the tests, which compare against ggml-cpu as the oracle, the ggml-cpu pool and an MMQ
   # build).  With STRATA_OWN_CPU_QUANT the pool itself calls no ggml-cpu function, so even there a static link of an engine pulls no ggml-cpu object

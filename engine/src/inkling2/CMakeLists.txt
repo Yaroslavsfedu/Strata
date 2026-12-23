@@ -105,7 +105,7 @@ endif()
 # strata::quant::caps().avx2!
 if(_ink_cpu_x86)
   target_compile_options(strata_inkling_core PRIVATE -O3)
-  target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
+  target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c -mno-avx512f -mno-avx512bw -mno-avx512vl -mno-avx512dq -mno-avx512vnni -mno-avx512vbmi -mno-avx512bf16 -mno-avx512vpopcntdq)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
     COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
     COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
