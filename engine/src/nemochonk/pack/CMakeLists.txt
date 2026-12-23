@@ -4,11 +4,7 @@
 # Standalone build & CTest orchestration for NemoChonk-Nano-95B-A7B (`strata-nemochonk`):
 #   1. NEMOCHONK_CUDA=ON  (`NEMOCHONK_CUDA_ARCH`, default "75;86;89;120a;121a", plus
 #      `STRATA_EXPERIMENTAL_SM60=ON` admitting Pascal/Volta "60;61;70")
-#   2. NEMOCHONK_HIP=ON   (`NEMOCHONK_HIP_ARCH`, default "gfx1030;gfx1100;gfx1151;gfx1201",
-#      plus Wave64 "gfx906;gfx90a;gfx942;gfx950" via `include/strata/hip_compat`)
-#   3. NEMOCHONK_SYCL=ON  (`NEMOCHONK_SYCL_TARGETS`, default "spir64,intel_gpu_bmg_g31",
-#      via `include/strata/sycl_compat` + `sycl/*.cpp`)
-#   4. Default (`NEMOCHONK_SIM_GPU=ON` when CUDA/HIP/SYCL are all OFF):
+#   2. Default (`NEMOCHONK_SIM_GPU=ON` when CUDA is OFF):
 #      compiles all `.cpp` and `.cu` sources as C++20 (`-DNEMOCHONK_SIM_GPU=1`)
 # =============================================================================
 cmake_minimum_required(VERSION 3.24)
@@ -35,35 +31,14 @@ option(NEMOCHONK_CUDA "Build the NVIDIA CUDA engine" OFF)
 set(NEMOCHONK_CUDA_ARCH "75;86;89;120a;121a" CACHE STRING "CUDA architectures (semicolon list)")
 option(STRATA_EXPERIMENTAL_SM60 "Admit Pascal/Volta CUDA architectures (sm_60;sm_61;sm_70)" OFF)
 
-option(NEMOCHONK_HIP "Build the AMD HIP/ROCm engine via include/strata/hip_compat" OFF)
-set(NEMOCHONK_HIP_ARCH "gfx1030;gfx1100;gfx1151;gfx1201" CACHE STRING "HIP architectures (Wave32 + Wave64 gfx906;gfx90a;gfx942;gfx950 supported)")
-
-option(NEMOCHONK_SYCL "Build the Intel SYCL / Level Zero engine via include/strata/sycl_compat" OFF)
-set(NEMOCHONK_SYCL_TARGETS "spir64,intel_gpu_bmg_g31" CACHE STRING "SYCL device targets")
-set(NEMOCHONK_SYCL_EXTRA_FLAGS "" CACHE STRING "Extra SYCL compile/link flags")
-
 option(NEMOCHONK_VENDORED_ZSTD "Link the bundled zstd decoder even when system libzstd exists" OFF)
 option(STRATA_KEEP_SYMBOLS "Preserve host debug symbols in release binaries" OFF)
 
-# Guard mutually exclusive GPU backends
-set(_nc_gpu_count 0)
+# GPU backend: CUDA, or the deterministic host simulator when CUDA is off
 if(NEMOCHONK_CUDA)
-  math(EXPR _nc_gpu_count "${_nc_gpu_count} + 1")
-endif()
-if(NEMOCHONK_HIP)
-  math(EXPR _nc_gpu_count "${_nc_gpu_count} + 1")
-endif()
-if(NEMOCHONK_SYCL)
-  math(EXPR _nc_gpu_count "${_nc_gpu_count} + 1")
-endif()
-if(_nc_gpu_count GREATER 1)
-  message(FATAL_ERROR "Enable at most one of NEMOCHONK_CUDA, NEMOCHONK_HIP, or NEMOCHONK_SYCL")
-endif()
-
-if(_nc_gpu_count EQUAL 0)
-  set(NEMOCHONK_SIM_GPU ON)
-else()
   set(NEMOCHONK_SIM_GPU OFF)
+else()
+  set(NEMOCHONK_SIM_GPU ON)
 endif()
 
 find_package(Threads REQUIRED)
@@ -142,69 +117,7 @@ set(_nc_cu_srcs
   ${CMAKE_CURRENT_SOURCE_DIR}/nemochonk_spec_graph.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/nemochonk_tier1_accel.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/nemochonk_ep_multigpu.cu)
-set(_nc_sy_srcs
-  ${CMAKE_CURRENT_SOURCE_DIR}/sycl/nemochonk_sy_core.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/sycl/nemochonk_sy_k_gdp.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/sycl/nemochonk_sy_k_dsa.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/sycl/nemochonk_sy_k_moe_xmx.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/sycl/nemochonk_sy_k_spec.cpp)
-
-if(NEMOCHONK_SYCL)
-  if(WIN32)
-    target_compile_options(ncpack_core PRIVATE /fp:precise)
-  else()
-    target_compile_options(ncpack_core PRIVATE -ffp-model=precise -ffp-contract=off)
-  endif()
-  set_source_files_properties(${_nc_cu_srcs} PROPERTIES LANGUAGE CXX)
-  add_library(ncpack_gpu STATIC ${_nc_gpu_host_cpp} ${_nc_cu_srcs} ${_nc_sy_srcs})
-  target_include_directories(ncpack_gpu BEFORE PUBLIC "${engine_root}/include/strata/sycl_compat")
-  target_include_directories(ncpack_gpu PUBLIC ${engine_root}/include ${CMAKE_CURRENT_SOURCE_DIR})
-  target_compile_definitions(ncpack_gpu PUBLIC STRATA_USE_SYCL=1 NEMOCHONK_HAVE_GPU=1)
-  if(WIN32)
-    target_compile_definitions(ncpack_gpu PUBLIC NOMINMAX _CRT_SECURE_NO_WARNINGS)
-    target_compile_options(ncpack_gpu PUBLIC /fsycl /O2 /fp:precise /clang:-foffload-fp32-prec-div /clang:-foffload-fp32-prec-sqrt "-fsycl-targets=${NEMOCHONK_SYCL_TARGETS}")
-    target_link_options(ncpack_gpu PUBLIC /fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt "-fsycl-targets=${NEMOCHONK_SYCL_TARGETS}")
-  else()
-    target_compile_options(ncpack_gpu PUBLIC -fsycl -O3 -ffp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt "-fsycl-targets=${NEMOCHONK_SYCL_TARGETS}")
-    target_link_options(ncpack_gpu PUBLIC -fsycl -ffp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt "-fsycl-targets=${NEMOCHONK_SYCL_TARGETS}")
-  endif()
-  if(NEMOCHONK_SYCL_EXTRA_FLAGS)
-    separate_arguments(_nc_sy_extra NATIVE_COMMAND "${NEMOCHONK_SYCL_EXTRA_FLAGS}")
-    target_compile_options(ncpack_gpu PUBLIC ${_nc_sy_extra})
-    target_link_options(ncpack_gpu PUBLIC ${_nc_sy_extra})
-  endif()
-  target_link_libraries(ncpack_gpu PUBLIC ncpack_core)
-
-elseif(NEMOCHONK_HIP)
-  set(CMAKE_HIP_STANDARD 20)
-  set(CMAKE_HIP_ARCHITECTURES ${NEMOCHONK_HIP_ARCH})
-  enable_language(HIP)
-  find_package(hip CONFIG REQUIRED)
-  set(_hc "${engine_root}/include/strata/hip_compat")
-  set_source_files_properties(${_nc_cu_srcs} PROPERTIES LANGUAGE HIP)
-  add_library(ncpack_hip_rt INTERFACE)
-  target_include_directories(ncpack_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
-  target_compile_definitions(ncpack_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
-  if(NEMOCHONK_HIP_ARCH MATCHES "gfx906|gfx90a|gfx942|gfx950")
-    target_compile_definitions(ncpack_hip_rt INTERFACE STRATA_HIP_WAVE64=1)
-  endif()
-  file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
-  target_compile_options(ncpack_hip_rt INTERFACE
-    "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_hc_force}>"
-    "$<$<COMPILE_LANGUAGE:HIP>:-w>")
-  target_link_libraries(ncpack_hip_rt INTERFACE hip::host)
-  if(_nc_cu_srcs)
-    add_library(ncpack_gpu STATIC ${_nc_gpu_host_cpp} ${_nc_cu_srcs})
-    target_include_directories(ncpack_gpu PUBLIC ${engine_root}/include ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_definitions(ncpack_gpu PUBLIC NEMOCHONK_HAVE_GPU=1)
-    target_link_libraries(ncpack_gpu PUBLIC ncpack_core ncpack_hip_rt)
-  else()
-    add_library(ncpack_gpu INTERFACE)
-    target_link_libraries(ncpack_gpu INTERFACE ncpack_core ncpack_hip_rt)
-  endif()
-
-elseif(NEMOCHONK_CUDA)
+if(NEMOCHONK_CUDA)
   set(_nc_cuda_arches ${NEMOCHONK_CUDA_ARCH})
   if(STRATA_EXPERIMENTAL_SM60)
     foreach(_sm IN ITEMS 60 61 70)

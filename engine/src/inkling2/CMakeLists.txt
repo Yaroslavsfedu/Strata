@@ -49,9 +49,7 @@ if(NOT TARGET strata_quant)
     ${_sq}/src/quant/dequant.cpp
   )
   target_include_directories(strata_quant PUBLIC ${_sq}/include PRIVATE ${_sq}/src/quant)
-  if(NOT MSVC)
-    set_source_files_properties(${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-  endif()
+  set_source_files_properties(${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   if(_ink_cpu_x86)
     target_sources(strata_quant PRIVATE
       ${_sq}/src/quant/x86/dot_avx2.cpp
@@ -67,44 +65,13 @@ if(NOT TARGET strata_quant)
     target_sources(strata_quant PRIVATE ${_sq}/src/quant/sk_dispatch.cpp ${_sq}/src/quant/sk_codecs_base.cpp
                                         ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
-    if(MSVC)
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
-      else()
-        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-      endif()
-    else()
-      set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
-                                  COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
-    endif()
-    if(MSVC)
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-        set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
-      else()
-        set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-      endif()
-    else()
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
-    endif()
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    target_sources(strata_quant PRIVATE ${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp)
-    target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_ARM_TIERS=1)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast")
-    else()
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+fp16+i8mm")
-    endif()
-  endif()
-  if(NOT _ink_cpu_x86)
-    # aarch64 and the rest: one compile-time-selected TU (NEON dotprod is checked at run time inside it); the x86 tiers are above
-    target_sources(strata_quant PRIVATE ${_sq}/src/quant/sk_codecs.cpp)
+    set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
+                                COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+    set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
+    set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
   endif()
 endif()
 
@@ -124,9 +91,6 @@ target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/third_party/stb
 )
 target_link_libraries(strata_inkling_core PUBLIC strata_zstd_dec strata_quant)
-if(WIN32)
-  target_compile_definitions(strata_inkling_core PUBLIC _CRT_SECURE_NO_WARNINGS)
-endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(strata_inkling_core PUBLIC Threads::Threads)
@@ -140,38 +104,21 @@ endif()
 # (e.g. Ivy Bridge Xeon E5 v2) never SIGILL; compile ONLY ink_host_avx2.cpp with AVX2+FMA
 # and dispatch at runtime via strata::quant::caps().avx2 (also honoring STRATA_ISA_FLOOR)!
 if(_ink_cpu_x86)
-  if(MSVC)
-    target_compile_options(strata_inkling_core PRIVATE /O2)
-    if(STRATA_ISA_FLOOR STREQUAL "avx")
-      target_compile_options(strata_inkling_core PRIVATE /arch:AVX)
-    endif()
-    if(NOT STRATA_ISA_FLOOR STREQUAL "none" AND NOT STRATA_ISA_FLOOR STREQUAL "avx")
-      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
-        COMPILE_OPTIONS "/arch:AVX2"
-        COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
-      # AVX-512 host kernels: this one file only, called only after caps().avx512 (a CPU without it never runs an instruction of it)
-      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
-        COMPILE_OPTIONS "/arch:AVX512"
-        COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX512=1")
-      target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
-    endif()
+  target_compile_options(strata_inkling_core PRIVATE -O3)
+  if(STRATA_ISA_FLOOR STREQUAL "avx")
+    target_compile_options(strata_inkling_core PRIVATE -mavx -mno-avx2 -mno-fma -mno-f16c)
+  elseif(STRATA_ISA_FLOOR STREQUAL "none")
+    target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
   else()
-    target_compile_options(strata_inkling_core PRIVATE -O3)
-    if(STRATA_ISA_FLOOR STREQUAL "avx")
-      target_compile_options(strata_inkling_core PRIVATE -mavx -mno-avx2 -mno-fma -mno-f16c)
-    elseif(STRATA_ISA_FLOOR STREQUAL "none")
-      target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
-    else()
-      target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
-      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
-        COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
-        COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
-      # AVX-512 (F, BW, VL, DQ; no VNNI, so Skylake-X runs it too): this one file only, behind caps().avx512
-      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
-        COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c"
-        COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX512=1")
-      target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
-    endif()
+    target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
+      COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
+    # AVX-512 (F, BW, VL, DQ; no VNNI, so Skylake-X runs it too): this one file only, behind caps().avx512
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c"
+      COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX512=1")
+    target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
   endif()
 endif()
 
@@ -192,17 +139,12 @@ if(STRATA_BUILD_TESTS)
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
-if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-  if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-  endif()
+if(STRATA_ENABLE_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   if(NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
     if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
       set(STRATA_INK_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
-      set(STRATA_INK_CUDA_ARCHS "121")
     elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
       set(STRATA_INK_CUDA_ARCHS "75;80;86;89;120")
     elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
@@ -221,9 +163,6 @@ if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
   )
   target_link_libraries(strata_inkling_ep_cuda PUBLIC strata_inkling_core CUDA::cudart CUDA::cublas)
   target_compile_definitions(strata_inkling_ep_cuda PUBLIC INKLING_ENABLE_EP_CUDA=1)
-  if(WIN32)
-    target_compile_definitions(strata_inkling_ep_cuda PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  endif()
   set_target_properties(strata_inkling_ep_cuda PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
@@ -236,17 +175,8 @@ if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
   target_link_libraries(strata-inkling PRIVATE strata_inkling_ep_cuda)
   target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_EP_CUDA=1)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
   add_subdirectory(cuda)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)
-  add_subdirectory(hip)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/metal/CMakeLists.txt" AND APPLE)
-  add_subdirectory(metal)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sycl/CMakeLists.txt" AND STRATA_ENABLE_SYCL)
-  add_subdirectory(sycl)
 endif()
 
 # Q1-13 .strata v1.1 fixture parity test
