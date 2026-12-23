@@ -5196,9 +5196,6 @@ int main(int argc, char** argv) {
     // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
     // chosen above it), and so is ggml-cpu in the release build, which the native pack's layout load initializes
     // next.  Refused here, by name, rather than an illegal instruction in the first expert.
-    // The experimental older-CPU build (STRATA_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
-    // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
-    const char* isa_floor = strata::kernels::cpu::isa_floor_build();
 #if defined(STRATA_GPU_METAL)  // loop-metal
 #if !defined(STRATA_GPU_METAL)
     if (!o.loop_adapter.empty()) { std::fprintf(stderr, "strata generate: --loop-adapter runs on the Metal engine only\n"); return 2; }
@@ -5227,30 +5224,12 @@ int main(int argc, char** argv) {
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     if (false) {
 #else
-    if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
+    if (!strata::kernels::cpu::cpu_avx2_ok()) {
 #endif
         std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
-                             "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
-                             "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
-                             "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
+                             "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer.\n",
                      strata::kernels::cpu::cpu_name().c_str());
         return 2;
-    }
-    if (isa_floor[0] != '\0') {
-        const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;
-        if (avx_floor ? !strata::kernels::cpu::cpu_avx1_ok() : !strata::kernels::cpu::cpu_sse42_ok()) {
-            std::fprintf(stderr, "strata generate: this engine is the older-CPU build for %s, which this CPU (%s) does "
-                                 "not have%s\n", avx_floor ? "AVX" : "SSE4.2 with POPCNT",
-                         strata::kernels::cpu::cpu_name().c_str(),
-                         avx_floor ? "; compile it with STRATA_ISA_FLOOR=none" : "");
-            return 2;
-        }
-        if (!strata::kernels::cpu::cpu_avx2_ok())
-            std::fprintf(stderr, "strata generate: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
-                                 "so the CPU's experts run on ggml-cpu's kernels - expect it to be slow\n", isa_floor);
-        else
-            std::fprintf(stderr, "strata generate: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
-                                 "and the normal build is faster on it\n", isa_floor);
     }
 
 
@@ -5546,11 +5525,7 @@ int main(int argc, char** argv) {
         strata::kernels::cpu::cpu_require_expert_support();
     } else if (!strata::kernels::cpu::cpu_vnni_ok())
         std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
-                     !strata::kernels::cpu::cpu_avx2_ok()
-                         ? (strata::kernels::cpu::cpu_avx1_ok() && ::strata::program::RuntimeConfig::value("STRATA_NO_IQ128") == nullptr
-                            ? "AVX1 (older-CPU build)"
-                            : "ggml-cpu (older-CPU build)")
-                     : ::strata::program::RuntimeConfig::value("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
+                     ::strata::program::RuntimeConfig::value("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;

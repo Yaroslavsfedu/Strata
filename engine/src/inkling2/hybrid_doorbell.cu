@@ -24,7 +24,7 @@
 
 #include "strata/inkling2/inkling2_loop.hpp"
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__linux__) && defined(__x86_64__)
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>

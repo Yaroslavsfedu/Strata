@@ -1,4 +1,4 @@
-// src/quant/x86/dot_avx.cpp - the Avx contract: ggml-cpu's dot products as its AVX-only flavour compiles them (the older-CPU build, STRATA_ISA_FLOOR=avx).
+// src/quant/x86/dot_avx.cpp - the Avx contract: ggml-cpu's dot products as its AVX-only flavour compiles them (the engine refuses a CPU without AVX2 at start; the tier stays for the contract).
 // Compiled with -mavx and AVX2, FMA and F16C explicitly off (/arch:AVX), so no wider instruction can leak in.  Types ggml has no AVX branch for run its
 // generic C code under this contract (the ported code's own #else).
 #include "tier_common.hpp"

@@ -24,7 +24,7 @@ static inline void cpu_relax() noexcept {
 
 bool nc_cpu_has_avx2() noexcept {
 #if defined(NC_HAVE_AVX2_TU)
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#if defined(_MSC_VER) && defined(_M_X64)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
     if (regs[0] < 7) return false;

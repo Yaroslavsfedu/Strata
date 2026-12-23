@@ -1,10 +1,7 @@
-// src/kernels/cpu/router_dot_parity.cpp - the router lookahead's BF16 dot on each rung this CPU has: the AVX2 kernel
-// (kq_avx2.cpp) and the AVX1 one for older CPUs (kq_avx1.cpp), against a double-precision reference, plus the time
-// of one layer's router.  No GPU, no model: random BF16 rows of the model's router shape [512 x 2560], 1..8 tokens.
-//
-//     router_dot_parity            (STRATA_FORCE_ISA=avx leaves out the AVX2 kernel, as on an AVX-only CPU)
+// src/kernels/cpu/router_dot_parity.cpp - the router lookahead's BF16 dot (the AVX2 kernel, kq_avx2.cpp) against a
+// double-precision reference, plus the time of one layer's router.  No GPU, no model: random BF16 rows of the
+// model's router shape [512 x 2560], 1..8 tokens.
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #include <algorithm>
@@ -61,10 +58,8 @@ int main() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / it;
         std::printf("  %-5s one layer's router, 4 tokens: %.3f ms\n", tag, ms);
     };
-    std::printf("router_dot_parity: %s (avx2 %d, avx %d)\n", cpu::cpu_name().c_str(), (int) cpu::cpu_avx2_ok(),
-                (int) cpu::cpu_avx1_ok());
+    std::printf("router_dot_parity: %s (avx2 %d)\n", cpu::cpu_name().c_str(), (int) cpu::cpu_avx2_ok());
     if (cpu::cpu_avx2_ok()) run("avx2", cpu::bf16_rows_dot_multi);
-    if (cpu::cpu_avx1_ok()) run("avx", cpu::bf16_rows_dot_multi_avx1);
     std::printf("router_dot_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

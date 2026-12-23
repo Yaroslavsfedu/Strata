@@ -7,7 +7,6 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
-#include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
@@ -503,12 +502,6 @@ const sq::ActKernel* q8k_avx512_kernel() {
     return verified;
 }
 #endif
-// the older CPUs' copy (iq_avx1.cpp): byte-identical like the AVX-2 one, and only where AVX2 is absent (same
-// policy as STRATA_NO_IQ128 above; STRATA_NO_Q8K_AVX1=1 keeps ggml's scalar reference on those CPUs).
-bool q8k_avx1(int type) {
-    static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
-    return on && type == (int) kTQ8_K;
-}
 }  // namespace
 
 // STRATA_ACT_DUMP=<prefix> (research, off by default): the second moments of the vectors that enter the CPU experts, in the
@@ -614,7 +607,6 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
 #endif
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
-    if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act).from_float(x, dst, f.n_embd);
 }
 
@@ -639,7 +631,6 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
 #endif
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
-    if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act).from_float(h, dst, f.n_ff);
 }
 
@@ -684,21 +675,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // are compiled /arch:AVX2 and use AVX2 and FMA3, so calling them on a CPU without either is an
     // illegal instruction, not a slow path.  The gate sat next to `avx512` above, which does test
     // cpu_avx512_ok(), and that asymmetry is what let a pre-Haswell CPU reach iq256_gu_rows.
-    // Without it this falls through to ggml-cpu's vec_dot below, which is compiled for whatever
-    // baseline the build selected (AVX1 here) and covers the same types - IQ2_XXS and IQ2_S among
-    // them.  That path loops over tokens itself, so it is correct for any `nt`, not just one.
+    // Without it this falls through to ggml-cpu's vec_dot below, which covers the same types - IQ2_XXS
+    // and IQ2_S among them.  That path loops over tokens itself, so it is correct for any `nt`, not just one.
     static const bool avx2 = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
-    // The older-CPU tier (STRATA_ISA_FLOOR=avx builds): without it every expert on such a CPU runs on ggml-cpu's
-    // scalar _generic dots.  Only where AVX2 is absent, so a modern CPU's rounding never moves (and
-    // STRATA_NO_IQ256=1 there still means ggml, as before).  iq_avx1.cpp is compiled for AVX and gated on
-    // cpu_avx1_ok().  Measured on an E5-2470 v2 (iq_avx1_parity --bench): 1.2-3.1x ggml's dot from two tokens on,
-    // at one token ggml's auto-vectorized generic loop matches the 128-bit kernel - so the same #152 mt_min rule
-    // as the AVX-2 kernels, and STRATA_IQ_MT_MIN=1 takes the kernel for one token too (its rows are then
-    // independent of the drafting: iq_avx1_parity checks every width bit for bit).
-    static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     // The exact rows are ggml-cpu's AVX2 single-token dot bit for bit, so they need ggml-cpu itself built for AVX2 and
-    // not AVX-512 (ggml_cpu_has_*): a STRATA_ISA_FLOOR build runs ggml's AVX1/SSE dots, a native build on an AVX-512 CPU
-    // run with STRATA_FORCE_AVX2=1 runs its AVX-512 one, and both round differently (#2215's guard).
+    // not AVX-512 (ggml_cpu_has_*): a native build on an AVX-512 CPU run with STRATA_FORCE_AVX2=1 runs ggml's AVX-512
+    // one, and the two round differently (#2215's guard).
     static const bool exact_one = [] {
         const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
         return v && v[0] == '1' && v[1] == 0 && flavour_avx2() && !flavour_avx512();
@@ -824,10 +806,6 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 return;
             }
         }
-    }
-    if (!singleton_iq && avx1 && nt >= mt_min && iq128_supported(f.gu_type)) {
-        iq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-        return;
     }
     const int n = (int) f.n_embd;
     // NVFP4: the per-expert global scales from the blob's tail (1 and 1 otherwise). s_down goes on the down output:
@@ -1010,12 +988,6 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
                 return;
             }
         }
-    }
-    // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
-    static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
-    if (avx1 && iq128_down_supported(f.d_type)) {
-        iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
     }
     const int n = (int) f.n_ff;
     float sd = 1.f;                                   // NVFP4: the expert's s_down (see native_gu_rows)

@@ -1,5 +1,5 @@
 // engine/src/inkling2/ink_host_avx2.cpp - Per-TU AVX2+FMA host dot kernels for InkHybridEngine
-// Compiled ONLY with -mavx2 -mfma -mf16c (MSVC /arch:AVX2) when STRATA_ISA_FLOOR allows AVX2;
+// Compiled ONLY with -mavx2 -mfma -mf16c (MSVC /arch:AVX2);
 // guarded at runtime by strata::quant::caps().avx2 so non-AVX2 CPUs (e.g. Ivy Bridge Xeon E5 v2, #6618)
 // never execute an AVX2/FMA instruction.
 // MIT License - Copyright (c) 2026 Strata contributors

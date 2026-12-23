@@ -100,26 +100,20 @@ if(OpenMP_CXX_FOUND)
   target_link_libraries(strata_inkling_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-# #6618: Keep base startup/control TUs strictly free of AVX2/FMA/F16C so CPUs without AVX2
-# (e.g. Ivy Bridge Xeon E5 v2) never SIGILL; compile ONLY ink_host_avx2.cpp with AVX2+FMA
-# and dispatch at runtime via strata::quant::caps().avx2 (also honoring STRATA_ISA_FLOOR)!
+# #6618: Keep base startup/control TUs strictly free of AVX2/FMA/F16C so the wide kernels stay behind
+# their runtime check; compile ONLY ink_host_avx2.cpp with AVX2+FMA and dispatch at runtime via
+# strata::quant::caps().avx2!
 if(_ink_cpu_x86)
   target_compile_options(strata_inkling_core PRIVATE -O3)
-  if(STRATA_ISA_FLOOR STREQUAL "avx")
-    target_compile_options(strata_inkling_core PRIVATE -mavx -mno-avx2 -mno-fma -mno-f16c)
-  elseif(STRATA_ISA_FLOOR STREQUAL "none")
-    target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
-  else()
-    target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
-      COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
-      COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
-    # AVX-512 (F, BW, VL, DQ; no VNNI, so Skylake-X runs it too): this one file only, behind caps().avx512
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
-      COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c"
-      COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX512=1")
-    target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
-  endif()
+  target_compile_options(strata_inkling_core PRIVATE -msse4.2 -mpopcnt -mno-avx -mno-avx2 -mno-fma -mno-f16c)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp PROPERTIES
+    COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
+    COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX2=1")
+  # AVX-512 (F, BW, VL, DQ; no VNNI, so Skylake-X runs it too): this one file only, behind caps().avx512
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c"
+    COMPILE_DEFINITIONS "INK_BUILD_HOST_AVX512=1")
+  target_compile_definitions(strata_inkling_core PRIVATE INK_HOST_AVX512_BUILT=1)
 endif()
 
 # Standalone `strata-inkling` executable

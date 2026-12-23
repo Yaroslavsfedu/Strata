@@ -2,7 +2,7 @@
 //
 // Derived from ggml-cpu's `ggml_vec_dot_*_generic` (llama.cpp ggml/src/ggml-cpu/quants.c at 3cf03257f219afbe7334045ff7c6a06ac68c627d,
 // Copyright (c) 2023-2026 The ggml authors, MIT; third_party/strata-ggml/LICENSE), ported to C++ and to the layer's signature.  These are the
-// layer's scalar REFERENCE: what a build without SIMD gives (ggml's STRATA_ISA_FLOOR=none flavour), and what the self-checks compare against.
+// layer's scalar REFERENCE: what a build without SIMD gives, and what the self-checks compare against.
 // Float accumulation is sequential in block order, exactly as in ggml's `_generic` code.
 #define STRATA_QUANT_TABLES
 #include "internal.hpp"

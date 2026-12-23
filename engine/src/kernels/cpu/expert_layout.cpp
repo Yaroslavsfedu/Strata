@@ -19,8 +19,8 @@ ExpertLayout g_layout;
 const ExpertLayout& expert_layout() { return g_layout; }
 
 int cpu_isa_cap() {
-    // STRATA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
-    // stopped at that level.  ggml-cpu is not affected: it runs what the build compiled it for.
+    // STRATA_FORCE_ISA (tests): the engine's own dispatch acts as if this CPU stopped at that level.  ggml-cpu is
+    // not affected: it runs what the build compiled it for.
     static const int cap = [] {
         const char* f = std::getenv("STRATA_FORCE_ISA");
         if (f == nullptr || f[0] == '\0') return 3;
@@ -178,25 +178,6 @@ bool cpu_avx1_ok() {
     return ok;
 }
 
-bool cpu_sse42_ok() {
-    static const bool ok = [] {
-        unsigned r[4] = {0, 0, 0, 0};
-        __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
-        return ((r[2] >> 20) & 1u) && ((r[2] >> 23) & 1u);   // SSE4.2, POPCNT
-    }();
-    return ok;
-}
-
-
-const char* isa_floor_build() {
-#if defined(STRATA_ISA_FLOOR_AVX)
-    return "avx";
-#elif defined(STRATA_ISA_FLOOR_NONE)
-    return "sse4.2";
-#else
-    return "";
-#endif
-}
 
 namespace {
 void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
@@ -272,7 +253,7 @@ bool cpu_zen5_desktop() {
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
-        if (isa_floor_build()[0] != '\0' || cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
         unsigned r[4];
         cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;

@@ -10,7 +10,7 @@
 // kernel's float summation order is its own (last bits, as documented for the AVX-2 one), and every token's
 // operations are the same whatever the window width (#152).
 //
-// Compiled with -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c (CMakeLists.txt, the iq_avx1.cpp pattern) and called
+// Compiled with -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c (CMakeLists.txt) and called
 // only behind cpu_avx1_ok() && !cpu_avx2_ok(), so no CPU that lacks those features can reach it - and no CPU that
 // has AVX2 changes what it runs.
 #include "strata/kernels/cpu/expert.hpp"
@@ -30,7 +30,7 @@
 namespace strata::kernels::cpu {
 namespace {
 
-// fp16 -> fp32 without F16C (the written-out conversion, subnormals included; iq_avx1.cpp's copy).
+// fp16 -> fp32 without F16C (the written-out conversion, subnormals included).
 inline float h2f(uint16_t h) {
     const uint32_t sign = (uint32_t) (h >> 15) & 1u;
     uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;

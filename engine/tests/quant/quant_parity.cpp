@@ -2,8 +2,7 @@
 //
 // ggml-cpu is linked into this program only.  The flavour of the linked ggml-cpu decides which contract is checked (isa.hpp):
 //   a default / STRATA_PORTABLE build  -> Arith::Avx2      (ggml's __AVX2__ branches)
-//   -DSTRATA_ISA_FLOOR=avx             -> Arith::Avx       (its __AVX__ branches)
-//   -DSTRATA_ISA_FLOOR=none            -> Arith::Generic   (its _generic C code)
+//   (the AVX-only and generic ggml flavours are no longer built; the layer keeps their contracts)
 // Every kernel of that contract the CPU can run is compared with ggml's, on rows made by ggml's own quantizers from random floats
 // (so scales, mins and sign patterns are those of real models), at 1..8 blocks, and the activation quantizers on random rows and on rows
 // built to be exact ties (where half-to-even and half-away-from-zero differ).
@@ -299,7 +298,7 @@ void test_dot(sq::Type st, int rows) {
     const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu(gt);
     if (ti == nullptr || tr == nullptr || tr->vec_dot == nullptr) return;
     const sq::Arith ar = oracle_arith();
-    // ggml's SSE4.2-only flavour (STRATA_ISA_FLOOR=none) has an SSSE3 branch for Q4_0 that is neither the generic C code nor AVX: not a contract of the layer
+    // ggml's SSE4.2-only flavour has an SSSE3 branch for Q4_0 that is neither the generic C code nor AVX: not a contract of the layer
     if (ar == sq::Arith::Generic && st == sq::Type::Q4_0) {
         std::printf("  dot q4_0      skipped: ggml's SSSE3 branch is not the Generic contract\n");
         return;

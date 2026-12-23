@@ -1,6 +1,6 @@
 // src/kernels/cpu/portable.cpp - the CPU kernel symbols on a non-x86 build (aarch64: DGX Spark / GB10, Grace).
 //
-// Replaces expert.cpp, q2_avx2.cpp, iq_avx2.cpp, iq_avx512.cpp, kq_avx2.cpp and kq_avx1.cpp, which are AVX-only.
+// Replaces expert.cpp, q2_avx2.cpp, iq_avx2.cpp, iq_avx512.cpp and kq_avx2.cpp, which are AVX-only.
 // What a native (GGUF) pack needs from this file is the activation quantizer (expert.cpp's scalar loop, bitwise
 // the same as its AVX-512 version) and the BF16 router dot (NEON).  The i-quant / k-quant multi-token kernels
 // report themselves unsupported, so native_expert.cpp takes ggml-cpu's vec_dot, which has NEON paths.  The
@@ -10,9 +10,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
-#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
-#include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 
@@ -169,9 +167,6 @@ void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
 void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 k-quant kernel");
 }
-void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) {
-    unsupported("the AVX1 router dot");
-}
 
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out) {
     bf16_rows_dot_multi(w, rows, cols, x, 1, out);
@@ -209,10 +204,6 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
     std::abort();
 }
 void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) { cpu_kernel_unreachable("act_quant_q8_1_avx1"); }
-void iq128_down_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("iq128_down_rows"); }
-bool iq128_down_supported(int ggml_type) noexcept { return false; }
-void iq128_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1) { cpu_kernel_unreachable("iq128_gu_rows"); }
-bool iq128_supported(int ggml_type) noexcept { return false; }
 void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act, float* ff, int r0, int r1) { cpu_kernel_unreachable("iq256_gu_rows_exact_one"); }
 bool nvfp4_256_fits(int n) { return false; }
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1, float s_gate, float s_up) { cpu_kernel_unreachable("nvfp4_256_gu_rows"); }
@@ -222,7 +213,6 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, float scale) { cpu_kernel_unreachable("nvfp4_512_rows"); }
 void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("q2_0_gguf_rows_multi_avx1_legacy"); }
 void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("q2_0_gguf_rows_multi_avx1"); }
-void q8k_quant_avx1(const float* x, void* y, int64_t n) { cpu_kernel_unreachable("q8k_quant_avx1"); }
 // (the trellis rows are tq_cpu.cpp's: its scalar kernel runs here, as in the Metal build)
 
 }  // namespace strata::kernels::cpu

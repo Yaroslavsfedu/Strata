@@ -25,7 +25,6 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
-#include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -3025,10 +3024,8 @@ void RouterLookahead::run() {
         wconf.clear();
         wvote.clear();
         const bool scored = src_->wants_scores();
-        // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
-        // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
-        // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
-        // prefetch); the order of the additions differs between the three, the output does not depend on it.
+        // The router dot is AVX2 (kq_avx2.cpp), and the engine refuses a CPU without it at start (generate.cpp);
+        // an estimate only (which experts to prefetch), so the output does not depend on its order.
 #if defined(__aarch64__) && !defined(STRATA_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
         strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                   work_x_.data(), (int) nt, logits.data());
@@ -3036,27 +3033,10 @@ void RouterLookahead::run() {
         if (strata::kernels::cpu::cpu_avx2_ok()) {
             strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                       work_x_.data(), (int) nt, logits.data());
-        } else if (strata::kernels::cpu::cpu_avx1_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi_avx1(routers_[(size_t) layer].data(), (int) n_expert_,
-                                                           (int) n_embd_, work_x_.data(), (int) nt, logits.data());
         } else {
-            // a mul and an add, not std::fma: without an FMA instruction that is a libm call per element (74x
-            // slower on a Xeon E5-2665, measured by the fork)
-            const uint16_t* rw = routers_[(size_t) layer].data();
-            for (int64_t r = 0; r < n_expert_; ++r) {
-                const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;
-                for (int64_t t = 0; t < nt; ++t) {
-                    const float* xr = work_x_.data() + (size_t) t * (size_t) n_embd_;
-                    float acc = 0.0f;
-                    for (int64_t c = 0; c < n_embd_; ++c) {
-                        const uint32_t bits = (uint32_t) wr[c] << 16;
-                        float wf;
-                        std::memcpy(&wf, &bits, sizeof wf);
-                        acc += wf * xr[c];
-                    }
-                    logits[(size_t) t * (size_t) n_expert_ + (size_t) r] = acc;
-                }
-            }
+            std::fprintf(stderr, "strata: the router lookahead needs AVX2; this CPU (%s) does not have it\n",
+                         strata::kernels::cpu::cpu_name().c_str());
+            std::abort();
         }
 #endif
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;

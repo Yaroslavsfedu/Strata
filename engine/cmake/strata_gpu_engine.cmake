@@ -112,10 +112,6 @@ if(STRATA_ENABLE_CUDA)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
-  if(STRATA_ISA_FLOOR STREQUAL "avx")
-    set_source_files_properties(src/kernels/ngram.cpp PROPERTIES
-                                COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
-  endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
