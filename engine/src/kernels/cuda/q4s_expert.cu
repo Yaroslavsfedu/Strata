@@ -1425,12 +1425,6 @@ k_q4s_tc_i8(const unsigned long long* __restrict__ grp_ptr,
             int rows, int K,
             const uint32_t* __restrict__ e8p,
             const uint32_t* __restrict__ trit) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    (void) grp_ptr; (void) grp_start; (void) tile_g; (void) tile_j; (void) ntiles;
-    (void) ent_dst; (void) ent_tok; (void) xq; (void) xs; (void) out; (void) rows; (void) K;
-    (void) e8p; (void) trit;
-    __trap();
-#else
     extern __shared__ __align__(128) uint8_t smem[];
     const int ti = static_cast<int>(blockIdx.y);
     if (ti >= ntiles[0]) return;
@@ -1628,7 +1622,6 @@ k_q4s_tc_i8(const unsigned long long* __restrict__ grp_ptr,
             out[dst_row * static_cast<size_t>(rows) + row0 + r] = Cb[c * kTcCl + r];
         }
     }
-#endif
 }
 
 #endif  // STRATA_RTX30_CUDA

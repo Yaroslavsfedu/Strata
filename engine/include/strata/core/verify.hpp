@@ -122,12 +122,7 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
-    uint32_t* h_seq() const { return h_seq_; }
-    float* h_x() const { return h_x_; }
-    int32_t* h_ids() const { return h_ids_; }
-    float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
-    bool peer_autonomous() const { return peer_autonomous_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -603,7 +598,7 @@ public:
         return strata::core::device_pcie_fill_eligible(
             device_pcie_fill_, ar_on(), always_publish_, batch_rec, tree_rec, loop_on,
             no_pcie_share_, pcie_only_share_, sink_.pcie_mode, remote_opt_ != nullptr, adapt_gate_ != nullptr,
-            m_bal_ != nullptr, peer_ != nullptr || peer_autonomous_, single_stage, hits_.d_res != nullptr,
+            m_bal_ != nullptr, peer_ != nullptr, single_stage, hits_.d_res != nullptr,
             hits_.cache_base != nullptr, d_host_alias_ != nullptr, skip_ != nullptr && m_dev_skip_ != nullptr,
             strata::core::tail_skip_rank(), device_pcie_fill_batch_, device_pcie_fill_solo_);
     }
@@ -1074,7 +1069,6 @@ private:
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
-    bool peer_autonomous_ = false;
 
     // device
     void* arena_ = nullptr;

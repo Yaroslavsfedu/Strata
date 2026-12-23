@@ -8,7 +8,7 @@
 //    native_ple_postops, ple_history_advance and a copy of the history (the commit's snapshot); the results, the final
 //    history and every snapshot, for windows of 2..8 tokens.
 //    Skipped where the engine switches the batched PLE post-ops off itself (an engine built with CUDA 12.8 on a compute
-//    capability 12.0 card: sm120_series.hpp ple_batch_resolve, the rule the prompt path uses; STRATA_PLE_BATCH=1 runs it anyway).
+//    capability 12.0 card: sm86_series.hpp ple_batch_resolve, the rule the prompt path uses; STRATA_PLE_BATCH=1 runs it anyway).
 // GPU, synthetic, no model.
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -19,7 +19,6 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/core/sm120_series.hpp"
 
 #include <cuda_runtime.h>
 

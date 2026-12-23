@@ -1,4 +1,5 @@
 #include "../prefill/terminal.hpp"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (STRATA_EMULATE_CC)
 #include "strata/core/dispatch_stats.hpp"
 #include <fstream>
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
@@ -20,6 +21,9 @@
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
+#include "strata/core/sm86_series.hpp"
+#include "strata/prefill/moe_fp4_tc.hpp"
+#include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
@@ -121,12 +125,9 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
-#include "strata/prefill/moe_fp4_tc.hpp"
-#include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm120_series.hpp"
 
 namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
 bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
@@ -134,7 +135,7 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 
 namespace {
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
-// (sm120_series.hpp ple_batch_default), which says so once.
+// (sm86_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
 #if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     constexpr int kRt = CUDART_VERSION;
@@ -161,6 +162,7 @@ bool ple_batch_enabled() {
 }
 }  // namespace
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
@@ -4052,17 +4054,9 @@ int64_t Prefill::short_read_default(int64_t base) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return base;
     const bool cls = stream_floor_class_measured();
-    // a CUDA compute capability 12.0 card (BW-12: the batched read of a 17 to 64 token piece is 1.3 to 2.3 times faster than the windows on an RTX 5090)
+    // The sm_120 short-read default went with the Blackwell removal; on this sm_86-only engine the batched
+    // read is never the sm_120 default, so the flag stays false.
     bool sm120 = false;
-#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            sm120 = strata::sm120_default(major, minor);
-        (void) cudaGetLastError();
-    }
-#endif
     return strata::prefill::short_read_default(base, cls, cls && layers_all_fused_only(), staged_fo_on(), trellis_g1151_all_fused() && layers_any_folded(),
                                                sm120 && layers_all_fused_only());
 }
@@ -12840,7 +12834,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             return false;
     }
     constexpr bool lm_hip = false;
-    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
+    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm86_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
     // Wave 3C: auto-enable layer-major double-buffered pp-pool on single-GPU multi-chunk prompts
     // whenever >= 15% of experts spill to RAM/SSD (so each spilled expert streams once per super-chunk

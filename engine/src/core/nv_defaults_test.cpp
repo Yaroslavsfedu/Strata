@@ -1,12 +1,11 @@
-// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables (no GPU needed): the sm_86 and sm_120 tables,
-// their off switches, and that every other rank's table is gone.
+// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables of this sm_86-only tree (no GPU
+// needed): the Ampere table and its off switches, that every other rank (including the removed sm_120 /
+// Blackwell ones) carries no table at all, the K-quant prompt defaults, and the nv_chunk prompt-chunk rule.
 #include "strata/core/emulate.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/nv_arch_class.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
-#include "strata/core/q4_arch_switch.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 
 #include <cstdio>
@@ -37,28 +36,21 @@ int main() {
     unset("STRATA_SM86_PERF");
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
-    // The classifier keeps the two built ranks and nothing else
-    CHECK(classify_nv_arch(12, 0, 188) == NvArchClass::BwBig);
-    CHECK(classify_nv_arch(12, 0, 170) == NvArchClass::BwBig);
-    CHECK(classify_nv_arch(12, 0, 84)  == NvArchClass::BwSmall);
-    CHECK(classify_nv_arch(12, 0, 110) == NvArchClass::BwSmall);
-    CHECK(classify_nv_arch(8, 6, 82)   == NvArchClass::Ampere);
-    CHECK(classify_nv_arch(12, 1, 48)  == NvArchClass::Unknown);   // GB10
+    // The classifier keeps the one rank this tree builds and answers Unknown for every other
+    CHECK(classify_nv_arch(8, 6, 82) == NvArchClass::Ampere);
+    CHECK(classify_nv_arch(8, 6, 0) == NvArchClass::Ampere);       // the SM count no longer separates anything
+    CHECK(classify_nv_arch(12, 0, 188) == NvArchClass::Unknown);   // the removed Blackwell ranks
+    CHECK(classify_nv_arch(12, 0, 84) == NvArchClass::Unknown);
+    CHECK(classify_nv_arch(12, 1, 48) == NvArchClass::Unknown);    // GB10
     CHECK(classify_nv_arch(10, 0, 148) == NvArchClass::Unknown);   // BW_DC
-    CHECK(classify_nv_arch(9, 0, 132)  == NvArchClass::Unknown);   // Hopper
-    CHECK(classify_nv_arch(8, 9, 128)  == NvArchClass::Unknown);   // Ada
-    CHECK(classify_nv_arch(8, 0, 108)  == NvArchClass::Unknown);   // Ampere DC
-    CHECK(classify_nv_arch(7, 5, 68)   == NvArchClass::Unknown);   // Turing
-    CHECK(classify_nv_arch(7, 0, 80)   == NvArchClass::Unknown);   // Volta
-    CHECK(classify_nv_arch(6, 0, 56)   == NvArchClass::Unknown);   // Pascal GP100
-    CHECK(classify_nv_arch(6, 1, 30)   == NvArchClass::Unknown);   // Pascal GP102
+    CHECK(classify_nv_arch(9, 0, 132) == NvArchClass::Unknown);    // Hopper
+    CHECK(classify_nv_arch(8, 9, 128) == NvArchClass::Unknown);    // Ada
+    CHECK(classify_nv_arch(8, 0, 108) == NvArchClass::Unknown);    // Ampere DC
+    CHECK(classify_nv_arch(7, 5, 68) == NvArchClass::Unknown);     // Turing
+    CHECK(classify_nv_arch(7, 0, 80) == NvArchClass::Unknown);     // Volta
+    CHECK(classify_nv_arch(6, 0, 56) == NvArchClass::Unknown);     // Pascal GP100
+    CHECK(classify_nv_arch(6, 1, 30) == NvArchClass::Unknown);     // Pascal GP102
 
-    const bool q4 = strata::core::q4_opt_enabled();
-#ifdef STRATA_Q4_OPT
-    const size_t kSm120Base = 20 + (q4 ? 7 : 0);
-#else
-    const size_t kSm120Base = 20;
-#endif
     // STRATA_PREFILL_NVFP4 resolution in builds without MMQ: w4a4 routes to fp4_tc where available and degrades to w4a8 (never FP16 cuBLAS) elsewhere
     {
         using strata::prefill::Nvfp4PrefillPath;
@@ -75,56 +67,6 @@ int main() {
         CHECK(nvfp4_fused_covers("w4a4", true, false));
         CHECK(nvfp4_fused_covers("w4a4", false, false));
         CHECK(!nvfp4_fused_covers("fp16", true, false));
-    }
-    // sm_120 (RTX 50 / PRO Blackwell): BW-13/BW-G (minus opt-in L2_PF per #6431) + 0.2.19 exact overlap/PLE/quant fusions, fused K-quant prefill, wide CPU share, native mxf4nvf4; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 leave it out
-    {
-        unset("STRATA_SM120_PERF");
-        const auto t = nv_default_env(12, 0, false);
-        CHECK(t.size() == kSm120Base && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
-        CHECK(!find(t, "STRATA_L2_PF"));                                                   // #6431: opt-in on sm_120
-        CHECK(find(t, "STRATA_Q80_ROWS1") && *find(t, "STRATA_Q80_ROWS1") == "1");
-        CHECK(find(t, "STRATA_EXP_MODE") && *find(t, "STRATA_EXP_MODE") == "8");
-        CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
-        CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
-        CHECK(find(t, "STRATA_QFUSE") && *find(t, "STRATA_QFUSE") == "1");
-        CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
-        CHECK(find(t, "STRATA_PLE_COMPACT") && *find(t, "STRATA_PLE_COMPACT") == "1");
-        CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
-        CHECK(find(t, "STRATA_PF_FUSED_KQ") && *find(t, "STRATA_PF_FUSED_KQ") == "1");
-        CHECK(!find(t, "STRATA_HC_Q8"));
-        CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
-        CHECK(find(t, "STRATA_PREFILL_NVFP4") && *find(t, "STRATA_PREFILL_NVFP4") == "w4a4");
-        CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS") && !find(t, "STRATA_ADAPT_FETCH"));
-        // <= 16 GiB gets ADAPT_FETCH=2; > 16 GiB (RTX 5090 32 GB / RTX PRO 5000) gets VERIFY_DEVICE_HITS=1 + big extras
-        const auto t16 = nv_default_env(12, 0, false, 16ull << 30);
-        CHECK(find(t16, "STRATA_ADAPT_FETCH") && *find(t16, "STRATA_ADAPT_FETCH") == "2");
-        CHECK(!find(t16, "STRATA_VERIFY_DEVICE_HITS"));
-        const auto t32 = nv_default_env(12, 0, false, 32ull << 30);
-        CHECK(find(t32, "STRATA_VERIFY_DEVICE_HITS") && *find(t32, "STRATA_VERIFY_DEVICE_HITS") == "1");
-        CHECK(!find(t32, "STRATA_ADAPT_FETCH"));
-#ifdef STRATA_Q4_OPT
-        CHECK(find(t32, "STRATA_GRAPH_PRIO") && *find(t32, "STRATA_GRAPH_PRIO") == "1");
-        CHECK(find(t32, "STRATA_LFUSE_PAIR") && *find(t32, "STRATA_LFUSE_PAIR") == "0");
-        CHECK(find(t32, "STRATA_BATCH_SIDE_MIXER") && *find(t32, "STRATA_BATCH_SIDE_MIXER") == "1");
-        CHECK(find(t32, "STRATA_BATCH_QSA_STREAM_OPT") && *find(t32, "STRATA_BATCH_QSA_STREAM_OPT") == "1");
-        CHECK(find(t32, "STRATA_BATCH_SLOT_RUNS") && *find(t32, "STRATA_BATCH_SLOT_RUNS") == "1");
-#else
-        CHECK(!find(t32, "STRATA_GRAPH_PRIO") && !find(t32, "STRATA_LFUSE_PAIR"));
-        CHECK(!find(t32, "STRATA_BATCH_SIDE_MIXER") && !find(t32, "STRATA_BATCH_QSA_STREAM_OPT") && !find(t32, "STRATA_BATCH_SLOT_RUNS"));
-#endif
-        CHECK(nv_default_env(12, 0, true).empty());
-        put("STRATA_SM120_PERF", "0");
-        CHECK(nv_default_env(12, 0, false).empty());
-        put("STRATA_SM120_PERF", "1");
-        CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
-        // BW_BIG vs BW_SMALL separation: RTX 5080 (84 SMs) keeps BW_SMALL table without BW_BIG-only MXFP8/PDL entries.
-        const auto t_small = nv_default_env(12, 0, false, 16ull << 30, 13000, 84);
-        CHECK(!find(t_small, "STRATA_PF_MXFP8") && !find(t_small, "STRATA_DF_PDL"));
-        const auto t_big = nv_default_env(12, 0, false, 32ull << 30, 13000, 170);
-        CHECK(find(t_big, "STRATA_PF_MXFP8") && *find(t_big, "STRATA_PF_MXFP8") == "1");
-        CHECK(find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
-        CHECK(find(t_big, "STRATA_DF_PDL") && *find(t_big, "STRATA_DF_PDL") == "1");
-        unset("STRATA_SM120_PERF");
     }
     // #6747's window rule survives the tables: no table of this tree sets STRATA_GDN_SPLIT any more (it was the
     // Volta table's), so the split can never pair with a wider window from a default; the user's own setting still
@@ -151,8 +93,9 @@ int main() {
     }
     CHECK(strata::cc_of(8, 6) == 86);
     CHECK(strata::cc_of(12, 0) == 120);
-    // every rank outside the two this tree builds answers with an empty table
+    // every rank outside the one this tree builds answers with an empty table (the sm_120 / Blackwell ranks included)
     {
+        CHECK(nv_default_env(12, 0, false).empty());   // Blackwell: gone with the removal
         CHECK(nv_default_env(12, 1, false).empty());   // GB10
         CHECK(nv_default_env(10, 0, false).empty());   // BW_DC
         CHECK(nv_default_env(9, 0, false).empty());    // Hopper
@@ -181,7 +124,7 @@ int main() {
         const auto a24 = nv_default_env(8, 6, false, 24ull << 30);
         CHECK(find(a12, "STRATA_ADAPT_FETCH") && *find(a12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(nv_default_env(8, 6, true, 12ull << 30), "STRATA_ADAPT_FETCH"));
-        CHECK(!find(a16, "STRATA_VERIFY_DEVICE_HITS") && !find(a16, "STRATA_ADAPT_FETCH"));
+        CHECK(!find(a16, "STRATA_ADAPT_FETCH"));
         CHECK(find(a24, "STRATA_VERIFY_DEVICE_HITS") && *find(a24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(find(a24, "STRATA_VHEAD_BITPLANE") && *find(a24, "STRATA_VHEAD_BITPLANE") == "1");
     }
@@ -227,28 +170,27 @@ int main() {
         // apply_nv_kq_default is not called here: its two-argument path reads strata::qwen_defaults_026(), which caches STRATA_DEFAULTS at its first call,
         // and the one-argument check at the end of main needs that first call to see STRATA_DEFAULTS=026.
     }
-    {   // which cards: fused_tile::kq_takes with the engine's switches (raw compute capability, SM count)
-        unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_PF_FUSED_SM40"); unset("STRATA_PF_FUSED_SM86"); 
-        CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(8, 6, 80) && nv_kq_fused_here(12, 0, 110) && nv_kq_fused_here(12, 0, 80));   // RTX A6000, RTX PRO 5000 class
-        CHECK(nv_kq_fused_here(8, 0, 108) && nv_kq_fused_here(8, 9, 128));                                                                  // the sm_86 class
-        CHECK(nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(12, 0, 48));                                                                   // 40-79 SMs: the staged launches
-        CHECK(!nv_kq_fused_here(8, 6, 39) && !nv_kq_fused_here(12, 1, 48) && !nv_kq_fused_here(7, 5, 68) && !nv_kq_fused_here(8, 7, 16) && !nv_kq_fused_here(9, 0, 132));   // under 40 SMs, GB10, Turing, Orin, Hopper
+    {   // which cards: fused_tile::kq_takes with the engine's switches (raw compute capability, SM count).  Only the
+        // sm_86 class (8.0 / 8.6 / 8.9) takes the K-quant fused read now; the removed Blackwell / GB10 ranks take nothing.
+        unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_PF_FUSED_SM40"); unset("STRATA_PF_FUSED_SM86");
+        CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(8, 6, 80) && nv_kq_fused_here(8, 0, 108) && nv_kq_fused_here(8, 9, 128));   // the sm_86 class, 80+ SMs
+        CHECK(nv_kq_fused_here(8, 6, 48));                                                   // 40-79 SMs: the staged launches (sm40 on by default)
+        CHECK(!nv_kq_fused_here(8, 6, 39));                                                   // under 40 SMs
+        CHECK(!nv_kq_fused_here(12, 0, 110) && !nv_kq_fused_here(12, 1, 48) && !nv_kq_fused_here(9, 0, 132));   // the removed ranks take nothing
         put("STRATA_PF_FUSED_SM40", "0");
-        CHECK(!nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(8, 6, 84));
+        CHECK(!nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(8, 6, 84));                     // sm40 off: 80+ SMs still take it
         unset("STRATA_PF_FUSED_SM40");
         put("STRATA_PF_FUSED_KQ", "0");
-        CHECK(!nv_kq_fused_here(8, 6, 84) && !nv_kq_fused_here(12, 0, 110));                                                                // the way back
+        CHECK(!nv_kq_fused_here(8, 6, 84));                                                   // the way back
         put("STRATA_PF_FUSED_KQ", "1");
-        CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(12, 1, 48) && nv_kq_fused_here(7, 5, 68));                                      // the opt-in: every card
+        CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(7, 5, 68));                      // the opt-in: every card
         put("STRATA_PF_FUSED", "0");
-        CHECK(!nv_kq_fused_here(8, 6, 84) && !nv_kq_fused_here(12, 1, 48));                                                                 // STRATA_PF_FUSED=0: every fused kernel off
+        CHECK(!nv_kq_fused_here(8, 6, 84) && !nv_kq_fused_here(7, 5, 68));                    // STRATA_PF_FUSED=0: every fused kernel off
         unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ");
         put("STRATA_PF_FUSED_SM86", "0");
-        CHECK(!nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(12, 0, 110));                                                                 // the sm_86 class diagnostic switch
+        CHECK(!nv_kq_fused_here(8, 6, 84));                                                   // the sm_86 class diagnostic switch
         unset("STRATA_PF_FUSED_SM86");
     }
-    // the other tables are unchanged by it
-    CHECK(nv_default_env(12, 0, false).size() == kSm120Base);   // sm_120 default stack (#6431: L2_PF opt-in)
     // round 0212: the NVIDIA prompt-chunk ceiling of a bare `--prefill auto` (nv_chunk.hpp)
     CHECK(nv_chunk_ceiling(nullptr, false) == 32768);
     CHECK(nv_chunk_ceiling("1", false) == 32768);
@@ -307,25 +249,6 @@ int main() {
         CHECK(nv_chunk_vram_basis(unk, 2, 0, true) == 16 * g);     // main card unknown: the old rule
         CHECK(nv_chunk_vram_basis(unk, 2, 5, true) == 16 * g);     // primary index out of range: the old rule
         CHECK(nv_chunk_vram_basis(unk, 0, 0, true) == 0);
-    }
-    // the one-argument form reads STRATA_DEFAULTS
-    put("STRATA_DEFAULTS", "026");
-    CHECK(nv_default_env(12, 0).empty());
-    unset("STRATA_DEFAULTS");
-    // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
-    {
-        const size_t kSm120PleBase = kSm120Base + 9;  // +9 BW_BIG MXFP8/PDL entries on > 16 GiB (32 GiB)
-        unset("STRATA_DF_PLE");
-        const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
-        CHECK(t0.size() == kSm120PleBase + 2 && !find(t0, "STRATA_DF_PLE") && find(t0, "STRATA_VHEAD_BITPLANE"));
-        const auto t128 = nv_default_env(12, 0, false, 32ull << 30, 12080);
-        CHECK(t128.size() == kSm120PleBase + 2 && !find(t128, "STRATA_DF_PLE") && find(t128, "STRATA_VHEAD_BITPLANE"));
-        const auto t130 = nv_default_env(12, 0, false, 32ull << 30, 13000);
-        CHECK(t130.size() == kSm120PleBase + 3 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1");
-        put("STRATA_SM120_PERF", "0");
-        CHECK(nv_default_env(12, 0, false, 32ull << 30, 13000).empty());
-        unset("STRATA_SM120_PERF");
-        CHECK(nv_default_env(12, 0, true, 32ull << 30, 13000).empty());
     }
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;

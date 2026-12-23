@@ -24,6 +24,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
+#include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/fused_tq_default.hpp"
@@ -35,7 +36,6 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/kqp_amd.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
 
@@ -1000,30 +1000,6 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // decoded (kq_lean_expand), so a thread holds 6 (Q4_K) / 10 (Q5_K) raw words across a stage instead of load_unit's 10 / 18.
 // The words kq_lean_expand gives are load_unit's: convert<WT> and so the arithmetic are unchanged.
 template <int T> __host__ __device__ constexpr int kq_lean_words() { return T == T_Q4_K ? 6 : 10; }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__device__ __forceinline__ void kq_unpack_hdr16(uint4 hdr, int ib, uint32_t& w4, uint32_t& w5) {
-    w4 = hdr.x;
-    const int sh = (ib & 3) << 3;
-    const uint32_t b0 = (hdr.y >> sh) & 0xFFu;
-    const uint32_t b1 = (hdr.z >> sh) & 0xFFu;
-    if (ib < 4) {
-        w5 = b0 | (b1 << 8) | ((uint32_t) ib << 24);
-    } else {
-        const uint32_t b2 = (hdr.w >> sh) & 0xFFu;
-        w5 = b2 | (b0 << 8) | (b1 << 16) | ((uint32_t) ib << 24);
-    }
-}
-template <int T> __device__ __forceinline__ void kq_lean_load_al16(const uint8_t* bp, int ib, int uj, uint32_t (&w)[kq_lean_words<T>()]) {
-    constexpr int QS = T == T_Q4_K ? 16 : 48;
-    const uint4 qv = *reinterpret_cast<const uint4*>(bp + QS + 32 * (ib >> 1) + 16 * uj);
-    w[0] = qv.x; w[1] = qv.y; w[2] = qv.z; w[3] = qv.w;
-    kq_unpack_hdr16(*reinterpret_cast<const uint4*>(bp), ib, w[4], w[5]);
-    if constexpr (T == T_Q5_K) {
-        const uint4 hv = *reinterpret_cast<const uint4*>(bp + 16 + 16 * uj);
-        w[6] = hv.x; w[7] = hv.y; w[8] = hv.z; w[9] = hv.w;
-    }
-}
-#endif
 template <int T> __device__ __forceinline__ void kq_lean_load(const uint8_t* bp, int ib, int uj, uint32_t (&w)[kq_lean_words<T>()]) {
     constexpr int QS = T == T_Q4_K ? 16 : 48;
     const uint8_t* q = bp + QS + 32 * (ib >> 1) + 16 * uj;
@@ -2885,7 +2861,7 @@ struct DevInfo {
     bool t75 = false;   // Turing (STRATA_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
     unsigned t75_set = 0, t75_w4 = 0;   // Turing: the i-quant gate/up and IQ4_NL down instances set up (t75_bit), and those whose 64-row (WW 4) instance fits 64 KB too
     bool q2n = false;   // sm_80+ with STRATA_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up is set up as well (opt-in)
-    bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
+    bool s120 = false;  // compute capability 12.0: kept for the fused_tile::Card aggregate, always false on this sm_86-only tree
     bool s121 = false;  // GB10 (sm_121, DGX Spark): 128-row tiles win from 65,536 routed rows a launch up (pick_ww)
     bool s86 = false;   // the sm_86 rule class, compute capability 8.0 / 8.6 / 8.9 (RTX A6000 / A40 / RTX 3090 class; A100 and RTX 40 since 11-12): the same default as s120 with 80+ SMs (STRATA_PF_FUSED_SM86=0 off)
     bool s120_mid_all = false;   // sm_120 with 150+ SMs takes the mid rule of the 100-149 SM cards (fused_tile::Card::mid_all; STRATA_PF_S120_MID_ALL)
@@ -3167,8 +3143,8 @@ const DevInfo& dev_info() {
     int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    d.s120 = strata::sm120_default(major, minor);   // (takes the raw attributes, as is_sm120 does)
-    d.s121 = strata::is_sm121(major, minor);        // GB10 (DGX Spark): its own tile threshold, see pick_ww
+    d.s120 = false;   // the sm_120 / GB10 card classes went with the Blackwell removal; the tile rule is driven by s86 now
+    d.s121 = false;
     // the sm_86 rule class (raw attributes, as s120; fused_tile::s86_class: compute capability 8.6, and since 11-12 8.0 and 8.9): STRATA_PF_FUSED_SM86=0 is a diagnostic for bug reports (MMQ on these cards again); it goes with MMQ
     static const bool sm86_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM86"); return v != nullptr && v[0] == '0'; }();
     d.s86 = strata::prefill::fused_tile::s86_class(major, minor, sm86_off);
@@ -4123,13 +4099,13 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         if (!d.ok || !d.iq4xs_d || d.t75 || d.occ_nt > 0 || d.ws) return false;
     }
-    // CUDA: unset, on by default on a compute capability 12.0 card with 80+ SMs (sm120_series.hpp, STRATA_SM120_PERF=0 off) for the gate/up
-    // formats measured there - the IQ3_S pack's IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS layers with IQ4_NL / Q2_0 down (RTX PRO 5000:
-    // prompt +7.0% 4K, +5.2% 20K, +3.4% 98K; teacher-forced KL against MMQ 0.0002 over 5998 positions, 0.0010 over 1760 long
-    // ones; first-token KL against the FP16 prompt path 0.01181 vs MMQ's 0.01236 over 48 prompts; HumanEval, reasoning,
-    // agent, needles, CJK and tool calls the same).  The same on a compute capability 8.6 card with 80+ SMs (RTX A6000, 84 SMs, IQ3_S pack, 11-11: prompt +6.7% 4K, +3.6% 8K,
+    // CUDA: unset, on by default on a compute capability 8.6 card with 80+ SMs (RTX A6000, 84 SMs, IQ3_S pack, 11-11: prompt +6.7% 4K, +3.6% 8K,
     // +1.0% 20K, 5/5 each; first-token KL against the FP16 prompt path at or below MMQ's at 2,048 / 4K / 8K / 20K; neutral-writer
-    // forced-token gate PASS over 48 prompts; small chunks, agent, first 8K read, backstop as MMQ; STRATA_PF_FUSED_SM86=0 off).
+    // forced-token gate PASS over 48 prompts; small chunks, agent, first 8K read, backstop as MMQ; STRATA_PF_FUSED_SM86=0 off) for the
+    // gate/up formats measured there - the IQ3_S pack's IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS layers with IQ4_NL / Q2_0 down.  (The same default
+    // once stood for a compute capability 12.0 card - RTX PRO 5000: prompt +7.0% 4K, +5.2% 20K, +3.4% 98K; teacher-forced KL against MMQ
+    // 0.0002 over 5998 positions, 0.0010 over 1760 long ones; first-token KL against the FP16 prompt path 0.01181 vs MMQ's 0.01236 over 48
+    // prompts; HumanEval, reasoning, agent, needles, CJK and tool calls the same - and went with the Blackwell removal.)
     // IQ2_XXS / IQ2_XS gate/up (the IQ3_XXS and IQ2_XS packs) joined on 11-12 on the owner's word (RTX A6000, IQ3_XXS pack: prompt time fused / MMQ-mixed 0.874-0.976 from 300 to 8,193
     // tokens on the integration head, 5 rounds; teacher-forced KL vs the FP16 prompt path 0.965 / 1.062 / 1.072 / 1.008 at 512 / 1,000 / 2,048 / 8,192 ids; the rule: fused_tile_rule.hpp).
     // Every other CUDA card (and the 40-79 SM cards for every launch outside the staged class): opt-in as before.

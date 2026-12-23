@@ -70,11 +70,7 @@ inline size_t act_sf_bytes(int max_T, int max_K) noexcept {
 
 namespace detail {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && GLIMMER_NVFP4LT_HAS_TOOLKIT
-#define GLIMMER_NVFP4LT_DEV 1
-#else
 #define GLIMMER_NVFP4LT_DEV 0
-#endif
 
 __host__ __device__ __forceinline__ size_t align256(size_t n) noexcept {
     return (n + 255u) & ~static_cast<size_t>(255u);

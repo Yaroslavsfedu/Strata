@@ -36,11 +36,7 @@
 #define STRATA_MEGA_SM89 0
 #endif
 
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define STRATA_MEGA_PDL 1
-#else
 #define STRATA_MEGA_PDL 0
-#endif
 
 namespace strata::q4lite::gpu {
 

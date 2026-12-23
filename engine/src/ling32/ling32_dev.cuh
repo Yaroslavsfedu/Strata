@@ -14,20 +14,10 @@ constexpr float kNorm128 = 0.08838834764831845f;
 
 // ------------------------------------------------------------------------------------------------ programmatic dependent launch (no-ops below sm_90 and in plain launches)
 __device__ __forceinline__ void pdl_trigger() {   // the next kernel of the stream may be scheduled as soon as every block of this grid has issued this (or finished)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(STRATA_USE_HIP)
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 __device__ __forceinline__ void pdl_wait() {   // returns once the previous kernels of the stream are complete and their writes visible
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(STRATA_USE_HIP)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 __device__ __forceinline__ void prefetch_row_l2(const void* p, int bytes, int lane) {   // one warp pulls `bytes` of a weight row into L2 (128-byte lines) before the data dependency is resolved
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(STRATA_USE_HIP)
-    const char* c = static_cast<const char*>(p);
-    for (int o = lane * 128; o < bytes; o += 4096) asm volatile("prefetch.global.L2 [%0];" ::"l"(c + o));
-#endif
 }
 
 // ------------------------------------------------------------------------------------------------ FWHT-128 + Q8_1

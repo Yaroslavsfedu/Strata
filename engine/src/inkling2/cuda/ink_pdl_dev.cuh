@@ -9,10 +9,4 @@
 // This file and ink_pdl.cuh are written for Strata's graph rewrite.
 #pragma once
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(__CUDACC_VER_MAJOR__) && \
-    ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 3)) && !defined(__HIP_PLATFORM_AMD__)
-#define INK_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
-#define INK_PDL_COMPILED 1
-#else
 #define INK_PDL_WAIT() ((void)0)
-#endif

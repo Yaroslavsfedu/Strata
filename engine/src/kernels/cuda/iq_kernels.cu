@@ -6,7 +6,6 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -21,7 +20,6 @@
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
@@ -2626,62 +2624,6 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // q4_lite (n_embd=2048 -> xb=64) IQ4_XS (TG=23) on sm_120+ wide builds: stage up to 4 group entries in smem (9 KB)
-    // to avoid scattered global q8_1 reads in Wide-64 windows without spilling on flash_next or < sm_120.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
-    if constexpr (!kTqType<TG> && TG == 23 && strata::core::kCompiledGeometry.n_embd == 2048 && strata::kernels::kWindowMaxT > 8) {
-        if (xb == 64) {
-            constexpr int NC4 = 4;
-            __shared__ uint32_t s_xq64[NC4 * 64 * 9];
-            const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(s_xq64);
-            const int row = blockIdx.x * GU_ROWS + warp;
-            const bool valid_row = row < 2 * L.n_ff;
-            const bool is_up = row >= L.n_ff;
-            const int r = is_up ? row - (int) L.n_ff : row;
-            const size_t w_off = (is_up ? L.up_off : 0) + (size_t) (valid_row ? r : 0) * L.gu_row;
-            float* dst = is_up ? up : gate;
-            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const int e0 = grp_start[g], e1 = grp_start[g + 1];
-                if (e0 >= e1) continue;
-                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-                for (int e = e0; e < e1; e += NC4) {
-                    const int n = min(NC4, e1 - e);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-                    for (int i = 0; i < n; ++i) {
-                        const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * 64);
-                        uint32_t* d = s_xq64 + i * (64 * 9);
-                        for (int j = threadIdx.x; j < 64 * 9; j += 256) d[j] = src[j];
-                    }
-                    iq_sync_lds();
-                    if (valid_row) {
-                        if (n == 1) {
-                            const int off1[1] = { 0 };
-                            float s1[1];
-                            row_dot_multi<TG, 1, true, STAGE_GRID>(wr, xs, off1, 1, nb, lane, s1, s_grid);
-                            if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
-                        } else if (n == 2) {
-                            const int off2[2] = { 0, 64 };
-                            float s2[2];
-                            row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xs, off2, 2, nb, lane, s2, s_grid);
-                            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
-                        } else if (n == 3) {
-                            const int off3[3] = { 0, 64, 128 };
-                            float s3[3];
-                            row_dot_multi<TG, 3, true, STAGE_GRID>(wr, xs, off3, 3, nb, lane, s3, s_grid);
-                            if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane];
-                        } else {
-                            const int off4[4] = { 0, 64, 128, 192 };
-                            float s4[4];
-                            row_dot_multi<TG, 4, true, STAGE_GRID>(wr, xs, off4, 4, nb, lane, s4, s_grid);
-                            if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane];
-                        }
-                    }
-                }
-            }
-            return;
-        }
-    }
-#endif
     // cc 6.0 trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
     // codebook staging above is paid once for several chunks (the launch shrinks the grid to match); every other
     // launch has one chunk per block and this is the single pass it always was
@@ -5194,23 +5136,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 }
 
 // 147-verify: STRATA_GU_SWIGLU=1 runs gate/up, SwiGLU and the q8_1 blocks as native_gu_swiglu_kernel, where launch_gu would
-// run native_gu_multi_kernel's 16-lane path (n_embd 2560, the split formats); bitwise the same hq.  Unset: on for a compute
-// capability 12.0 card (sm120_series.hpp; RTX PRO 5000, 6 pairs: decode +0.6% story, +0.9% code, +0.5% 8K, 6/6 each, the
-// same tokens), off elsewhere; STRATA_GU_SWIGLU=0 turns it off.
+// run native_gu_multi_kernel's 16-lane path (n_embd 2560, the split formats); bitwise the same hq.  Off by default on this
+// sm_86-only engine (the compute-capability-12.0 default went with the Blackwell removal); STRATA_GU_SWIGLU=1 turns it on.
 bool gu_swiglu_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_GU_SWIGLU"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm12x_default(maj, mnr, strata::kGb10GuSwiglu) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+    return false;   // the sm_120-card default went with the Blackwell removal; on sm_86 STRATA_GU_SWIGLU=1 opts in
 }
 template<int TG>
 bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr,
@@ -7084,20 +7015,6 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     if constexpr (SKIP_HOT) { if (cold_idx == nullptr && e1 - e0 > 8) continue; }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-    // The sub8 pass reads two consecutive sets of 16 rows; the warp pass reads one.
-    auto hint = [&](int p) {
-        if constexpr (TD == 20 || TD == 42) {
-            const int row = blockIdx.x * LDS_RB + 16 * p;
-            if (p >= LDS_RB / 16 || row + 16 > nrow) return;
-            const auto* first = blob + L.down_off + (size_t) row * L.d_row;
-            for (size_t byte = tid * 128; byte < 16 * L.d_row; byte += NT * 128)
-                asm volatile("prefetch.global.L1 [%0];" :: "l"(first + byte));
-        }
-    };
-    hint(0);
-    if (use_sub8) hint(1);
-#endif
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
         __syncthreads();
@@ -7138,9 +7055,6 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             const int sub_row = (tid >> 3);   // 0..31 within block
             const int slane = tid & 7;        // 0..7 within sub-warp
             for (int p = 0; p < 2; ++p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-                if (c0 == e0 && p == 0) { hint(2); hint(3); }
-#endif
                 const int r = blockIdx.x * LDS_RB + p * 32 + sub_row;
                 if (r >= nrow) break;
                 const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
@@ -7377,9 +7291,6 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             continue;
         }
         for (int p = 0; p < LDS_RB / (2 * kWarps); ++p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-            if (c0 == e0) hint(p + 1);
-#endif
             const int r0 = blockIdx.x * LDS_RB + p * (2 * kWarps) + warp, r1 = r0 + kWarps;
             if (r0 >= nrow) break;
             const bool two = r1 < nrow;
@@ -8180,19 +8091,6 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     };
     const int kitems = nb * F::ipb;
     const bool use_sub16 = NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && (TG == 40 || kSub64Gu<TG>) && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-    // The sub16 pass pairs 16 gate rows with the corresponding 16 up rows.
-    auto hint = [&](int p) {
-        if constexpr (TG == 16 || TG == 18 || TG == 21 || TG == 22 || TG == 23) {
-            if (p >= 4) return;
-            const auto* first = wrow(16 * p);
-            for (size_t byte = tid * 128; byte < 16 * L.gu_row; byte += NT * 128)
-                asm volatile("prefetch.global.L1 [%0];" :: "l"(first + byte));
-        }
-    };
-    hint(0);
-    if (use_sub16) hint(2);
-#endif
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
         iq_sync_lds_w32();
@@ -8235,9 +8133,6 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             const int sub = tid >> 4;
             const int t16 = tid & 15;
             for (int p = 0; p < 2; ++p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-                if (c0 == e0 && p == 0) { hint(1); hint(3); }
-#endif
                 const int i0 = p * 16 + sub;
                 const int i1 = 32 + i0;
                 const uint8_t* w0 = wrow(i0);
@@ -8295,9 +8190,6 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             }
         } else {
             for (int p = 0; p < kPasses; ++p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
-                if (c0 == e0) hint(p + 1);
-#endif
                 const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
                 const uint8_t* w0 = wrow(i0);
                 const uint8_t* w1 = wrow(i1);
@@ -8427,11 +8319,8 @@ int exp_mode() {
         // IQ4_XS 328 -> 261 us, bitwise equal); STRATA_SM61_TABLE=0 keeps the CUDA layout
         const char* sm61 = std::getenv("STRATA_SM61_TABLE");
         const bool p40 = major == 6 && minor == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
-        const char* sm121 = std::getenv("STRATA_SM121_PERF");
-        const bool gb10 = strata::is_sm121(major, minor) && !strata::qwen_defaults_026() &&
-                          (sm121 == nullptr || std::atoi(sm121) != 0);
         const bool kqp_sm80_tc = (major >= 8) && (strata::core::kqp_parallel_active() || strata::core::kqp_cuda_active());
-        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 || kqp_sm80_tc ? 8 : kExpModeDefault);
+        per_dev[dev] = 1 + ((major == 7 && minor < 5 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || kqp_sm80_tc ? 8 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif
@@ -8767,20 +8656,8 @@ static int native_expert_sh9_env_tri() {
 
 static bool native_expert_sh9_base_enabled(int env_tri) {
     if (env_tri >= 0) return env_tri != 0;
-    static std::atomic<int> per_dev[64];   // 0 unknown, 1 off, 2 on
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    int cur = per_dev[dev].load(std::memory_order_acquire);
-    if (cur == 0) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);   // a #8211 part: opt-in, strata/core/nv8211.hpp
-        (void) cudaGetLastError();
-        cur = ok ? 2 : 1;
-        per_dev[dev].store(cur, std::memory_order_release);
-    }
-    return cur == 2;
+    // the sm_120-card default (the #8211 sh9 base path) went with the Blackwell removal; on sm_86 it is opt-in only.
+    return false;
 }
 static bool kqp_sh9_active() {
     return strata::core::kqp_cuda_active() && native_expert_sh9_env_tri() != 0 && kqp_sm120_dev() && gu_nt512();
@@ -8900,18 +8777,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
-    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
-    // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
-    if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
-        nvfp4_decode_sm120_available()) {
-        const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
-        const size_t fa0 = (f0 + 255) & ~(size_t) 255;
-        void* hq_ptr = (uint8_t*) scratch + 3 * fa0;
-        if (nvfp4_decode_sm120_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                       cap_groups, cap_entries, x_q8_1, hq_ptr, out, stream)) {
-            return;
-        }
-    }
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     // Spec K7-2 + KQP multiplicity-bucketed MoE scheduler (T=8..64, all 7 GSQ-RCO/K-quant formats).
     bool w64_tc_gu_done = false;

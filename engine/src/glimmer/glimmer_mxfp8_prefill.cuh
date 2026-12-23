@@ -134,13 +134,7 @@ __device__ __forceinline__ void split_scale_ue8m0(float scale, uint8_t& ue8m0, f
 }
 
 __device__ __forceinline__ uint16_t cvt_e4m3x2_f32(float a, float b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint16_t out;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(a), "f"(b));
-    return out;
-#else
     return __nv_fp8x2_e4m3(make_float2(a, b)).__x;
-#endif
 }
 
 __device__ __forceinline__ uint16_t ld_u16_u(const uint8_t* p) {

@@ -48,9 +48,6 @@ inline constexpr float kKvFp8Max = 448.0f;
 
 /// E4M3 byte -> float (exact).  Codes 0x7F / 0xFF (NaN) are never written; they would decode to 480.
 STRATA_KVF8_HD float kv_fp8_to_f32(uint8_t c) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
-    return __half2float(static_cast<__half>(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(c), __NV_E4M3)));
-#else
     const uint32_t mag = (uint32_t) (c & 0x7F);
     uint32_t bits;
     float f;
@@ -62,15 +59,10 @@ STRATA_KVF8_HD float kv_fp8_to_f32(uint8_t c) {
         STRATA_KVF8_MEMCPY(&f, &bits, 4);
     }
     return (c & 0x80) ? -f : f;
-#endif
 }
 
 /// float -> E4M3 byte, round to nearest even, saturating at +-448 (NaN -> 0).
 STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
-    if (!(x == x) || x == 0.0f) return 0;
-    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
-#else
     float a = x < 0.0f ? -x : x;
     if (!(a == a)) return 0;
     if (a > kKvFp8Max) a = kKvFp8Max;
@@ -89,7 +81,6 @@ STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
         if (code > 0x7Eu) code = 0x7Eu;
     }
     return (uint8_t) (code | (x < 0.0f ? 0x80u : 0u));
-#endif
 }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)

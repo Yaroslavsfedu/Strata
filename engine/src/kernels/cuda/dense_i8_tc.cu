@@ -16,9 +16,9 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -127,43 +127,19 @@ __device__ __forceinline__ void decode_k4_scale_min(const uint8_t* scales, int s
 #if STRATA_DENSE_I8_SM80
 __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    asm volatile(
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%5}, {%0, %1};\n"
-        : "+r"(d[0]), "+r"(d[1])
-        : "r"(a0), "r"(b0), "r"(a2), "r"(b1));
-    asm volatile(
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%5}, {%0, %1};\n"
-        : "+r"(d[2]), "+r"(d[3])
-        : "r"(a1), "r"(b0), "r"(a3), "r"(b1));
-#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
 }
 
 __device__ __forceinline__ void mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    asm volatile(
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
-        : "+r"(d[0]), "+r"(d[1])
-        : "r"(a0), "r"(b0));
-    asm volatile(
-        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
-        : "+r"(d[2]), "+r"(d[3])
-        : "r"(a1), "r"(b0));
-#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0));
-#endif
 }
 #endif
 
@@ -2909,12 +2885,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
             (void) cudaGetLastError();
             v = -1;
         } else {
-            int ma = 0, mi = 0;
-            const bool cc_ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                               cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-            if (!cc_ok) (void) cudaGetLastError();
-            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported() && strata::nv8211_device(dev);
-            v = sm120_pdl ? 2 : 1;
+            v = 1;   // cp.async; the desktop sm_120 PDL default (2) went with the Blackwell removal
         }
         ready[dev].store(v, std::memory_order_release);
     }

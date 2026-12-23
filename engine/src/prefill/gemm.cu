@@ -17,12 +17,10 @@
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #endif  // STRATA_RTX30_CUDA
-#include "strata/prefill/dense_fp4_tc.hpp"
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #ifdef STRATA_RTX30_CUDA
 #include "gemm_ampere_i8.cuh"
 #endif  // STRATA_RTX30_CUDA
-#include "gemm_mxfp8.cuh"
 #endif
 
 #include <algorithm>
@@ -335,7 +333,6 @@ Gemm::~Gemm() {
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
 #ifdef STRATA_RTX30_CUDA
     delete static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
 #endif  // STRATA_RTX30_CUDA
@@ -413,9 +410,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 #endif  // STRATA_RTX30_CUDA
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if (mxfp8_state_) {
-        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->rebind_ws(workspace_, ws_bytes);
-    }
 #ifdef STRATA_RTX30_CUDA
     if (ampere_i8_state_) {
         static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->rebind_ws(workspace_, ws_bytes);
@@ -638,20 +632,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         return;
     }
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
-        strata::prefill::mxfp8::enabled()) {
-        auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
-        if (ms == nullptr) {
-            ms = new strata::prefill::mxfp8::State();
-            mxfp8_state_ = ms;
-        }
-        const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
-        if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, !x_f16, w_key, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
-                       nullptr)) {
-            return;
-        }
-    }
 #ifdef STRATA_RTX30_CUDA
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
@@ -688,21 +668,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                                int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
-#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if (T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0 || !strata::prefill::mxfp8::enabled())
-        return false;
-    auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
-    if (ms == nullptr) {
-        ms = new strata::prefill::mxfp8::State();
-        mxfp8_state_ = ms;
-    }
-    const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
-    return ms->init(workspace_, ws_bytes_) &&
-           ms->run_prequant_bf16(X_fp8, X_sf, w_key, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
-#else
+    // The MXFP8 (Blackwell mxf8f6f4) pre-quantized dense path went with the Blackwell removal; it always
+    // declines here and the caller falls back to the ordinary bf16 down projection.
     (void) X_fp8; (void) X_sf; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
     return false;
-#endif
 }
 
 void* Gemm::make_f16_handle(void* stream) {
@@ -785,45 +754,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
-    if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
-        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
-        return;
-    }
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
-        N * K <= scratch_elems_ && strata::prefill::mxfp8::enabled()) {
-        auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
-        if (ms == nullptr) {
-            ms = new strata::prefill::mxfp8::State();
-            mxfp8_state_ = ms;
-        }
-        struct DeqCtx {
-            int type;
-            const void* w;
-            int64_t n, k;
-            void* st;
-            void* side_ready;
-            void* side_free;
-            bool used_scratch = false;
-        } dctx{ggml_type, W_blocks, N, K, stream_, side_scratch_ ? side_ready_[0] : nullptr,
-               side_scratch_ ? side_free_[0] : nullptr, false};
-        auto deq_fn = [](void* p, uint16_t* dst) -> bool {
-            auto* c = static_cast<DeqCtx*>(p);
-            if (c->side_ready) (void) cudaStreamWaitEvent((cudaStream_t) c->st, (cudaEvent_t) c->side_ready, 0);
-            strata::kernels::dequant_f16(c->type, c->w, 0, c->n, c->k, dst, c->st);
-            c->used_scratch = true;
-            return true;
-        };
-        if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, false, W_blocks, ggml_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
-                       deq_fn, &dctx, scratch_)) {
-            if (dctx.used_scratch && dctx.side_free)
-                (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
-            return;
-        }
-        if (dctx.used_scratch && dctx.side_free)
-            (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
-    }
 #ifdef STRATA_RTX30_CUDA
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;

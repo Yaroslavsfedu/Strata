@@ -1126,10 +1126,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
     const uint8_t* rsrc = raw_w + static_cast<size_t>(row) * row_bytes;
     float sum = 0.0f;
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#else
 #pragma unroll 1
-#endif
     for (int b = lane; b < nb32; b += 32) {
         const float dx = __low2float(__ldg(&xt[b].ds));
         const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
@@ -1138,11 +1135,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t* blk = rsrc + static_cast<size_t>(b) * 34u;
             const float dw = ld_f16_f32(blk);
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 8; ++j) {
                 dot = dp4a_s8(static_cast<int>(ld_u32_u(blk + 2u + j * 4)), __ldg(x4 + j), dot);
             }
@@ -1151,11 +1144,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t* blk = rsrc + static_cast<size_t>(b) * 18u;
             const float dw = ld_f16_f32(blk);
             int dot = 0, sumq = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 2u + j * 4);
                 const int a0 = __ldg(x4 + j);
@@ -1171,11 +1160,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float dw = ld_f16_f32(blk);
             const float mw = ld_f16_f32(blk + 2u);
             int dot = 0, sumq = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 4u + j * 4);
                 const int a0 = __ldg(x4 + j);
@@ -1191,11 +1176,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float dw = ld_f16_f32(blk);
             const uint32_t qh = ld_u32_u(blk + 2u);
             int dot = 0, sumq = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 6u + j * 4);
                 const int a0 = __ldg(x4 + j);
@@ -1220,11 +1201,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float mw = ld_f16_f32(blk + 2u);
             const uint32_t qh = ld_u32_u(blk + 4u);
             int dot = 0, sumq = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 8u + j * 4);
                 const int a0 = __ldg(x4 + j);
@@ -1255,11 +1232,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t scb1 = __ldg(blk + 2 * ib + 1);
             const uint8_t* qp = blk + 16u + 32 * n;
             int dot0 = 0, sum0 = 0, dot1 = 0, sum1 = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const int a0 = __ldg(x4 + j);
                 const int a1 = __ldg(x4 + j + 4);
@@ -1285,11 +1258,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const int hm_bit = 4 * n + s;
             const int q_sh = 2 * s;
             int dot0 = 0, dot1 = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t qsw0 = ld_u32_u(blk + 32u + 32 * n + j * 4);
                 const uint32_t hmw0 = ld_u32_u(blk + j * 4);
@@ -1361,11 +1330,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t* blk = rsrc + static_cast<size_t>(b) * 18u;
             const float dw = ld_f16_f32(blk);
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 2u + j * 4);
                 dot = dp4a_s8(static_cast<int>(unpack_iq4nl_4(raw, false)), __ldg(x4 + j), dot);
@@ -1400,11 +1365,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t sc4 = (ib & 1) ? (scb >> 4) : (scb & 0x0Fu);
             const float db = d * (1.0f + 2.0f * static_cast<float>(sc4));
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint32_t i0 = static_cast<uint32_t>(__ldg(blk + 2u + ib * 8 + 2 * l)) |
                                     (((static_cast<uint32_t>(qh) >> (2 * l)) & 1u) << 8);
@@ -1419,11 +1380,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t* blk = rsrc + static_cast<size_t>(b) * 17u;
             const float dw = e8m0_half_dev(__ldg(blk));
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 4; ++j) {
                 const uint32_t raw = ld_u32_u(blk + 1u + j * 4);
                 dot = dp4a_s8(static_cast<int>(unpack_e2m1x2_4(raw, false)), __ldg(x4 + j), dot);
@@ -1457,11 +1414,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint8_t* blk = rsrc + static_cast<size_t>(b64) * 18u;
             const float dw = ld_f16_f32(blk);
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int j = 0; j < 8; ++j) {
                 const uint8_t qb = __ldg(blk + 2u + half32 * 8 + j);
                 dot = dp4a_s8(static_cast<int>(unpack_q2_0_4(qb)), __ldg(x4 + j), dot);
@@ -1476,11 +1429,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint32_t aux1 = ld_u32_u(blk + 6u + ib * 8);
             const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint64_t g = iq::c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
                 const uint8_t s = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
@@ -1497,11 +1446,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float db0 = d * (0.5f + static_cast<float>(scb & 0x0Fu)) * 0.25f;
             const float db1 = d * (0.5f + static_cast<float>(scb >> 4)) * 0.25f;
             int dot0 = 0, dot1 = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint16_t q16 = ld_u16_u(blk + 2u + (ib * 4 + l) * 2);
                 const uint64_t g = iq::c_iq2xs_grid[q16 & 511u];
@@ -1521,11 +1466,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float db0 = d * (0.5f + static_cast<float>(scb & 0x0Fu)) * 0.25f;
             const float db1 = d * (0.5f + static_cast<float>(scb >> 4)) * 0.25f;
             int dot0 = 0, dot1 = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint32_t idx = static_cast<uint32_t>(__ldg(blk + 2u + ib * 4 + l)) |
                                      (((static_cast<uint32_t>(qh) >> (2 * l)) & 3u) << 8);
@@ -1544,11 +1485,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint32_t aux1 = ld_u32_u(blk + 66u + ib * 4);
             const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.5f;
             int dot = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint32_t g0 = iq::c_iq3xxs_grid[__ldg(blk + 2u + ib * 8 + 2 * l)];
                 const uint32_t g1 = iq::c_iq3xxs_grid[__ldg(blk + 2u + ib * 8 + 2 * l + 1)];
@@ -1566,11 +1503,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const float dl = d * static_cast<float>(2 * ((qhv >> 12) & 7u) + 1);
             const float delta = (qhv & 0x8000u) ? -0.125f : 0.125f;
             int dot = 0, sumq = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const uint32_t gidx = static_cast<uint32_t>(__ldg(blk + 2u + ib * 4 + l)) |
                                       (((static_cast<uint32_t>(qhv) >> (3 * l)) & 7u) << 8);
@@ -1598,11 +1531,7 @@ __device__ __forceinline__ float exact_dot_row_warp(
             const uint16_t sc_ib = static_cast<uint16_t>(sc_pair >> (6 * (ib & 1)));
             const float dl0 = d * static_cast<float>(2 * (sc_ib & 7u) + 1);
             const float dl1 = d * static_cast<float>(2 * ((sc_ib >> 3) & 7u) + 1);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int l = 0; l < 4; ++l) {
                 const int hf = l >> 1;
                 const uint8_t qhb = __ldg(blk + 32u + 2 * ib + hf);

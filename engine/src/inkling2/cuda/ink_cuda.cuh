@@ -324,12 +324,7 @@ __device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
 // Decode 2 consecutive E2M1 nibbles packed in one byte (lo = elem 0, hi = elem 1) to float2.
 // On Blackwell (sm_100+/sm_120+), uses 1-instruction hardware cvt via <cuda_fp4.h>!
 __device__ __forceinline__ float2 e2m1x2_byte_to_f32x2(uint8_t byte) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
-    const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)byte, __NV_E2M1);
-    return __half22float2(__half2(hr));
-#else
     return make_float2(e2m1_nibble_to_f32(byte & 0xFu), e2m1_nibble_to_f32((byte >> 4) & 0xFu));
-#endif
 }
 
 // Exact F8_E4M3FN byte -> float (1-cycle constant-cache LUT on sm_60..sm_86, hardware cvt on sm_89+!).
@@ -349,10 +344,6 @@ __device__ __forceinline__ float e4m3_to_f32_compute(uint8_t c) {
 }
 
 __device__ __forceinline__ float e4m3_to_f32(uint8_t c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3);
-    return __half2float(__half(hr));
-#else
     // Branchless bit-math (~4 ALU ops, ZERO divergent branches on Volta/Turing/Ampere/Pascal!)
     const uint32_t sgn = ((uint32_t)c & 0x80u) << 24;
     const uint32_t mag = (uint32_t)c & 0x7Fu;
@@ -362,18 +353,12 @@ __device__ __forceinline__ float e4m3_to_f32(uint8_t c) {
     const float subn = __uint_as_float(sgn | __float_as_uint((float)man * (1.0f / 512.0f)));
     float res = (exp == 0u) ? subn : norm;
     return (mag == 0x7Fu) ? 0.0f : res;
-#endif
 }
 #endif
 
 // Fast 2x E4M3FN bytes packed in low 16 bits -> float2 (hardware cvt on sm_89+ / Blackwell via <cuda_fp8.h>!).
 __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t pair) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair, __NV_E4M3);
-    return __half22float2(__half2(hr));
-#else
     return make_float2(e4m3_to_f32((uint8_t)(pair & 0xFFu)), e4m3_to_f32((uint8_t)(pair >> 8)));
-#endif
 }
 
 // Exact UE8M0 scale byte -> float (2^(e - 127), e==0 -> 2^-127, e==255 -> 0).

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """configure.py - the hardware-aware build driver for this fork's Strata engine.
 
-The engine is built for one machine now: Linux x86-64, sm_86 and sm_120, an AVX2 floor
-(the two previous commits removed every other rank and every pre-AVX2 path).  What is
+The engine is built for one machine now: Linux x86-64, sm_86 (the RTX 3000 /
+Ampere), an AVX2 floor (the previous commits removed every other rank, every
+pre-AVX2 path, and the sm_120 / Blackwell targets).  What is
 left of the build tuning is machine-specific - worker counts, tile sizes and the L2
 window budget all key off the exact silicon - so this script reads the machine first
 and then configures and builds with flags fit for it.  Standard library only; nothing
 here is installed, nothing outside the repository is written.
 
     python3 configure.py [--dry-run] [--json] [--no-build] [--clean] [--build-dir DIR]
-                         [--arch 86|120|both] [--fast] [--jobs N]
+                         [--force-sm86] [--fast] [--jobs N]
                          [--pgo --model PATH] [--verbose]
 
 What it does, in order:
@@ -23,14 +24,14 @@ What it does, in order:
      driver reports and nvidia-smi does not - the SM count and the GPU's L2 cache.
      The attribute ids below are CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT (16) and
      CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE (38), checked against the cuda.h of the toolkit
-     this tree builds with.  A compute capability outside {8.6, 12.0} stops the script
+     this tree builds with.  A compute capability outside {8.6} stops the script
      with exit code 3, as the engine's own start-up check does.
   C. engine/include/strata/core/hw_profile.h is written from the findings: constexpr
      constants in strata::hw plus the HW_* macros the engine's tile and worker sizing
      reads.  The file is generated; .gitignore keeps it out of the commits.
   D. CMake + Ninja: -O3 -march=native -mtune=native -fno-math-errno -fno-trapping-math
      -fomit-frame-pointer -flto for the host, --extra-device-vectorization and ptxas
-     -O3 for the device, compute_86/sm_86 and compute_120/sm_120.  No global
+     -O3 for the device, compute_86/sm_86.  No global
      --use_fast_math (Softmax and RMSNorm keep their FP32 accuracy) and no
      -fno-exceptions (the engine's error handling stays intact).  --fast drops the LTO
      for the edit-compile-test loop and puts ccache in front of the host compiler when
@@ -62,12 +63,31 @@ HW_PROFILE = ENGINE / "include/strata/core/hw_profile.h"
 
 EXIT_OK, EXIT_NO_AVX2, EXIT_NO_GPU, EXIT_NO_TOOLS = 0, 2, 3, 4
 
-# The two compute capabilities this tree builds for, and the driver-API attribute ids
-# the GPU probe reads (cuda.h: CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
+# The compute capability this tree builds for (the RTX 3000 / Ampere, sm_86), and the
+# driver-API attribute ids the GPU probe reads (cuda.h: CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
 # CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE = 38 - checked against the toolkit's own header).
-SUPPORTED_CC = {(8, 6): "86", (12, 0): "120"}
+SUPPORTED_CC = {(8, 6): "86"}
 CU_ATTR_MP_COUNT = 16
 CU_ATTR_L2_CACHE = 38
+
+# --force-sm86 builds the sm_86 engine regardless of the card installed in the build machine, so the
+# machine's own GPU is irrelevant and hw_profile.h gets the canonical Ampere (RTX 3090 Ti) profile
+# instead of a probe: 84 SMs, 6 MiB L2, 24 GiB VRAM.  The CPU constants still come from the build
+# machine (the -march=native host and the tile/worker sizing key off it).
+CANONICAL_SM86_GPU = {
+    "name": "NVIDIA GeForce RTX 3090 Ti (canonical sm_86 target)",
+    "cc": (8, 6),
+    "vram_mib": 24576,
+    "driver": "n/a (--force-sm86)",
+    "pcie_gen": 4,
+    "pcie_width": 16,
+    "bus_id": None,
+    "sm_count": 84,
+    "l2_bytes": 6291456,
+    "probe": "canonical Ampere profile (--force-sm86)",
+    "numa_node": -1,
+    "vram_bytes": 25769803776,
+}
 
 # The host test binaries configure.py builds and runs after the engine (the GPU tests
 # need a card and a model; these do not).  Targets that the configuration does not have
@@ -81,7 +101,7 @@ HOST_TEST_TARGETS = [
     "ink_expert_split_test", "ink_tail_skip_test", "ink_host_simd_test", "sk_tier_test",
     "nv_defaults_test", "adapt_fetch_default_test", "moe_provider_test", "arch_probe_test",
     "runtime_policy_test", "gdn_chunk_layout_test", "own_only_switches_test",
-    "nv8211_rule_test", "ink_sm120_table_test", "ink_caps_test", "ssd_stream_test",
+    "nv8211_rule_test", "ink_caps_test", "ssd_stream_test",
     "iq_avx2_parity", "q8k_quant_parity", "router_dot_parity", "pool_tasks_test",
     "q2_bitplane_parity", "nvfp4_avx512_parity",
     "quant_selftest", "nvfp4_decode_model_test", "type_geometry_oracle",
@@ -397,7 +417,7 @@ def gpu_probe(build_dir):
         if g["cc"] not in SUPPORTED_CC:
             maj, mino = g["cc"]
             return None, (f"{g['name']} reports compute capability {maj}.{mino}; this build is for "
-                          f"the RTX 3000 (sm_86) and the RTX 5000 (sm_120) only")
+                          f"the RTX 3000 (sm_86) only")
     drv = gpu_via_driver_api()
     how = "driver API (libcuda.so.1)"
     if drv is None:
@@ -540,7 +560,8 @@ inline constexpr int  kPcieGen = {gpu['pcie_gen'] if gpu['pcie_gen'] is not None
 # --------------------------------------------------------------------------------------
 
 def arch_list(arch):
-    return {"both": "86;120", "86": "86", "120": "120"}[arch]
+    # The engine is built for the RTX 3000 (Ampere, sm_86) only; the sm_120 / Blackwell targets are gone.
+    return "86"
 
 
 def cxx_flags(fast, compiler):
@@ -688,7 +709,11 @@ def main():
     ap.add_argument("--no-build", action="store_true", help="configure only, do not run the build")
     ap.add_argument("--clean", action="store_true", help="remove the build directory first")
     ap.add_argument("--build-dir", default=str(REPO / "build-config"))
-    ap.add_argument("--arch", choices=["86", "120", "both"], default="both")
+    ap.add_argument("--arch", choices=["86"], default="86",
+                    help="CUDA architecture (the engine is sm_86 / RTX 3000 only)")
+    ap.add_argument("--force-sm86", action="store_true",
+                    help="build the sm_86 engine regardless of the card in the build machine "
+                         "(skips the compute-capability gate and writes the canonical Ampere hw_profile)")
     ap.add_argument("--fast", action="store_true",
                     help="the edit-compile-test loop: no LTO, ccache in front of the host compiler when it is installed")
     ap.add_argument("--jobs", type=int, default=os.cpu_count(),
@@ -710,9 +735,12 @@ def main():
 
     # ---- B. GPU ----
     build_dir = Path(args.build_dir)
-    gpu, gpu_err = gpu_probe(build_dir)
-    if gpu is None:
-        die(EXIT_NO_GPU, gpu_err)
+    if args.force_sm86:
+        gpu, gpu_err = CANONICAL_SM86_GPU, None   # the build machine's card is irrelevant to an sm_86 engine
+    else:
+        gpu, gpu_err = gpu_probe(build_dir)
+        if gpu is None:
+            die(EXIT_NO_GPU, gpu_err)
 
     # ---- tools ----
     nvcc, cmake_p, ninja_p = find_tool("nvcc"), find_tool("cmake"), find_tool("ninja")

@@ -1,4 +1,5 @@
 #include "../../backends/cuda/native_bf16.cuh"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (STRATA_EMULATE_CC)
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -6,7 +7,6 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -96,18 +96,8 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
     if constexpr (FP8) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp)
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
-        const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f = __half22float2(kv_fp8x2_to_half2(pairs[j]));
-            out[2 * j] = f.x * sc;
-            out[2 * j + 1] = f.y * sc;
-        }
-#else
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
-#endif
     } else {
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
@@ -713,11 +703,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* STRATA_PDL_RE
     // floats) and the block's shared memory stays what it was before the cell-major layout.
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    const int n_ids = step[kStepWidth];
-#else
     const int n_ids = __ldg(step + kStepWidth);
-#endif
     const int chunk = SWAP_XZ ? (int) blockIdx.z : (int) blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -1273,11 +1259,7 @@ __device__ __forceinline__ void attn_chunk_pre75_pipe_body(const float* q_, cons
     static_assert(CHUNK * kSptStride <= G * HD, "padded spt must fit in sq");
     static_assert(kSptStride % 4 == 0 && kSptStride >= G, "spt stride must preserve float4 alignment");
     float (*const spt)[kSptStride] = reinterpret_cast<float (*)[kSptStride]>(&sq[0][0]);
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    const int n_ids = step[kStepWidth];
-#else
     const int n_ids = __ldg(step + kStepWidth);
-#endif
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -1731,8 +1713,8 @@ inline void launch_pre75_pipe_rows(int kv_mode, bool fp8, bool pipe_kv, int skip
 // pass on PR #540's kernel (attn_chunk_kernel_pre75<M, 2, false>, the Daily's attn_chunk_kernel), bit for bit the
 // default kernel's partials.  CUDA only; unset or anything but "1" keeps upstream 0.1.42's kernels.
 // STRATA_ATTN_PRE75=0 still turns the chunk kernel off (A/B).
-// 147-verify: unset, it is on for a compute capability 12.0 card (sm120_series.hpp; RTX PRO 5000, a 4-token verify round
-// -2.6%, bitwise); STRATA_ATTN_DAILY=0 (anything but "1") keeps upstream's kernels there too.
+// 147-verify: unset, it is off everywhere (the compute capability 12.0 default - RTX PRO 5000, a 4-token verify
+// round -2.6%, bitwise - went with the Blackwell removal); STRATA_ATTN_DAILY=1 opts in on any card.
 [[maybe_unused]] bool daily_attn() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_ATTN_DAILY");
@@ -1744,11 +1726,8 @@ inline void launch_pre75_pipe_rows(int kv_mode, bool fp8, bool pipe_kv, int skip
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm12x_default(maj, mnr, strata::kGb10AttnDaily) ? 2 : 1;
+        // The Daily attention's default-on belonged to the sm_120 / GB10 cards; on sm_86 it is opt-in (STRATA_ATTN_DAILY=1).
+        per_dev[dev] = 1;
     }
     return per_dev[dev] == 2;
 }

@@ -61,15 +61,9 @@ inline void set_enabled(bool enabled) noexcept {
 }
 
 __device__ __forceinline__ void wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 
 __device__ __forceinline__ void trigger() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 template <typename... KArgs, typename... Args>
@@ -167,11 +161,7 @@ __device__ __forceinline__ float ld_cs_f16_f32(const uint8_t* ptr) {
 // L1/L2-cached activation load that strictly respects PDL wait ordering on sm_90+.
 template <typename T>
 __device__ __forceinline__ T ld_act(const T* ptr) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    return *ptr;
-#else
     return __ldg(ptr);
-#endif
 }
 
 }  // namespace strata::glimmer::pdl

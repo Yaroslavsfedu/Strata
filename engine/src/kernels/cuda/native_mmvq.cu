@@ -38,11 +38,11 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/mmvq_wide_exact.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -3244,16 +3244,9 @@ __global__ void native_q6_k_packed_w1_il_kernel(const int* __restrict__ ql, cons
 }
 
 bool q6_packed_w1_on() {
-    static int per_dev[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::is_sm121(maj, mnr) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+    // the q6-packed w1 path was an sm_121 (GB10) default; with the Blackwell removal it is off on this
+    // sm_86-only engine.
+    return false;
 }
 
 template<int NC>
@@ -3835,17 +3828,7 @@ bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q6_PACKED");
         if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-        if (!strata::qwen_defaults_026() && strata::sm121_series()) {
-            int dev = 0, maj = 0, mnr = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                strata::is_sm121(maj, mnr)) {
-                return true;
-            }
-            cudaGetLastError();
-        }
-        return false;
+        return false;   // the sm_121 (GB10) default went with the Blackwell removal; STRATA_Q6_PACKED=1 opts in
     }();
     return enabled;
 }
@@ -4020,17 +4003,7 @@ bool native_q45_k_packed_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q45_PACKED");
         if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-        if (!strata::qwen_defaults_026() && strata::sm121_series()) {
-            int dev = 0, maj = 0, mnr = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                strata::is_sm121(maj, mnr)) {
-                return true;
-            }
-            cudaGetLastError();
-        }
-        return false;
+        return false;   // the sm_121 (GB10) default went with the Blackwell removal; STRATA_Q45_PACKED=1 opts in
     }();
     return enabled;
 }
@@ -5160,7 +5133,7 @@ bool il_q3k_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_Q3K"); retur
 // #3453: sm_89's own tables (kIlRows_89 / kIl1Rows_89) are ON by default on compute capability 8.9 only (owner decision, 0.2.7; no sm_89 card
 // has run mmvq_il_parity or an end-to-end A/B for us, the reporter tests and reports back).  STRATA_MMVQ_IL_89=0 gives an Ada card what it
 // answered before (the shared table, no one-column row) and so does STRATA_DEFAULTS=026; STRATA_MMVQ_IL_89=1 wins over that master switch
-// (sm120_series.hpp mmvq_il_89_resolve).  Cached once; the lookup runs on the host once a launch.
+// (sm86_series.hpp mmvq_il_89_resolve).  Cached once; the lookup runs on the host once a launch.
 bool il_89_opt_in() {
     static const bool on = strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
     return on;
@@ -5259,11 +5232,6 @@ int il_cc() {
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
         cc[dev] = maj * 10 + mnr;
-        // 147-verify: a 12.0 card with 80+ SMs (RTX PRO 5000 / 6000, RTX 5080 / 5090) answers 1201, its own table's key;
-        // a smaller one (RTX 5070: 48 SMs) keeps 120 and the shared table it was measured into
-        int sms = 0;
-        if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
-            cc[dev] = 1201;
 #ifdef STRATA_RTX30_CUDA
         if (cc[dev] == 86 && strata::core::rtx30_q4_active(dev) &&
             strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true))
@@ -5271,8 +5239,6 @@ int il_cc() {
 #endif  // STRATA_RTX30_CUDA
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
-        // STRATA_MMVQ_IL_121=0 / STRATA_SM121_PERF=0 / STRATA_DEFAULTS=026: GB10 falls back to the shared table
-        if (cc[dev] == 121 && (!strata::sm121_series() || strata::qwen_defaults_026() || !il_env_on("STRATA_MMVQ_IL_121"))) cc[dev] = 1210;
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables
         cudaGetLastError();
     }
@@ -5364,12 +5330,6 @@ int il_pf_86_q4(int type, int ncols, int n_out) {
 bool il_pf_default_on(int type, int ncols) {
     if (g_tune_rows != 0) return false;
     const int cc = il_cc();
-    if (cc == 121) {
-        if (strata::qwen_defaults_026()) return false;
-        for (const IlEnvRow& e : il_env_rows())
-            if (e.type == type && e.ncols == ncols) return false;
-        return true;
-    }
 #ifdef STRATA_RTX30_CUDA
     if (cc == 861) {
         if (!strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_PF", true)) return false;
@@ -5377,13 +5337,13 @@ bool il_pf_default_on(int type, int ncols) {
             if (e.type == type && e.ncols == ncols) return false;
         return type == 14;   // Q6_K pf3 only (0-ULP bitwise equal, measured -16% to -44% on sm_86)
     }
+#else
+    (void) type;
+    (void) ncols;
 #endif  // STRATA_RTX30_CUDA
-    if (cc != 1201 || strata::qwen_defaults_026() || !strata::sm120_series() || !strata::nv8211_current()) return false;
-    static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");
-    if (!own120) return false;
-    for (const IlEnvRow& e : il_env_rows())
-        if (e.type == type && e.ncols == ncols) return false;
-    return true;
+    // the sm_120 / GB10 prefetch defaults went with the Blackwell removal; on this sm_86-only engine the
+    // prefetched interleaved read is off unless the RTX 30 q4 path above turns it on.
+    return false;
 }
 }  // namespace
 void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }

@@ -17,7 +17,6 @@
 #include "ink_cuda.cuh"
 #include "strata/core/ink_caps.hpp"
 #include "ink_moe_fp4_sm120.cuh"
-#include "ink_sm120_cfg.cuh"
 #include "ink_iq_grids.cuh"
 #include "ink_tail_skip.cuh"
 
@@ -1856,17 +1855,10 @@ __device__ __forceinline__ void sk_paired2_dot_1152(
 
 // Fast inline __half2 weight decode (8 registers = 16 weights) + 2-accumulator LDS.128 dot across ALL n_e tokens!
 __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half2 (&w)[8]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
-    auto c2 = [](uint8_t b) -> __half2 {
-        __half2_raw r = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)b, __NV_E2M1);
-        return *reinterpret_cast<const __half2*>(&r);
-    };
-#else
     auto c2 = [](uint8_t b) -> __half2 {
         float2 f = e2m1x2_byte_to_f32x2(b);
         return __floats2half2_rn(f.x, f.y);
     };
-#endif
     w[0] = c2((uint8_t)(w0 & 0xFFu));
     w[1] = c2((uint8_t)((w0 >> 8) & 0xFFu));
     w[2] = c2((uint8_t)((w0 >> 16) & 0xFFu));
@@ -1878,17 +1870,10 @@ __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half
 }
 
 __device__ __forceinline__ void mx8_decode16_h2(const uint4& wv, __half2 (&w)[8]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    auto c2 = [](uint16_t u) -> __half2 {
-        __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)u, __NV_E4M3);
-        return *reinterpret_cast<const __half2*>(&r);
-    };
-#else
     auto c2 = [](uint16_t u) -> __half2 {
         float2 f = e4m3x2_to_f32x2(u);
         return __floats2half2_rn(f.x, f.y);
     };
-#endif
     w[0] = c2((uint16_t)(wv.x & 0xFFFFu)); w[1] = c2((uint16_t)(wv.x >> 16));
     w[2] = c2((uint16_t)(wv.y & 0xFFFFu)); w[3] = c2((uint16_t)(wv.y >> 16));
     w[4] = c2((uint16_t)(wv.z & 0xFFFFu)); w[5] = c2((uint16_t)(wv.z >> 16));
@@ -3421,25 +3406,15 @@ __global__ void __launch_bounds__(256) k_ink_moe_sf4_mx8_fp16tc(
 //      accumulate, then one fma with the block scale; K ascending), so the results are bit for bit the same.
 // ============================================================================
 __device__ __forceinline__ uint32_t sf4_byte_to_h2bits(uint32_t b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
-    __half2_raw r = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(uint8_t)b, __NV_E2M1);
-    return *reinterpret_cast<const uint32_t*>(&r);
-#else
     const float2 f = e2m1x2_byte_to_f32x2((uint8_t)b);
     const __half2 h = __floats2half2_rn(f.x, f.y);
     return *reinterpret_cast<const uint32_t*>(&h);
-#endif
 }
 
 __device__ __forceinline__ uint32_t mx8_u16_to_h2bits(uint32_t u) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(uint16_t)u, __NV_E4M3);
-    return *reinterpret_cast<const uint32_t*>(&r);
-#else
     const float2 f = e4m3x2_to_f32x2((uint16_t)u);
     const __half2 h = __floats2half2_rn(f.x, f.y);
     return *reinterpret_cast<const uint32_t*>(&h);
-#endif
 }
 
 template <bool GU, int FMTV>   // FMTV: FMT_SF4 or FMT_MX8

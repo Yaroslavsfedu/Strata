@@ -281,21 +281,6 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                 tot[jj][0] += cg[jj][0]; tot[jj][1] += cg[jj][1]; tot[jj][2] += cg[jj][2]; tot[jj][3] += cg[jj][3];
             } else if (jj * 8 < nt) {   // block-uniform: 8-token columns beyond the tile are skipped
                 const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-                if constexpr (NST >= 2 && NS >= 2) {
-                    // Blackwell 0x4B400000 fast exact I2F on BOTH slices (each |cg| <= 1,040,384 < 2^22): 0.0 ULP error, 4x I2F rate!
-                    tot[jj][0] += (effA * c0) * fmaf(254.0f, bw::i32_to_f32_fast_0x4B400000(cg[jj][0]), bw::i32_to_f32_fast_0x4B400000(cg1[jj][0]));
-                    tot[jj][1] += (effA * c1) * fmaf(254.0f, bw::i32_to_f32_fast_0x4B400000(cg[jj][1]), bw::i32_to_f32_fast_0x4B400000(cg1[jj][1]));
-                    tot[jj][2] += (effB * c0) * fmaf(254.0f, bw::i32_to_f32_fast_0x4B400000(cg[jj][2]), bw::i32_to_f32_fast_0x4B400000(cg1[jj][2]));
-                    tot[jj][3] += (effB * c1) * fmaf(254.0f, bw::i32_to_f32_fast_0x4B400000(cg[jj][3]), bw::i32_to_f32_fast_0x4B400000(cg1[jj][3]));
-                } else if constexpr (NS == 1) {
-                    // Exact IEEE-754 0x4B400000 fast I2F (|cg| <= 64*127*128 = 1,040,384 < 2^22): 0.0 ULP error, 4x GeForce sm_120 I2F rate
-                    tot[jj][0] += (effA * c0) * bw::i32_to_f32_fast_0x4B400000(cg[jj][0]);
-                    tot[jj][1] += (effA * c1) * bw::i32_to_f32_fast_0x4B400000(cg[jj][1]);
-                    tot[jj][2] += (effB * c0) * bw::i32_to_f32_fast_0x4B400000(cg[jj][2]);
-                    tot[jj][3] += (effB * c1) * bw::i32_to_f32_fast_0x4B400000(cg[jj][3]);
-                } else
-#endif
                 {
                     if constexpr (NST >= 2 && NS >= 2) {
                         tot[jj][0] += (effA * c0) * fmaf(254.0f, __int2float_rn(cg[jj][0]), __int2float_rn(cg1[jj][0]));

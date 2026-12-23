@@ -37,7 +37,8 @@ using namespace strata::cuda_provider;
 
 int main() {
     CHECK(strata::parse_emulated_cc(nullptr) == 0);
-    CHECK(strata::parse_emulated_cc("120") == 120);
+    // 12.0 / 12.1 emulation went with the Blackwell removal: 86 is the only card this engine builds for now
+    CHECK(strata::parse_emulated_cc("120") == 0);
     CHECK(strata::parse_emulated_cc("121") == 0);
     CHECK(strata::parse_emulated_cc("86") == 86);
     CHECK(strata::parse_emulated_cc("62") == 0);

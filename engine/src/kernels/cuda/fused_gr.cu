@@ -1,6 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include "strata/core/emulate.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -8,7 +7,6 @@
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 tails divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/core/geometry.hpp"
-#include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
@@ -494,27 +492,15 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 constexpr int UPW_COLS = 2;
 constexpr int UPW_BLOCKS = N / UPW_COLS;
 
-/// STRATA_GR_UP_WIDE: the wide up read.  ON BY DEFAULT on a 12.0 card (sm120_series.hpp; STRATA_SM120_PERF=0 or
-/// STRATA_GR_UP_WIDE=0 turns it off, =1 forces it on any card).  Measured on the RTX PRO 5000 (IQ3_S, all experts
-/// resident, 5 interleaved pairs of fresh engines): story 197.6 -> 201.3 tok/s (+1.9%), code 243.5 -> 245.1 (+0.7%),
-/// the produced token ids identical in 6/6 runs; the isolated read (fused_gr_bench) is bitwise the old kernel's.
+/// STRATA_GR_UP_WIDE: the wide up read.  It defaulted on only on the sm_120 (Blackwell) cards, which are gone;
+/// on this sm_86-only engine it is opt-in (STRATA_GR_UP_WIDE=1).  The wide read is bitwise the old kernel's.
 bool gr_up_wide_on() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_GR_UP_WIDE");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::gr_up_wide_default(false, major, minor, strata::qwen_defaults_026()) ? 2 : 1;
-        cudaGetLastError();   // drop what an attribute query on a CPU-only box leaves behind
-    }
-    return per_dev[dev] == 2;
+    return false;
 }
 
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
@@ -1461,27 +1447,6 @@ __global__ void __launch_bounds__(32) gr_down_w1_cs_kernel(GrMulti m) {
     }
 }
 
-bool gb10_gr_down_w1_on() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_GB10_GR_DOWN_W1");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
-    if (env == 1) return true;
-    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
-    static int per_dev[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::is_sm121(maj, mnr) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
-}
-
 // the current device is Volta (sm_70): the fast norm/up is its default
 bool cur_dev_volta() {
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -1620,17 +1585,7 @@ bool up75_on() {
     if (LR != 320) return false;   // the kernel holds the row's last 8 chunks 4 rows to a uint4: a tail of exactly 8 chunks
     static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        // a 12.0 card (sm120_series.hpp: RTX PRO 5000, a 4-token verify round -1.7%)
-        per_dev[dev] = strata::sm12x_default(major, minor, strata::kGb10GrUp75) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+    return false;   // the 12.0-card default went with the Blackwell removal; on sm_86 STRATA_GR_UP75 opts in
 }
 // a 12.0 card: the staged down kernel's tokens per block (gridDim.y = ct / tg), 0 = one block row for all of them.
 // STRATA_GR_DOWN_TG=n forces n where it divides the launch (0 = off). Four-token groups require an explicit =4.
@@ -1638,22 +1593,7 @@ int down_tg(int ct) {
     static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
     if (ct < 2) return 0;
     if (env >= 0) return env > 0 && env <= 4 && ct % env == 0 ? env : 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 3 a 12.0 card with 80+ SMs, 4 a smaller 12.0 card
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0, sms = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        per_dev[dev] = strata::sm12x_default(major, minor, strata::kGb10GrDownTg) ? (sms >= 80 ? 3 : 4) : 1;
-    }
-    // a 12.0 card (sm120_series.hpp) with 80+ SMs: one token a block row for every launch of 2+ tokens (RTX PRO 5000, fixed
-    // rounds against token pairs: 2 tokens -2.1%, 3 -2.3%, 4 -0.2%, 5 -2.5%; pairs against no split at 4 tokens -2.4%); a
-    // smaller one (RTX 5070, 48 SMs: 1 and 2 could not be told apart, an earlier run leaned to 2) token pairs at every even launch
-    if (per_dev[dev] == 3) return ct >= 2 ? 1 : 0;
-    if (per_dev[dev] == 4) return ct % 2 == 0 ? 2 : 0;
-    return 0;
+    return 0;   // the token-pair split was a sm_120 default; it went with the Blackwell removal
 }
 // STRATA_GR_R2 (v3 read, 5..8-token launches; default 2): 0 = the generic kernels as before, 1 / 2 / 4 = the exact-T kernels with that many down
 // rows per warp (the same dots in the same order, so the same bits; fewer blocks stage the same activations less often)
@@ -1876,16 +1816,6 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         // (decided once per device: this runs per layer when decode is not captured)
         const bool max4 = ct <= 4 && gr_down_max4();
         if (staged) {
-            // GB10 (sm_121): 1-warp-per-block streaming-weight down kernel (0 smem, 324 blocks, bitwise identical).
-            // Beats gr_down_staged_kernel by -18% (T=2), -10% (T=3), -35% (T=5), -21% (T=6); T=4 keeps staged TG=2.
-            if (exact_t && gb10_gr_down_w1_on() && (ct == 1 || ct == 2 || ct == 3 || ct == 5 || ct == 6)) {
-                const unsigned w1_grid = (unsigned) (LR + (c.a[0].w_inject != nullptr ? HC : 0));
-                if (ct == 1) gr_down_w1_cs_kernel<1, 4><<<w1_grid, 32, 0, st>>>(c);
-                else if (ct == 2) gr_down_w1_cs_kernel<2, 2><<<w1_grid, 32, 0, st>>>(c);
-                else if (ct == 3) gr_down_w1_cs_kernel<3, 2><<<w1_grid, 32, 0, st>>>(c);
-                else if (ct == 5) gr_down_w1_cs_kernel<5, 2><<<w1_grid, 32, 0, st>>>(c);
-                else gr_down_w1_cs_kernel<6, 2><<<w1_grid, 32, 0, st>>>(c);
-            } else
             // #783 PR-g (stuchapin909): a launch of exactly ct <= 6 tokens is its own instantiation, the loop bounds
             // are compile-time (the same sums in the same order); STRATA_NO_MULTI_GR=1 keeps the generic kernels
             {
@@ -2213,11 +2143,7 @@ __device__ __forceinline__ float gr_ssp4_locked(float4 r, bool x_first = false) 
 
 // On sm_89 before CUDA 13.2, the released one-row read rounds x*x first.
 // Match it for two-row decode and the corresponding FAST and SoA128 reads.
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && !STRATA_GR_FAST_SSP_LOCKED
-static constexpr bool GR_SSP_X_FIRST = true;
-#else
 static constexpr bool GR_SSP_X_FIRST = false;
-#endif
 
 // the released order (0.1.75.1 .. 0.1.79): the plain sum, which NVVM contracts into the `ssp[k] +=` at the call site
 __device__ __forceinline__ float gr_ssp4_released(float4 r) {
@@ -4462,25 +4388,6 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
 //   - Does NOT call pdl_trigger() at gr_up entry (avoids premature GDN/QSA stall on T=8).
 // =================================================================================================
 #if !defined(__HIPCC__)
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-__device__ __forceinline__ void gr_cl_arrive() {
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
-}
-__device__ __forceinline__ void gr_cl_wait() {
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-}
-__device__ __forceinline__ unsigned gr_cl_rank() {
-    unsigned r;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
-    return r;
-}
-template <typename U>
-__device__ __forceinline__ U* gr_cl_map(U* p, unsigned rank) {
-    uint64_t o;
-    asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(o) : "l"((uint64_t) p), "r"(rank));
-    return reinterpret_cast<U*>(o);
-}
-#endif
 
 static int hc_q8_fast_mode() {
     const char* v = std::getenv("STRATA_HC_Q8_FAST");
@@ -4752,34 +4659,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
     // its launch + weight prefetch with our DSM cluster sync & Q8_1 store.
     pdl_trigger();
     if constexpr (CLUSTER_Q8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        gr_cl_arrive();
-        gr_cl_wait();
-        const unsigned rank = gr_cl_rank();
-        float xi = 0.0f;
-        if (rank == 0u && warp < T) {
-            const unsigned sr = (unsigned) (lane >> 3);
-            const int dd = lane & 7;
-            const float* pm = (sr == 0u) ? &sw.mix[warp][0] : gr_cl_map(&sw.mix[warp][0], sr);
-            xi = pm[dd];
-        }
-        gr_cl_arrive();
-        gr_cl_wait();
-        if (rank == 0u && warp < T) {
-            float amax = fabsf(xi), sum = xi;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            const float d = q8_1_finite(q81_div(amax, 127.0f));
-            const int8_t q = q8_1_quant(xi, d, amax);
-            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + (d0 / 32);
-            y->qs[lane] = q;
-            if (lane == 0) y->ds = q8_1_ds(d, sum);
-        }
-#else
         __trap();   // guarded on host by binaryVersion >= 90 && ptxVersion >= 90
-#endif
     } else {
         if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
     }
@@ -5285,48 +5165,7 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
 
     // 4. Q8_1 epilogue: 8-CTA DSM cluster (zero atomics, zero __threadfence, zero DRAM readback).
     if constexpr (CLUSTER_Q8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        gr_cl_arrive();
-        gr_cl_wait();
-        const unsigned rank = gr_cl_rank();
-        float xi0 = 0.0f, xi1 = 0.0f;
-        if (rank == 0u) {
-            const unsigned sr = (unsigned) (lane >> 2);
-            const int dd = lane & 3;
-            if (warp < T) {
-                const float* pm = (sr == 0u) ? &s_mix[warp][0] : gr_cl_map(&s_mix[warp][0], sr);
-                xi0 = pm[dd];
-            }
-            if constexpr (T > 4) {
-                if (warp + 4 < T) {
-                    const float* pm = (sr == 0u) ? &s_mix[warp + 4][0] : gr_cl_map(&s_mix[warp + 4][0], sr);
-                    xi1 = pm[dd];
-                }
-            }
-        }
-        gr_cl_arrive();
-        gr_cl_wait();
-        if (rank == 0u) {
-            auto quant_store = [&](int tok_i, float xi) {
-                float amax = fabsf(xi), sum = xi;
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-                const float d = q8_1_finite(q81_div(amax, 127.0f));
-                const int8_t q = q8_1_quant(xi, d, amax);
-                GrQ81* y = reinterpret_cast<GrQ81*>(m.a[tok_i].q8_mixed) + (d0 / 32);
-                y->qs[lane] = q;
-                if (lane == 0) y->ds = q8_1_ds(d, sum);
-            };
-            if (warp < T) quant_store(warp, xi0);
-            if constexpr (T > 4) {
-                if (warp + 4 < T) quant_store(warp + 4, xi1);
-            }
-        }
-#else
         __trap();
-#endif
     } else {
         if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n_4w<8>(m, d0);
     }
@@ -5836,24 +5675,14 @@ int g_gr_fast = -1;
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
-// read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
-// card (RTX 50 / RTX PRO Blackwell: sm120_series.hpp, STRATA_SM120_PERF=0 turns the set off) with more than 13 GiB of memory, discrete;
-// measured on the RTX PRO 5000 72 GB with every expert resident: code decode 245.1 -> 248.1 tok/s (+1.2%, identical tokens), a story prompt
-// +6.4% (tokens changed, not a claim), held-out document prompt +4.3%, with STRATA_PROMPT_ATTN_IMMA=1 +1.5% decode / +1.6-1.8% prompt together,
-// 5 pairs.  NOT a default elsewhere: it measured -3.0% / -5.9% on 2x RTX A4000 (sm_86) and +1.0% / -3.4% on an RTX 3060 (sm_86), and a 12 GB
-// sm_120 card (RTX 5070: streams most experts, the read is a small share of its window) is unmeasured.  STRATA_GR_V3=0 / 1 forces it off / on
-// on any card; never in a HIP build (gfx12 reports compute capability 12.0 too).  Decided per card, first asked in fused_gr_check (before any
-// graph capture).
-static bool gr_v3_default_on(int dev) {
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    if (dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+// read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  It measured +1.2% code decode on an RTX PRO
+// 5000 (Blackwell, every expert resident) and -3.0% / -5.9% on 2x RTX A4000 (sm_86), +1.0% / -3.4% on an RTX 3060 (sm_86): it was never
+// a default on the cards this engine builds for.  STRATA_GR_V3=0 / 1 forces it off / on; never in a HIP build (gfx12 reports compute
+// capability 12.0 too).  Decided per card, first asked in fused_gr_check (before any graph capture).
+static bool gr_v3_default_on(int /*dev*/) {
+    // The 12.0-card default went with the Blackwell removal.  On this sm_86-only engine it is off by
+    // default and STRATA_GR_V3=1 still turns it on.
+    return false;
 }
 
 
@@ -5861,22 +5690,12 @@ static bool gr_v3_default_on(int dev) {
 // Bits 0-1 gr_down (1 = the staging's loads of every token in flight together, 2 = weight prefetch), bits 2-3 gr_up (1 = partial sums and
 // per-row inputs loaded before use, 2 = weight prefetch), bits 4-5 gr_down rows a warp 2 / 4 (T <= 4).  Measured on the RTX PRO 5000 (cold
 // weights, 16 sets, read = down + up): 5 (= down 1, up 1) is 4-8% faster at T 1-8 (T4 26.45 -> 24.90 us); weight prefetch and 2 / 4 rows a
-// warp are slower (2 = +17% at T4) and stay off.  Default: 5 on a compute capability 12.0 card, 0 elsewhere (unmeasured there);
-// STRATA_GR_V3_PF=0 restores the plain kernels, any value forces that mask.
+// warp are slower (2 = +17% at T4) and stay off.  Default: 0 (the 5-on-a-12.0-card default went with the Blackwell removal; the mask was
+// unmeasured everywhere else); STRATA_GR_V3_PF=0 restores the plain kernels, any value forces that mask.
 static int v3_pf_mask() {
     static const int env = [] { const char* e = std::getenv("STRATA_GR_V3_PF"); return e != nullptr ? std::atoi(e) : -1; }();
     if (env >= 0) return env;
-    static int per_dev[64];   // 0 unknown, else mask + 1
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
-        int ma = 0, mi = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? strata::gr_v3_pf_default(ma, mi) : 0);
-    }
-    return per_dev[dev] - 1;
+    return 0;
 }
 static int g_v3_pf_force = -1;   // fused_gr_v3_pf (tests, benchmarks): the mask for every read; -1 = STRATA_GR_V3_PF
 // A kernel's dynamic shared memory opt-in (and its carveout) belongs to the DEVICE it is set on, not to the process: a layer split or a tensor-parallel run launches the
@@ -7695,8 +7514,7 @@ static int hc_wide_fused_mode() {
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                         !strata::qwen_defaults_026() &&
-                        ((strata::is_sm120(ma, mi) && strata::nv8211_device(dev)) ||
-                         (ma == 8 && (mi == 6 || mi == 9)));
+                        (ma == 8 && (mi == 6 || mi == 9));
         if (!ok) (void) cudaGetLastError();
         dev_ok[dev] = ok ? 1 : -1;
     }
@@ -8844,34 +8662,7 @@ __global__ void __launch_bounds__(2 * THREADS) gr_up_q8_tc_q4_fast_kernel_shared
     // its launch + weight prefetch with our DSM cluster sync & Q8_1 store.
     pdl_trigger();
     if constexpr (CLUSTER_Q8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        gr_cl_arrive();
-        gr_cl_wait();
-        const unsigned rank = gr_cl_rank();
-        float xi = 0.0f;
-        if (rank == z && warp < T) {
-            const unsigned sr = (unsigned) (lane >> 3);
-            const int dd = lane & 7;
-            const float* pm = (sr == rank) ? &sw.mix[z][warp][0] : gr_cl_map(&sw.mix[z][warp][0], sr);
-            xi = pm[dd];
-        }
-        gr_cl_arrive();
-        gr_cl_wait();
-        if (rank == z && warp < T) {
-            float amax = fabsf(xi), sum = xi;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            const float d = q8_1_finite(q81_div(amax, 127.0f));
-            const int8_t q = q8_1_quant(xi, d, amax);
-            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + (d0 / 32);
-            y->qs[lane] = q;
-            if (lane == 0) y->ds = q8_1_ds(d, sum);
-        }
-#else
         __trap();   // guarded on host by binaryVersion >= 90 && ptxVersion >= 90
-#endif
     } else {
         if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
     }

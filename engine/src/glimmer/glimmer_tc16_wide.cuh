@@ -734,11 +734,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int hf = 0; hf < 2; ++hf) {
             const int b_act = hf * 8 + b;
             constexpr int HOIST_N = (RM > 1) ? NTILES : 1;
@@ -1140,11 +1136,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int hf = 0; hf < 2; ++hf) {
             const int b_act = hf * 8 + b;
             constexpr int HOIST_N = (RM > 1) ? NTILES : 1;
@@ -2618,11 +2610,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq1s_wide(
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int hf = 0; hf < 2; ++hf) {
             const int b_act = hf * 8 + b;
             constexpr int HOIST_N = (RM > 1) ? NTILES : 1;

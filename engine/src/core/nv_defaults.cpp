@@ -9,7 +9,6 @@
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
-#include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
 #include <cstdio>
@@ -22,16 +21,11 @@ bool off(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '0';
 }
-
-constexpr bool is_hip_build() {
-    return false;
-}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int cc = strata::cc_of(major, minor);
     if (vram_bytes == 0) return false;
-    if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
     if (cc == 86) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
 }
@@ -109,68 +103,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #else  // not STRATA_RTX30_CUDA: the base text
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
 #endif  // STRATA_RTX30_CUDA
-    } else if (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) {
-        // RTX 50 / PRO Blackwell (sm_120): strict separation between BW_BIG (>= 160 SMs: 5090 / PRO 6000)
-        // and BW_SMALL (< 160 SMs: 5080 / 5070 Ti / 5070 / 5060 Ti / PRO 5000).
-        if (off("STRATA_SM120_PERF") || defaults026) return t;
-        const bool bw_big = (ac == NvArchClass::BwBig);
-        t = {
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_Q80_ROWS1", "1"},
-            {"STRATA_EXP_MODE", "8"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_DEQUANT_SIDE", "1"},
-            {"STRATA_QFUSE", "1"},
-            {"STRATA_LFUSE", "1"},
-            {"STRATA_PLE_COMPACT", "1"},
-            {"STRATA_PLE_COPY_STREAM", "1"},
-            {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
-            {"STRATA_KQP_CUDA", "1"},
-            {"STRATA_KQP_CUDA_FAST", "1"},
-            {"STRATA_HC_BF16TC", "1"},
-            {"STRATA_K256_CPASYNC", "1"},
-            {"STRATA_PF_GEMM_W8A8", "1"},
-            {"STRATA_PA_I8_TR", "1"},
-            {"STRATA_DQ_FAST", "1"},
-            {"STRATA_NV8211", "1"},
-        };
-        if (bw_big && main_vram_bytes > kAdaptFetchMaxVramBytes) {
-            // BW_BIG (RTX 5090 / RTX PRO 6000, >= 160 SMs, > 16 GiB): Golden-36-verified MXFP8 prefill + fused combine-write + PDL.
-            t.push_back({"STRATA_PF_MXFP8", "1"});
-            t.push_back({"STRATA_PF_MXFP8_MOE", "1"});
-            t.push_back({"STRATA_PF_MXFP8_IQD", "1"});
-            t.push_back({"STRATA_PF_R16", "1"});
-            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
-            t.push_back({"STRATA_PF_MXFP8_HCDOWN", "1"});
-            t.push_back({"STRATA_PF_DM16", "1"});
-            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
-            t.push_back({"STRATA_DF_PDL", "1"});
-        }
-#ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled()) {
-            t.push_back({"STRATA_Q4_D_PDL", "1"});
-            t.push_back({"STRATA_SMALL_UNR", "3"});
-            if (main_vram_bytes > kAdaptFetchMaxVramBytes || nv8211_main_card_flag() != 0) {
-                t.push_back({"STRATA_GRAPH_PRIO", "1"});
-                t.push_back({"STRATA_LFUSE_PAIR", "0"});
-                t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
-                t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
-                t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
-            }
-        }
-#endif
-        if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor)) {
-            t.push_back({"STRATA_DF_PLE", "1"});
-        }
-        // High-VRAM Blackwell (PRO 6000 / 5090 / PRO 5000 >= 22 GiB): enable exact 2-stage bit-plane LM head.
-        // BW_SMALL <= 16 GiB (5080 / 5070 Ti / 5070 / 5060 Ti) keeps that 286 MiB for hot routed experts.
-        if (main_vram_bytes >= kVheadMinVramBytes) {
-            t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        }
-        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-        else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
     return t;
 }
@@ -188,11 +120,8 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     adapt_fetch_default_flag() = fetch_set;
     if (!set.empty()) {
         const char* arch_label = nv_arch_class_name(ac);
-        const char* perf_env   = ac == NvArchClass::Ampere ? "STRATA_SM86_PERF" : "STRATA_SM120_PERF";
-        const bool has_026     = ac != NvArchClass::Ampere;
-        std::fprintf(stderr, "strata: %s: %zu speed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
+        std::fprintf(stderr, "strata: %s: %zu speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you set is kept%s): ",
                      arch_label, set.size(),
-                     perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
@@ -219,7 +148,7 @@ std::vector<std::pair<std::string, std::string>> nv_kq_default_env(int min_major
 bool nv_kq_fused_here(int major, int minor, int sms) {
     namespace ft = strata::prefill::fused_tile;
     if (ft::pf_env(std::getenv("STRATA_PF_FUSED")) == 0) return false;
-    const ft::Card c{strata::sm120_default(major, minor), strata::is_sm121(major, minor), sms, ft::s86_class(major, minor, off("STRATA_PF_FUSED_SM86"))};
+    const ft::Card c{false, false, sms, ft::s86_class(major, minor, off("STRATA_PF_FUSED_SM86"))};   // s120 / s121: the Blackwell and GB10 classes are gone; sm_86 drives the rule
     return ft::kq_takes(ft::pf_env(std::getenv("STRATA_PF_FUSED_KQ")), c, ft::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40")));
 }
 

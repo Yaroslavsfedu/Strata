@@ -200,14 +200,7 @@ static __device__ __noinline__ void mma_16816_shfl(float& c0, float& c1, float& 
 }
 // Volta sm_70 native HMMA.884: each quad-pair computes 8x8x4 (4 quad-pairs per warp = 1024 FMAs/inst = full 16x16x4 tile).
 __device__ __forceinline__ void mma_884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-                 "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
-                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-#else
     (void)d; (void)a0; (void)a1; (void)b0; (void)b1;
-#endif
 }
 // Convert Volta HMMA.884 16x16 quad-pair accumulator d[8] (qp = (lane>>2)&3: qp_m=qp>>1, qp_n=qp&1) to standard fv8 layout ONCE after the K-loop.
 __device__ __forceinline__ void sm70_d8_to_fv8(const float (&d)[8], float (&out)[8]) {

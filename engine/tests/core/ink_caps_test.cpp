@@ -12,46 +12,43 @@ int failed = 0;
 
 struct Cc { int major, minor; };
 
-// what ink_has_int8_tc / ink_has_wmma_f16 / sm120::available do for the card `cc`, with a counter of how often the card is asked
+// what ink_has_int8_tc / ink_has_wmma_f16 do for the card `cc`, with a counter of how often the card is asked
 struct Probe {
-    PerDeviceFlag int8, wmma, fp4;
+    PerDeviceFlag int8, wmma;
     int asked = 0;
     bool has_int8(int dev, Cc cc) { return int8.get(dev, [&] { ++asked; return ink_cap_int8_tc(cc.major); }); }
     bool has_wmma(int dev, Cc cc) { return wmma.get(dev, [&] { ++asked; return ink_cap_wmma_f16(cc.major); }); }
-    bool has_fp4(int dev, Cc cc) { return fp4.get(dev, [&] { ++asked; return ink_cap_sm120(cc.major, cc.minor); }); }
 };
 
-// the old behaviour: one answer for the whole process
+// the old behaviour: one answer for the whole process (#6808 fixed it)
 struct OldProbe {
     int cached = -1;
-    bool has_fp4(Cc cc) { if (cached < 0) cached = ink_cap_sm120(cc.major, cc.minor) ? 1 : 0; return cached != 0; }
+    bool has_int8(Cc cc) { if (cached < 0) cached = ink_cap_int8_tc(cc.major) ? 1 : 0; return cached != 0; }
 };
 }  // namespace
 
 int main() {
-    const Cc sm120{12, 0}, sm86{8, 6}, sm60{6, 0}, sm70{7, 0}, sm75{7, 5};
+    const Cc sm86{8, 6}, sm60{6, 0}, sm70{7, 0}, sm75{7, 5};
 
     // rules
     CHECK(ink_cap_int8_tc(8) && ink_cap_int8_tc(12) && !ink_cap_int8_tc(7) && !ink_cap_int8_tc(6));
     CHECK(ink_cap_wmma_f16(7) && !ink_cap_wmma_f16(6) && !ink_cap_wmma_f16(8));
-    CHECK(ink_cap_sm120(12, 0) && ink_cap_sm120(12, 1) && !ink_cap_sm120(12, 2) && !ink_cap_sm120(8, 6));
 
-    // #6808: sm_120 first, sm_86 second
-    {
-        Probe p;
-        CHECK(p.has_fp4(0, sm120));
-        CHECK(!p.has_fp4(1, sm86));          // the old cache said true here: the sm_86 stage ran the sm_120 FP4 kernels
-        CHECK(p.has_fp4(0, sm120));          // stage 0 keeps its answer
-        CHECK(p.has_int8(0, sm120) && p.has_int8(1, sm86));
-        OldProbe o;
-        const bool first = o.has_fp4(sm120), second = o.has_fp4(sm86);
-        CHECK(first && second);              // documents the bug: the second card got the first card's answer
-    }
-    // #6796: sm_86 first, sm_60 second (and the other order)
+    // #6808: sm_86 first, sm_60 second; the second card must not inherit the first card's INT8 answer
     {
         Probe p;
         CHECK(p.has_int8(0, sm86));
-        CHECK(!p.has_int8(1, sm60));         // the old cache said true: the P100 got the INT8 tensor-core kernels
+        CHECK(!p.has_int8(1, sm60));         // the old cache said true here: the P100 stage ran the INT8 tensor-core kernels
+        CHECK(p.has_int8(0, sm86));          // stage 0 keeps its answer
+        OldProbe o;
+        const bool first = o.has_int8(sm86), second = o.has_int8(sm60);
+        CHECK(first && second);              // documents the bug: the second card got the first card's answer
+    }
+    // #6796: sm_60 first, sm_86 second (and the other order)
+    {
+        Probe p;
+        CHECK(p.has_int8(0, sm86));
+        CHECK(!p.has_int8(1, sm60));
         CHECK(!p.has_wmma(0, sm86) && !p.has_wmma(1, sm60));
         Probe q;
         CHECK(!q.has_int8(0, sm60));

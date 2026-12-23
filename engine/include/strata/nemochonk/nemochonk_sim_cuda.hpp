@@ -75,17 +75,11 @@ namespace strata::nemochonk::gpu {
 
 // Programmatic Dependent Launch: trigger dependent secondary grid (Hopper sm_90+)
 STRATA_GPU_D void pdl_trigger_dependents() noexcept {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && !defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU)
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Programmatic Dependent Launch: wait for primary grid writes (Hopper sm_90+)
 // Callers MUST place this *after* initial weight pointer / register prefetch!
 STRATA_GPU_D void pdl_wait_primary() noexcept {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && !defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 
 // Signed int8x4 dot product: c + sum_{i=0..3} int8(a_i) * int8(b_i)

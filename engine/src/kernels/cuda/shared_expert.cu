@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (STRATA_EMULATE_CC)
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -32,7 +33,6 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
@@ -628,7 +628,7 @@ static int mode() {
             (void) cudaGetLastError();
             c = -1;
         } else {
-            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ? 2 : 1;   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); sm_121 Spark opt-in only
+            c = 1;   // the desktop sm_120 default-on (2) went with the Blackwell removal; sm_86 keeps the opt-in 1
         }
         cap[dev].store(c, std::memory_order_release);
     }

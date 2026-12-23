@@ -4,13 +4,13 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
-#include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/ar_router_exact.hpp"
 #include "strata/core/emulate.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/core/sm86_series.hpp"
+#include "strata/core/defaults_026.hpp"   // qwen_defaults_026
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -921,11 +921,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
 }
 
 #if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-#define STRATA_GDN_PDL_RESTRICT
-#else
 #define STRATA_GDN_PDL_RESTRICT __restrict__
-#endif
 
 // Blackwell sm_120 1-warp BV=8 GDN recurrence (sglang#55370): GS_COLS = 8, RG = 4 -> 32 threads (1 warp/CTA),
 // grid (h_v, S/8) = 512 CTAs across 170 SMs (vs 32 or 128), 0 __syncthreads() in the token loop, 1024 B SMEM,
@@ -2016,21 +2012,12 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     return true;
 }
 
-// BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+// STRATA_SMALL_UNR bit 1: see gdn_ab_body.  The BW-dense default that turned this on for a 12.0 card went
+// with the Blackwell removal; on this sm_86-only engine the default is off and the variable wins.
 static int gdn_ab_fast() {
-    static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
     if (e != nullptr) return (std::atoi(e) >> 1) & 1;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
-        int ma = 0, mi = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? ((strata::small_unr_default(ma, mi) >> 1) & 1) : 0);
-    }
-    return per_dev[dev] - 1;
+    return 0;
 }
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
@@ -2161,7 +2148,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    (strata::sm120_default(maj, mnr) || (strata::cc_of(maj, mnr) == 86 && strata::sm86_series())) && strata::nv8211_device(dev)) {
+                    (strata::cc_of(maj, mnr) == 86 && strata::sm86_series()) && strata::nv8211_device(dev)) {
                     return 16;
                 }
                 (void) cudaGetLastError();
@@ -2222,17 +2209,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                            strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_GDN_PIPE", true)) {
                     resolved = 14;
 #endif  // STRATA_RTX30_CUDA
-                } else if constexpr (kVerifyMaxT >= 16) {
-                    if (!strata::qwen_defaults_026() && strata::sm120_series() &&
-                        fa.binaryVersion >= 90 && fa.ptxVersion >= 90) {
-                        int maj = 0, mnr = 0;
-                        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-                            if (strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) resolved = 1;
-                        } else {
-                            (void) cudaGetLastError();
-                        }
-                    }
                 }
                 if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
                 c = resolved + 1;
@@ -2313,17 +2289,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                            strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_GDN_BV8", false)) {
                     resolved = 2;
 #endif  // STRATA_RTX30_CUDA
-                } else if constexpr (kVerifyMaxT >= 16) {
-                    if (!strata::qwen_defaults_026() && strata::sm120_series() &&
-                        fa.binaryVersion >= 90 && fa.ptxVersion >= 90) {
-                        int maj = 0, mnr = 0;
-                        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-                            if (strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) resolved = 2;
-                        } else {
-                            (void) cudaGetLastError();
-                        }
-                    }
                 }
                 c = resolved + 1;
                 cache[dev].store(c, std::memory_order_relaxed);
@@ -4403,11 +4368,7 @@ constexpr int kMtpPickBlocks = 32;
 constexpr int kMtpPickThreads = 256;
 constexpr int kMtpPickCtas = 8;
 constexpr int kMtpPickClusterThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define STRATA_MTP_PICK_CLUSTER 1
-#else
 #define STRATA_MTP_PICK_CLUSTER 0
-#endif
 
 struct MtpPickScratch {
     unsigned counter;
@@ -5021,11 +4982,7 @@ __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks)
         const unsigned long long off = (unsigned long long) (c - s.first_chunk[r]) * kL2PfChunk;
         const unsigned long long len = (s.bytes[r] - off) < kL2PfChunk ? (s.bytes[r] - off) : kL2PfChunk;
         const unsigned long long a = s.ptr[r] + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"((unsigned) len) : "memory");
-#else
         for (unsigned long long o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
-#endif
     }
 }
 }  // namespace
@@ -5156,7 +5113,7 @@ bool pdl_supported() {
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                              cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        const bool env_on = env_mode == 1 || (env_mode < 0 && on_attr && strata::sm12x_default(major, minor, strata::kGb10DfPdl));
+        const bool env_on = env_mode == 1;   // the PDL default belonged to sm_120 / GB10; it went with the Blackwell removal, STRATA_DF_PDL=1 still opts in
         const bool on = env_on && on_attr &&
                         strata::cc_major_of(major) >= 9 &&
                         cudaFuncGetAttributes(&fa, gpu_stamp_kernel<true>) == cudaSuccess && fa.ptxVersion >= 90 &&

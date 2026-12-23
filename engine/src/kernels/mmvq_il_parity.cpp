@@ -25,7 +25,6 @@
 // produced it). The bench cycles through enough copies of the weights to miss the L2 cache, as a layer's call does.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>

@@ -1,5 +1,6 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (STRATA_EMULATE_CC)
 #include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -8,7 +9,6 @@
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "s26_tsum.cuh"
 
@@ -28,13 +28,8 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = kDf2Hd;
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-inline constexpr bool kDf2PdlPrefetch = true;
-#define DF2_PDL_RESTRICT
-#else
 inline constexpr bool kDf2PdlPrefetch = false;
 #define DF2_PDL_RESTRICT __restrict__
-#endif
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
 
@@ -2573,41 +2568,6 @@ bool df2_attn_tc_env_ok() {
     return ok;
 }
 
-bool df2_dev_is_sm120(int dev) {
-    if (strata::qwen_defaults_026() || !strata::sm120_series()) return false;
-    static strata::core::PerDeviceFlag<> sm120_dev;
-    return sm120_dev.get(dev, [](int d) {
-        int maj = 0, mnr = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
-    });
-}
-
-bool df2_dev_is_sm120_hw(int dev) {
-    static strata::core::PerDeviceFlag<> sm120_hw;
-    return sm120_hw.get(dev, [](int d) {
-        int maj = 0, mnr = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return strata::is_sm120(maj, mnr);   // strictly sm_120 (RTX 50 / PRO Blackwell); excludes sm_86, sm_89, sm_121
-    });
-}
-
-bool df2_sm120_gemm_opt_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DF2_SM120_GEMM");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
-}
-
 bool df2_attn_split_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_ATTN_SPLIT");
@@ -2814,25 +2774,9 @@ void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
 void df2_gemm_variant(int v) { g_gemm_variant = v; }
 void df2_attention_variant(int v) { g_attn_variant = v; }
 
-// The Q4_0 variant by matrix size (rows = all the launch's output rows).  Default 17 (two warps a block, two rows a warp, unroll 2) on non-sm_120 CUDA.
-// On sm_120 (RTX 50 / RTX PRO Blackwell, gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026, strictly excluding sm_121 GB10): 31 (1w x 1r, unroll 1)
-// <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r) (measured bitwise winners across all 16 Qwen4 & Flash-Next shapes on sm_120).  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
-// (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
-// warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
+// The Q4_0 variant by matrix size (rows = all the launch's output rows).  17 (two warps a block, two rows a warp,
+// unroll 2) is the measured bitwise winner on Ampere; the sm_120 variant table went with the Blackwell removal.
 static int df2_q4_auto(int rows, int n_in) {
-    int dev = 0;
-    if (df2_current_dev(dev)) {
-        if (df2_sm120_gemm_opt_on() && df2_dev_is_sm120_hw(dev)) {
-            // Opt-in STRATA_DF2_SM120_GEMM=1 (0-ULP bitwise identical to v17, STACK:0 LOCAL:0 on sm_120):
-            // <=3072: v31 (down 2048: 10.2 vs 12.3 us), <=6144: v40, >6144: v41 (gate+up 12288: 12.2 vs 14.2/14.3 us).
-            return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 41;
-        }
-        if (df2_dev_is_sm120(dev)) {
-            // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
-            // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
-            return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
-        }
-    }
     (void) rows;
     (void) n_in;
     return 17;
@@ -2841,24 +2785,8 @@ static int df2_q4_auto(int rows, int n_in) {
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows, n_in)   // n_in: the calling df2_gemm's input width
 #endif
 
-// The Q8_0 variant by matrix size (rows = all the launch's output rows).  On sm_120 (RTX 50 / RTX PRO Blackwell,
-// gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026, strictly excluding sm_121 GB10): eliminate the rows >= 15000
-// cliff that dropped Qwen4 gate+up (12288 rows) into legacy gemm8_kernel<4>, and use 1w x 1r (v24/v26) across all
-// shapes (0 spill on sm_120, bitwise identical).
+// The Q8_0 variant by matrix size (rows = all the launch's output rows).  The sm_120 variant table went with the Blackwell removal.
 static int df2_q8_auto(int rows) {
-    int dev = 0;
-    if (df2_current_dev(dev)) {
-        if (df2_sm120_gemm_opt_on() && df2_dev_is_sm120_hw(dev)) {
-            // Opt-in STRATA_DF2_SM120_GEMM=1 (0-ULP bitwise identical to v1, STACK:0 LOCAL:0 on sm_120):
-            // <=3072: v24 (down/qkv/o/akp/sel), >3072: v15 (gate+up 12288: 18.8 vs 21.6/20.4 us).
-            return rows <= 3072 ? 24 : 15;
-        }
-        if (df2_dev_is_sm120(dev)) {
-            // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
-            // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
-            return rows <= 3072 ? 24 : 26;
-        }
-    }
     return rows <= 1024  ? 20
          : rows <= 3072  ? 13
          : rows >= 15000 ? 10

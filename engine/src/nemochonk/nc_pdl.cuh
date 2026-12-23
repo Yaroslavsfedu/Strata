@@ -19,14 +19,8 @@ namespace ncpdl {
 inline int g_on = 0;  // set once at load by the engine (sm >= 90 && NCX_PDL != 0)
 
 __device__ __forceinline__ void wait() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 __device__ __forceinline__ void trigger() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 template <typename... KArgs, typename... Args>

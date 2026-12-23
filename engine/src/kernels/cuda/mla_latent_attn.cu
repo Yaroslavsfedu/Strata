@@ -57,9 +57,6 @@ struct DevArgs {
 
 // ---------------------------------------------------------------------------------------------------------------- shared device helpers
 __device__ __forceinline__ void pdl_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 
 __device__ __forceinline__ int n_kv_of(const DevArgs& a, int t) {

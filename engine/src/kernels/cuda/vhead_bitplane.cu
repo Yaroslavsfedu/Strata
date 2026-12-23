@@ -21,14 +21,12 @@
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
 #include "strata/kernels/vhead_bitplane.hpp"
-#include "strata/core/bw_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/emulate.hpp"
-#include "strata/cuda/blackwell_sm120_common.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -83,6 +81,13 @@ struct Q81Block {
 static_assert(sizeof(Q81Block) == 36);
 
 #define STRATA_VHEAD_SM80 1
+
+// Bit-exact IEEE-754 int32 -> float for |x| <= 2^22 (the worst-case K=256 int8 MMA sum is 4,129,024 <
+// 4,194,304): the 0x4B400000 bias trick, 0 ULP error and no I2F pipe.  Local since the Blackwell header
+// that hosted it went away (glimmer keeps its own copy of the same trick).
+__device__ __forceinline__ float i32_to_f32_fast(int32_t x) {
+    return __int_as_float(x + 0x4B400000) - 12582912.0f;
+}
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
@@ -598,10 +603,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 
                 const int t0 = nt * 8 + 2 * tig;
                 const int t1 = t0 + 1;
-                const float f0 = strata::blackwell_sm120::i32_to_f32_fast_0x4B400000(d[0]);
-                const float f1 = strata::blackwell_sm120::i32_to_f32_fast_0x4B400000(d[1]);
-                const float f2 = strata::blackwell_sm120::i32_to_f32_fast_0x4B400000(d[2]);
-                const float f3 = strata::blackwell_sm120::i32_to_f32_fast_0x4B400000(d[3]);
+                const float f0 = i32_to_f32_fast(d[0]);
+                const float f1 = i32_to_f32_fast(d[1]);
+                const float f2 = i32_to_f32_fast(d[2]);
+                const float f3 = i32_to_f32_fast(d[3]);
                 if constexpr (IS_Q6K) {
                     acc[nt][0] = fmaf(dw0 * s_dx[t0 * 8 + b], f0, acc[nt][0]);
                     acc[nt][1] = fmaf(dw0 * s_dx[t1 * 8 + b], f1, acc[nt][1]);
@@ -946,12 +951,6 @@ bool vhead_bitplane_enabled() {
     if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", true) &&
         vhead_bitplane_supported()) {
         return true;
-    }
-    // Auto-enable under STRATA_BW_Q4=1 (when not disabled by STRATA_BW_Q4_BITPLANE=0) on >=28 GiB Blackwell cards.
-    if (strata::core::bw_q4_active() && strata::core::bw_q4_sub_enabled("STRATA_BW_Q4_BITPLANE", true) &&
-        vhead_bitplane_supported()) {
-        const auto prof = strata::core::bw_q4_current_profile();
-        return prof.vram_bytes >= 28ULL * strata::core::kBwGiB;
     }
 #ifdef STRATA_RTX30_CUDA
     // Auto-enable at head load under STRATA_RTX30_Q4=1 / _EXACT=1 on >=28 GiB sm_86 cards (RTX A6000 48 GB);

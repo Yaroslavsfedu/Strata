@@ -204,11 +204,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 /// threads that have not exited) and CTA 0 waits, reads its own slots, and writes the token.
 constexpr int kAmCtas = 8;      // CTAs per token (the portable cluster size)
 constexpr int kAmThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define STRATA_AM_CLUSTER 1
-#else
 #define STRATA_AM_CLUSTER 0     // older targets: a trap, never launched (sample_greedy_cluster checks)
-#endif
 #if STRATA_AM_CLUSTER
 __device__ __forceinline__ void am_take(float s, int v, float& bv, int& best) {
     if (s > bv) { bv = s; best = v; }
@@ -1810,11 +1806,7 @@ constexpr int kMtpCondPickBlocks = 32;
 constexpr int kMtpCondPickThreads = 256;
 constexpr int kMtpCondPickCtas = 8;
 constexpr int kMtpCondPickClusterThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define STRATA_MTP_COND_PICK_CLUSTER 1
-#else
 #define STRATA_MTP_COND_PICK_CLUSTER 0
-#endif
 
 struct MtpCondPickScratch {
     unsigned counter;

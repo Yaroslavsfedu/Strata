@@ -175,24 +175,8 @@ __device__ __forceinline__ void mma_mxf8f6f4_m16n8k64_e4m3_e2m1(
     float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4],
     const Mxf4BlockScaleDesc& desc
 ) noexcept {
-#if __CUDA_ARCH__ >= 1200 && defined(NEMOCHONK_ENABLE_PTX_MXF4)
-#error "NEMOCHONK_ENABLE_PTX_MXF4: this asm is WRONG and has never been compiled or run. Dense kind::mxf8f6f4 is m16n8k32 (PTX ISA), not m16n8k64 (k64 belongs to kind::mxf4 / mxf4nvf4), and e2m1 operands of mxf8f6f4 sit in 8-bit containers (4 padded bits), not packed two per byte. The working, unit-tested form is nc_mma_mxfp8_m16n8k32 in nc_kernels.cu (e4m3 x e4m3, e2m1 weights converted to e4m3 through a LUT). Rewrite this helper and its callers in nemochonk_tier1_accel.cu against that before enabling the macro (sp-trunk 12-19 review item 3)."
-    const uint32_t bid_a = desc.byte_id_a, tid_a = desc.thread_id_a;
-    const uint32_t bid_b = desc.byte_id_b, tid_b = desc.thread_id_b;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k64.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13}, %14, {%15,%16}, %17, {%18,%19};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b[0]), "r"(b[1]),
-          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-          "r"(desc.scale_a_ue8m0_packed), "r"(bid_a), "r"(tid_a),
-          "r"(desc.scale_b_ue8m0_packed), "r"(bid_b), "r"(tid_b)
-    );
-#else
     (void)a; (void)b; (void)desc;
     d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
-#endif
 }
 
 __device__ __forceinline__ void mma_s8_m16n8k32(

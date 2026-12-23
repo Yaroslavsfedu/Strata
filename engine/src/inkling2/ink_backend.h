@@ -233,8 +233,8 @@ public:
     }
 
     // ---- One multi-user (C2..C64) drafting hook for every RTX 50 card (sm_120 family) ----
-    // The card table (cuda/ink_sm120_cfg.cuh) decides whether a backend offers it and how; every default here is "not offered",
-    // so the serve loop runs its original path on any other backend and on every card with the switches off.
+    // The card table that decided whether a backend offers these went with the Blackwell removal; every default here is "not offered",
+    // so the serve loop runs its original path on every backend and on every card.
     // supports_batched_dspark(): true only when dspark_spec_step_batched_greedy() may be called.
     virtual bool supports_batched_dspark() const noexcept { return false; }
     // batched_dspark_prefill_first(): true when all queued prompts should be read before batched decode starts (small-VRAM cards).

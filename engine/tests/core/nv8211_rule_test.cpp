@@ -1,53 +1,52 @@
-// Host test of the #8211 card rule (strata/core/nv8211.hpp): opt-in on every card, the SKU table of compute capability 12.0, the switches.
+// Host test of the #8211 card rule (strata/core/nv8211.hpp): opt-in on every card, and the switches.
+// The rule is a pure function of (hip, the STRATA_NV8211 text, the architecture switch text); the card's
+// compute capability only decides which architecture switch nv8211_arch_env reads (8.6 / 8.9 have one, the
+// rest - including the removed Blackwell ranks - answer nullptr).
 #include "strata/core/nv8211.hpp"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 
-using strata::Sm120Sku;
+using strata::nv8211_arch_env;
+using strata::nv8211_env_tri;
 using strata::nv8211_rule;
-using strata::sm120_sku;
 
 int main() {
-    const double GiB = 1073741824.0;
-    // SKU classes
-    assert(sm120_sku(12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", 188, 95.6 * GiB, false) == Sm120Sku::MeasuredDesktop);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5090", 170, 31.4 * GiB, false) == Sm120Sku::MeasuredDesktop);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5080", 84, 15.5 * GiB, false) == Sm120Sku::MeasuredDesktop);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5070", 48, 11.9 * GiB, false) == Sm120Sku::Rtx5070Desktop);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5070 Ti", 70, 15.5 * GiB, false) == Sm120Sku::Unmeasured);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5090 Laptop GPU", 82, 23.5 * GiB, false) == Sm120Sku::Unmeasured);
-    assert(sm120_sku(12, 0, "NVIDIA GeForce RTX 5060 Ti", 36, 15.5 * GiB, false) == Sm120Sku::Unmeasured);
-    assert(sm120_sku(8, 6, "NVIDIA GeForce RTX 3090", 82, 23.6 * GiB, false) == Sm120Sku::NotSm120);
+    unsetenv("STRATA_SM86_PERF");
+    unsetenv("STRATA_SM89_PERF");
+    unsetenv("STRATA_NV8211");
 
-    const auto M = Sm120Sku::MeasuredDesktop, F = Sm120Sku::Rtx5070Desktop, U = Sm120Sku::Unmeasured, X = Sm120Sku::NotSm120;
-    // nothing set: the released path on every card
+    // nv8211_env_tri: -1 unset / empty, 0 off ("0"), 1 on (anything else)
+    assert(nv8211_env_tri(nullptr) == -1);
+    assert(nv8211_env_tri("") == -1);
+    assert(nv8211_env_tri("0") == 0);
+    assert(nv8211_env_tri("1") == 1);
+    assert(nv8211_env_tri("2") == 1);
+
+    // nothing set: the released path on every card (the #8211 parts are opt-in)
     for (int cc : {60, 61, 70, 75, 80, 86, 89, 90, 120, 121}) {
-        assert(!nv8211_rule(false, cc, cc == 120 ? M : X, nullptr, nullptr, nullptr, nullptr));
-        assert(!nv8211_rule(false, cc, cc == 120 ? M : X, "", "", "", ""));
+        assert(!nv8211_rule(false, cc, nullptr, nullptr));
+        assert(!nv8211_rule(false, cc, "", ""));
     }
-    // HIP never
-    assert(!nv8211_rule(true, 120, M, "1", "1", "1", "1"));
-    // STRATA_NV8211=1: every card; =0: none
-    for (int cc : {60, 75, 80, 86, 89, 120, 121}) assert(nv8211_rule(false, cc, cc == 120 ? U : X, "1", nullptr, nullptr, nullptr));
-    assert(!nv8211_rule(false, 120, M, "0", "1", "1", "1"));
-    // the architecture switch: =1 on, =0 wins over STRATA_NV8211=1
-    assert(nv8211_rule(false, 86, X, nullptr, "1", nullptr, nullptr));
-    assert(nv8211_rule(false, 89, X, nullptr, "1", nullptr, nullptr));
-    assert(!nv8211_rule(false, 86, X, "1", "0", nullptr, nullptr));
-    assert(!nv8211_rule(false, 75, X, nullptr, nullptr, nullptr, nullptr));
-    // 12.0: STRATA_SM120_PERF=1 takes the measured desktop SKUs only
-    assert(nv8211_rule(false, 120, M, nullptr, "1", nullptr, nullptr));
-    assert(!nv8211_rule(false, 120, F, nullptr, "1", nullptr, nullptr));
-    assert(!nv8211_rule(false, 120, U, nullptr, "1", nullptr, nullptr));
-    assert(nv8211_rule(false, 120, F, nullptr, nullptr, "1", nullptr));
-    assert(!nv8211_rule(false, 120, U, nullptr, nullptr, "1", nullptr));
-    assert(nv8211_rule(false, 120, U, nullptr, nullptr, nullptr, "1"));
-    assert(nv8211_rule(false, 120, F, nullptr, nullptr, nullptr, "1"));
-    assert(!nv8211_rule(false, 120, F, nullptr, "0", "1", nullptr));
+    // a HIP / SYCL / Metal build never takes them
+    assert(!nv8211_rule(true, 86, "1", "1"));
+    // STRATA_NV8211=1: every card, whatever its architecture or SKU
+    for (int cc : {60, 75, 80, 86, 89, 120, 121}) assert(nv8211_rule(false, cc, "1", nullptr));
+    // =0 on either switch turns everything off
+    assert(!nv8211_rule(false, 86, "0", "1"));
+    assert(!nv8211_rule(false, 86, "1", "0"));
+    // the architecture switch alone (STRATA_SM86_PERF / STRATA_SM89_PERF = 1) turns them on when STRATA_NV8211 is unset
+    assert(nv8211_rule(false, 86, nullptr, "1"));
+    assert(nv8211_rule(false, 89, nullptr, "1"));
+    // the rule ignores cc; the card's architecture picks which switch nv8211_arch_env reads
+    assert(nv8211_arch_env(86) == nullptr);    // STRATA_SM86_PERF unset here
+    assert(nv8211_arch_env(89) == nullptr);    // STRATA_SM89_PERF unset here
+    assert(nv8211_arch_env(75) == nullptr);    // no switch of its own
+    assert(nv8211_arch_env(120) == nullptr);   // the Blackwell ranks are gone; no switch
     std::printf("nv8211_rule_test: ok\n");
     return 0;
 }

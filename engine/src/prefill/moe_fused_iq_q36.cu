@@ -23,7 +23,6 @@
 
 #include "strata/core/emulate.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/moe_mmq.hpp"

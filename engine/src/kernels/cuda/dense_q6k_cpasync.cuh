@@ -676,10 +676,10 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
             (void) cudaGetLastError();
             v = -1;
         } else {
-            // Desktop sm_120 (RTX 5090) and Ampere sm_86 (RTX 3090) default ON; Spark sm_121 & other sm_80+ opt-in via STRATA_Q6K_CPASYNC=1.
+            // Ampere sm_86 (RTX 3090) defaults ON; other sm_80+ cards opt in via STRATA_Q6K_CPASYNC=1.
             const int cc = current_cc();
             const bool def_on = !strata::qwen_defaults_026() &&
-                                ((cc == 120 && strata::sm120_series()) || (cc == 86 && strata::sm86_series())) && strata::nv8211_current();
+                                (cc == 86 && strata::sm86_series()) && strata::nv8211_current();
             v = def_on ? 2 : 1;
         }
         ready[dev].store(v, std::memory_order_release);

@@ -1,8 +1,7 @@
-#include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (STRATA_EMULATE_CC)
 #include "strata/core/wide_lfuse_16.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -404,21 +403,12 @@ void mmvf_chk_report() {
     if (cudaMemcpyFromSymbol(h, g_mmvf_chk, sizeof(h)) != cudaSuccess) return;
     std::fprintf(stderr, "strata mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
 }
-// BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+// STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel.  The BW-dense default that turned this on for a
+// 12.0 card went with the Blackwell removal; on this sm_86-only engine the default is off and the variable wins.
 int mmvf_fast_bit() {
-    static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
     if (e != nullptr) return std::atoi(e) & 1;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
-        int ma = 0, mi = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? (strata::small_unr_default(ma, mi) & 1) : 0);
-    }
-    return per_dev[dev] - 1;
+    return 0;
 }
 // AMD-Q STRATA_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
 int mmvf_fast() {
@@ -1148,142 +1138,8 @@ template <int NTILES, int KS>
 __global__ void __launch_bounds__(128) bf16_gemm_tc_dsm_ks_kernel(
     const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
     float* __restrict__ y, int64_t ldy, int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    static_assert(KS == 4 || KS == 8, "KS must be 4 or 8");
-    constexpr int MAX_T = NTILES * 8;
-    const int tid = (int) threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int tig = lane & 3;
-
-    const int tile = (int) blockIdx.x / KS;
-    const int ks_rank = (int) blockIdx.x - tile * KS;
-    const int r_base = tile * 16;
-    const int t_base = (int) blockIdx.y * 32;
-    const int t_rem = min(32, T - t_base);
-    if (t_rem <= 0) return;   // cluster-uniform: all KS ranks share blockIdx.y
-
-    const int chunks = n_in >> 6;   // n_in / 64; caller enforces (chunks % KS) == 0 && chunks >= KS
-    const int chunks_per_rank = chunks / KS;
-    const int k_start = ks_rank * chunks_per_rank * 64;
-    const int k_end = k_start + chunks_per_rank * 64;
-
-    const int r0 = r_base + g;
-    const int r1 = r_base + 8 + g;
-    const bool v0 = r0 < n_out;
-    const bool v1 = r1 < n_out;
-
-    __shared__ union {
-        alignas(16) uint16_t s_x[MAX_T][64];
-        alignas(16) float s_part[16 * MAX_T];
-    } u;
-    __shared__ float s_red[4][16][MAX_T];
-
-    float acc[NTILES][4];
-#pragma unroll
-    for (int nt = 0; nt < NTILES; ++nt) {
-        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
-    }
-
-    const uint16_t* wr0 = w + (size_t) (v0 ? r0 : 0) * (size_t) n_in;
-    const uint16_t* wr1 = w + (size_t) (v1 ? r1 : 0) * (size_t) n_in;
-    const float* x_tile = x + (size_t) t_base * (size_t) ldx;
-
-    for (int k0 = k_start; k0 < k_end; k0 += 64) {
-        const int total_pairs = MAX_T * 32;
-        for (int idx = tid; idx < total_pairs; idx += 128) {
-            const int t_loc = idx >> 5;
-            const int k_pair = (idx & 31) * 2;
-            if (t_loc < t_rem) {
-                const float2 xv = *reinterpret_cast<const float2*>(x_tile + (size_t) t_loc * (size_t) ldx + k0 + k_pair);
-                u.s_x[t_loc][k_pair] = f32_to_bf16_rn_tc(xv.x);
-                u.s_x[t_loc][k_pair + 1] = f32_to_bf16_rn_tc(xv.y);
-            } else {
-                u.s_x[t_loc][k_pair] = 0;
-                u.s_x[t_loc][k_pair + 1] = 0;
-            }
-        }
-        __syncthreads();
-
-        const int ks = k0 + warp * 16;
-        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-        if (v0) {
-            a0 = *reinterpret_cast<const uint32_t*>(wr0 + ks + tig * 2);
-            a2 = *reinterpret_cast<const uint32_t*>(wr0 + ks + 8 + tig * 2);
-        }
-        if (v1) {
-            a1 = *reinterpret_cast<const uint32_t*>(wr1 + ks + tig * 2);
-            a3 = *reinterpret_cast<const uint32_t*>(wr1 + ks + 8 + tig * 2);
-        }
-        const int xoff = warp * 16 + tig * 2;
-#pragma unroll
-        for (int nt = 0; nt < NTILES; ++nt) {
-            const int tn = nt * 8 + g;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u.s_x[tn][xoff]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u.s_x[tn][xoff + 8]);
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int nt = 0; nt < NTILES; ++nt) {
-        const int t0 = nt * 8 + 2 * tig;
-        s_red[warp][g][t0] = acc[nt][0];
-        s_red[warp][g][t0 + 1] = acc[nt][1];
-        s_red[warp][8 + g][t0] = acc[nt][2];
-        s_red[warp][8 + g][t0 + 1] = acc[nt][3];
-    }
-    __syncthreads();
-
-    for (int idx = tid; idx < 16 * MAX_T; idx += 128) {
-        const int t_loc = idx >> 4;
-        const int r_loc = idx & 15;
-        u.s_part[idx] = (s_red[0][r_loc][t_loc] + s_red[1][r_loc][t_loc]) +
-                        (s_red[2][r_loc][t_loc] + s_red[3][r_loc][t_loc]);
-    }
-    __syncthreads();
-
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-
-    if (ks_rank == 0) {
-        for (int idx = tid; idx < 16 * MAX_T; idx += 128) {
-            const int t_loc = idx >> 4;
-            const int r_loc = idx & 15;
-            const int r_glob = r_base + r_loc;
-            if (r_glob < n_out && t_loc < t_rem) {
-                float p[KS];
-                p[0] = u.s_part[idx];
-                const uint32_t local_smem = (uint32_t) __cvta_generic_to_shared(&u.s_part[idx]);
-#pragma unroll
-                for (int peer = 1; peer < KS; ++peer) {
-                    uint32_t rem_smem;
-                    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(rem_smem) : "r"(local_smem), "r"(peer));
-                    asm volatile("ld.shared::cluster.f32 %0, [%1];\n" : "=f"(p[peer]) : "r"(rem_smem));
-                }
-                float total;
-                if constexpr (KS == 8) {
-                    total = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
-                } else {
-                    total = (p[0] + p[1]) + (p[2] + p[3]);
-                }
-                y[(size_t) (t_base + t_loc) * (size_t) ldy + (size_t) r_glob] = total;
-            }
-        }
-    }
-
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-#else
     (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_out; (void) T;
     __trap();
-#endif
 }
 
 static int bf16_tc_dsm_ks_mode() {
@@ -1293,20 +1149,7 @@ static int bf16_tc_dsm_ks_mode() {
         if (n == 4) return 4;
         return 8;
     }
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
-    static std::atomic<int> is_5090[64];
-    int s = is_5090[dev].load(std::memory_order_acquire);
-    if (s == 0) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); Spark sm_121 excluded
-        if (!ok) (void) cudaGetLastError();
-        s = ok ? 1 : -1;
-        is_5090[dev].store(s, std::memory_order_release);
-    }
-    return s > 0 ? 8 : 0;
+    return 0;   // the K8-A DSM-cluster Split-K path was desktop sm_120 (RTX 5090) only; it went with the Blackwell removal
 }
 
 template <int NTILES, int KS>

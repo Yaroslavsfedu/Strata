@@ -20,7 +20,7 @@
 namespace strata::prefill::fused_tile {
 
 struct Card {
-    bool s120 = false;   // compute capability 12.0 (sm120_series.hpp: STRATA_SM120_PERF not 0)
+    bool s120 = false;   // compute capability 12.0: kept for the aggregate, always false on this sm_86-only tree (the 12.0 rules went with the Blackwell removal)
     bool s121 = false;   // GB10 (DGX Spark)
     int sms = 0;
     bool s86 = false;    // the sm_86 rule class, s86_class below: compute capability 8.0, 8.6 or 8.9 (appended last: the aggregate initializers {s120, s121, sms} of the callers and the test stay valid)

@@ -1576,11 +1576,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_fp16_split_s1(
 
     for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
         const int tile_n = min(kTileP, sp_end - p_base);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int sub = 0; sub < 4; ++sub) {
             const int tp = sub * kWarps + warp;
             if (tp < tile_n) {
@@ -3406,11 +3402,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_q4_1_split_s1(
 
     for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
         const int tile_n = min(kTileP, sp_end - p_base);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int sub = 0; sub < 2; ++sub) {
             const int tp = sub * kWarps + warp;
             if (tp < tile_n) {
@@ -3564,11 +3556,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
 
     for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
         const int tile_n = min(kTileP, sp_end - p_base);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int sub = 0; sub < 2; ++sub) {
             const int tp = sub * kWarps + warp;
             if (tp < tile_n) {
@@ -7424,11 +7412,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa16_paged_batched_decode(
 
     for (int p_base = 0; p_base < n_pos; p_base += kTileP) {
         const int tile_n = min(kTileP, n_pos - p_base);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int sub = 0; sub < 2; ++sub) {
             const int tp = sub * kWarps + warp;
             if (tp < tile_n) {

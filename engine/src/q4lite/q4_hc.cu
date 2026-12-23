@@ -280,11 +280,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
     const float eff = epu[static_cast<size_t>(row) * 4 + g];   // the weight loads first
     const uint2 wq = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    (void)bw::pdl_wait_fenced(wq.x ^ wq.y ^ __float_as_uint(eff));
-#else
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
-#endif
     float hnv = 0.0f;
     if (lane == 0) hnv = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
@@ -336,12 +332,8 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__
         wq[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
         fence_dep ^= wq[it].x ^ wq[it].y ^ __float_as_uint(eff[it]);
     }
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    (void)bw::pdl_wait_fenced(fence_dep);
-#else
     (void)fence_dep;
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
-#endif
     float hnv[IT];
 #pragma unroll
     for (int it = 0; it < IT; ++it) {

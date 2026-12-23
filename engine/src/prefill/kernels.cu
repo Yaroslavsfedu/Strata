@@ -135,20 +135,6 @@ void check(const char* what) {
     }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
-bool is_desktop_sm120() {
-    static strata::core::PerDeviceFlag<> sm120_dev;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-    const bool ok = sm120_dev.get(dev, [](int d) {
-        int mj = 0, mn = 0;
-        const bool good = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                          strata::cc_of(mj, mn) == 120 && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
-        cudaGetLastError();
-        return good;
-    });
-    return ok;
-}
 
 // ---------------------------------------------------------------- hyper-connection
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
@@ -1060,28 +1046,7 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
                 }
             }
             if constexpr (XN_FP8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-                float amax = (d4 < N4) ? fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))) : 0.0f;
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-                if (d4 < N4) {
-                    uint8_t ue8m0 = 1u;
-                    float inv = 0.0f;
-                    gr_mxfp8_amax_ue8m0(amax, ue8m0, inv);
-                    uint16_t p0, p1;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p0) : "f"(y0 * inv), "f"(y1 * inv));
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p1) : "f"(y2 * inv), "f"(y3 * inv));
-                    reinterpret_cast<uint32_t*>(xn_fp8 + t * D + (int64_t) c * N)[d4] =
-                        (uint32_t) p0 | ((uint32_t) p1 << 16);
-                    if ((tid & 7) == 0) {
-                        constexpr int kKbPad = ((D / 32) + 3) & ~3;
-                        xn_sf[gr_mxfp8_sf_off((int) t, c * (N / 32) + (d4 >> 3), kKbPad)] = ue8m0;
-                    }
-                }
-#else
                 __trap();
-#endif
             }
             if constexpr (FUSE_INJ) {
                 if (d4 < N4) {
@@ -4548,30 +4513,17 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
     check("gr_upmix_r16");
     return true;
 }
-bool is_gb10_sm121() {
-    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    static strata::core::PerDeviceFlag<> gb10_dev;
-    return gb10_dev.get(dev, [](int d) {
-        int maj = 0, mnr = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return strata::is_sm121(maj, mnr);
-    });
-}
 bool pf_fuse_combine_write_on() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
 #ifdef STRATA_RTX30_CUDA
-    return env >= 0 ? (env != 0) : (is_desktop_sm120() || is_gb10_sm121() || strata::core::rtx30_q4_active());
+    // the sm_120 / GB10 card defaults went with the Blackwell removal; on this sm_86-only engine the
+    // fused combine-write is opt-in (STRATA_PF_FUSE_COMBINE_WRITE=1), or on under the RTX 30 q4 path.
+    return env >= 0 ? (env != 0) : strata::core::rtx30_q4_active();
 #else  // not STRATA_RTX30_CUDA: the base text
-    return env >= 0 ? (env != 0) : (is_desktop_sm120() || is_gb10_sm121());
+    return env >= 0 && env != 0;
 #endif  // STRATA_RTX30_CUDA
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
@@ -4992,8 +4944,9 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         }();
         int fused_mode = env_mode;
         if (fused_mode < 0) {
-            // Desktop sm_120 (excluding sm_121 Spark): bit-exact register-fused conv+L2 default ON (=0 opts out).
-            fused_mode = is_desktop_sm120() ? 1 : 0;
+            // The bit-exact register-fused conv+L2 default belonged to the desktop sm_120 card; with the
+            // Blackwell removal it is off by default on this sm_86-only engine.  STRATA_GDN_CONVL2 still forces it.
+            fused_mode = 0;
         }
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {

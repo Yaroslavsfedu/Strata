@@ -8,8 +8,8 @@
 #define STRATA_VERIFY_HGL 1
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
@@ -346,25 +346,15 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 #endif
 }
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
-// branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 2 on a
-// compute capability 12.0 card (sm120_series.hpp; STRATA_SM120_PERF=0 turns it off), 0 elsewhere.
+// branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 0
+// (the mode-2 default of a compute capability 12.0 card went with the Blackwell removal).
 inline int g_side_mixer() {
     static const int env = [] { const char* v = std::getenv("STRATA_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
     if (env >= 0) return env;
-    static int per_dev[64];   // 0 unknown, else mode + 1
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok && strata::sm120_default(maj, mnr) ? 2 : 0);
-    }
-    return per_dev[dev] - 1;
+    return 0;
 }
 // STRATA_ROUTE_PRIOR=lambda: residency-biased routing (the top-10 picked again with a logit bonus for the resident
-// experts; route_prior.cu).  OFF unless asked for (STRATA_ROUTE_PRIOR=1.5, strata::kRoutePriorSmallCard in sm120_series.hpp, is the value the
+// experts; route_prior.cu).  OFF unless asked for (STRATA_ROUTE_PRIOR=1.5, strata::kRoutePriorSmallCard in sm86_series.hpp, is the value the
 // app's Expert-settings row writes): 0.2.7 turned 1.5 on by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that default
 // back on 2026-10-29 (#4402: repetition loops and weaker results in long agent sessions).  With nothing set this is 0.2.6's behaviour, exactly.
 // Measured on an RTX 3060 12 GB only (IQ3_XXS; at 1.5 story +15%, code +37% decode against off).  Any value in the variable wins on every card.
@@ -674,9 +664,6 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
-    // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
-    // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
-    if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
@@ -903,20 +890,6 @@ void Verifier::set_peer(PeerExperts* peer, int parity) {
         device_pcie_fill_ = false;
         device_pcie_fill_solo_ = false;
         device_pcie_fill_batch_ = false;
-    }
-    if (peer_ != nullptr && peer_->valid() && peer_->autonomous()) {
-        peer_autonomous_ = true;
-        if (!all_resident_ && !always_publish_) {
-            device_plan_ = true;
-            if (skip_ == nullptr && device_ >= 0) {
-                const OnDevice on_dev(device_);
-                if (cudaMalloc((void**) &skip_, 64) == cudaSuccess) {
-                    cudaMemset(skip_, 0, 64);
-                }
-            }
-        }
-    } else {
-        peer_autonomous_ = false;
     }
 }
 
@@ -1796,7 +1769,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !all_resident_ && !always_publish_ && ((v != nullptr && std::atoi(v) != 0) || peer_autonomous_);
+        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
         device_hits_ = (!all_resident_ || hits.leaves) && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
                        device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
         device_pcie_fill_ = false;
@@ -1861,7 +1834,7 @@ bool Verifier::set_device_pcie_aliases(const uint64_t* host_aliases, int64_t cou
     }
     const bool single_stage = (lb_ == 0 && le_ == g_->n_layers && next_ == nullptr && hflag_in_d_ == nullptr);
     if (all_resident_ || always_publish_ || hits_.d_res == nullptr || hits_.cache_base == nullptr ||
-        peer_ != nullptr || peer_autonomous_ || adapt_gate_ != nullptr || remote_opt_ != nullptr ||
+        peer_ != nullptr || adapt_gate_ != nullptr || remote_opt_ != nullptr ||
         m_bal_ != nullptr || !single_stage) {
         device_pcie_fill_ = false;
         err = "verify: device PCIe fill ineligible for verifier configuration (host doorbell kept)";
@@ -4478,7 +4451,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, layer_res, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                              ring, cs, nullptr, peer_autonomous_);
+                              ring, cs, nullptr);
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
             if (dev_pcie) {
@@ -4915,12 +4888,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
-                                 !(use_skip && !peer_autonomous_) && !fuse_rows &&
+                                 !use_skip && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
-            if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
+            if (use_skip) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
@@ -5482,7 +5455,7 @@ void Verifier::refresh_ar() {
 #endif
     const int64_t le_eff = le_ < 0 ? g_->n_layers : le_;
     const bool elig = strata::core::layer_ar_eligible(
-        layer_ar_env_on_, layer_ar_metal, ar_on(), always_publish_, peer_autonomous_,
+        layer_ar_env_on_, layer_ar_metal, ar_on(), always_publish_, false,   // peer_autonomous: gone with the sm_120 peer window
         remote_opt_ != nullptr, m_bal_ != nullptr, layer_ar_loop, layer_ar_cyc,
         h_res_ != nullptr, hits_.d_res != nullptr, hits_.cache_base != nullptr,
         lb_, le_eff, g_->n_expert);
@@ -6264,7 +6237,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
-    } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple) {
+    } else if (!pre && (dev_pcie_run || layer_ar_ple) && do_ple) {
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6318,13 +6291,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
-                err = "verify: peer autonomous window launch failed";
-                return false;
-            }
-        }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -6341,13 +6307,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-            if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
-                err = "verify: peer autonomous window launch failed";
-                return false;
-            }
-        }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -6356,7 +6315,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
-        if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else
@@ -6425,8 +6384,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             *flag = 1;
         }
-    } else if (peer_autonomous_) {
-        // PLE rows already gathered before graph and peer launch
     } else
     for (int64_t k = 0; k < steps; ++k) {
 #ifdef STRATA_WITH_LOOP
@@ -8597,7 +8554,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         }
         static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
         if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
-            (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
+            (peer_ == nullptr || !peer_->valid()) && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
         } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
@@ -9540,23 +9497,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar ? 0 : 1);
     const bool pl_pre_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar, fl_ple_);
-    if ((peer_autonomous_ || pl_pre_ple) && fl_ple_) {
+    if (pl_pre_ple && fl_ple_) {
         if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         fl_ple_ = false;
     }
-    if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
-        if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss.k, 1, G)) {
-            err = "verify: peer autonomous window launch failed";
-            return false;
-        }
-    }
     fl_ar_ = ar;
     bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);
     const cudaError_t le = cudaGraphLaunch(exec_w, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
@@ -9573,12 +9524,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
-    if (peer_autonomous_) {
-        if (!fl_ple_ && *(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
-            const double now = now_ms();
-            if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
-        }
-    } else if (!fl_ar_ && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
+    if (!fl_ar_ && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
         if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
     }
@@ -9600,24 +9546,6 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
-        fl_k_ = fl_total_;
-        progress_tick();
-        return 1;
-    }
-    if (peer_autonomous_) {
-        if (fl_k_ == 0 && !gather_ple()) return -1;
-        if (*(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
-            const double now = now_ms();
-            if (now - fl_flush_ms_ > 2.0) {
-                fl_flush_ms_ = now;
-                (void) cudaStreamQuery(cs_);
-            }
-            if (now - fl_since_ms_ > 20000.0) {
-                err = "verify: autonomous window timed out";
-                return -1;
-            }
-            return 0;
-        }
         fl_k_ = fl_total_;
         progress_tick();
         return 1;

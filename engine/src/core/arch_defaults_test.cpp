@@ -1,8 +1,7 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/bw_dense_defaults.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
@@ -512,20 +511,8 @@ int main() {
         CHECK(window_warm_on(nullptr, route_prior_resolve("0", false, false, 12.0 * GiB)));
         CHECK(!window_warm_on("0", 0.0f) && !window_warm_on("0", 1.5f));
         CHECK(window_warm_on("1", 1.5f) && window_warm_on("1", 0.0f));
-        // the wide HC up read: on for a 12.0 card on CUDA, off under 026, off in HIP, off on sm_86 / sm_121
-        CHECK(gr_up_wide_default(false, 12, 0));
-        CHECK(!gr_up_wide_default(false, 12, 0, true));
-        CHECK(!gr_up_wide_default(true, 12, 0));
-        CHECK(!gr_up_wide_default(false, 8, 6));
-        CHECK(gr_up_wide_default(false, 12, 1) == kGb10GrUpWide);          // GB10: the BW-7 constant (the 12.0 rule is the line above)
-        // BW-7: the 12.0 set on a GB10 (sm_121): per-switch constants, STRATA_SM121_PERF (unset here) and STRATA_DEFAULTS=026 turn them off; 12.0 and the rest unchanged
-        CHECK(sm12x_default_v(12, 0, false, false) && sm12x_default_v(12, 0, true, false));
-        CHECK(!sm12x_default_v(12, 1, false, false));
-        CHECK(sm12x_default_v(12, 1, true, false));
-        CHECK(!sm12x_default_v(12, 1, true, true));
-        CHECK(!sm12x_default_v(8, 6, true, false) && !sm12x_default_v(10, 0, true, false) && !sm12x_default_v(7, 5, true, false));
-        CHECK(small_unr_default(12, 0) == 3 && small_unr_default(12, 1) == (kGb10SmallUnr ? 3 : 0) && small_unr_default(8, 6) == 0);
-        CHECK(gr_v3_pf_default(12, 0) == 133 && gr_v3_pf_default(12, 1) == (kGb10GrV3Pf ? 133 : 0) && gr_v3_pf_default(8, 6) == 0);
+        // the wide HC up read, the BW-7 per-switch set, STRATA_SMALL_UNR and STRATA_GR_V3_PF were 12.0-card
+        // defaults; they went with the Blackwell removal (this engine is sm_86-only now, where all four were off)
         // #3453: the sm_89 MMVQ-IL tables: on by default for compute capability 8.9 only, off under 026 and in HIP; "1" and "0" win
         CHECK(mmvq_il_89_default(false, 89));
         CHECK(!mmvq_il_89_default(false, 86) && !mmvq_il_89_default(false, 80) && !mmvq_il_89_default(false, 90) &&
@@ -544,9 +531,7 @@ int main() {
         CHECK(sm80_default_on(nullptr, false) && !sm80_default_on(nullptr, true));
         CHECK(!sm80_default_on("0", false) && sm80_default_on("1", true));
         CHECK(sm80_default_on("", false) && !sm80_default_on("", true));
-        // GR_V3 and IMMA
-        CHECK(gr_v3_default(false, 12, 0, false, 72.0 * GiB, false));
-        CHECK(!gr_v3_default(false, 12, 0, false, 72.0 * GiB, true));
+        // IMMA (GR_V3's 12.0-card default went with the Blackwell removal; the read is off everywhere now)
         CHECK(prompt_attn_imma_default(false, 86, false));
         CHECK(!prompt_attn_imma_default(false, 86, true));
         CHECK(!prompt_attn_imma_default(false, 120, true));
@@ -580,7 +565,7 @@ int main() {
         CHECK(pcie_start_frac(false, false, true, false, false) == 0.2);
     }
     std::printf(fails ? "arch_defaults_test: %d FAILED\n" : "arch_defaults_test: OK\n", fails);
-    // ---- 0.2.7 CUDA defaults (sm120_series.hpp): which cards get which, and which never do
+    // ---- 0.2.7 CUDA defaults (sm86_series.hpp): which cards get which, and which never do
     {
         const double GiB = 1073741824.0;
         using namespace strata;
@@ -609,20 +594,9 @@ int main() {
         CHECK(route_prior_resolve("0", false, false, 12.0 * GiB) == 0.0f);
         CHECK(route_prior_resolve("", false, false, 12.0 * GiB) == 0.0f);           // set but empty reads as 0, as atof always did here
         CHECK(route_prior_resolve("off", false, false, 12.0 * GiB) == 0.0f);
-        // the stream-split hyper-connection read: a discrete 12.0 card above 13 GiB (RTX PRO 5000 72 GB, RTX 5090 32 GB), nothing else
-        CHECK(gr_v3_default(false, 12, 0, false, 72.0 * GiB));
-        CHECK(gr_v3_default(false, 12, 0, false, 31.4 * GiB));              // RTX 5090
-        CHECK(!gr_v3_default(false, 12, 0, false, 11.9 * GiB));             // RTX 5070 12 GB: streams most experts, unmeasured
-        CHECK(gr_v3_default(false, 12, 0, false, 15.6 * GiB));               // a 16 GB sm_120 card (RTX 5060 Ti / 5070 Ti): above 13 GiB, on (unmeasured size, same arch)
-        CHECK(!gr_v3_default(false, 8, 6, false, 15.7 * GiB));              // 2x RTX A4000 (sm_86): measured -3.0% / -5.9%
-        CHECK(!gr_v3_default(false, 8, 6, false, 72.0 * GiB));              // any sm_86
-        CHECK(!gr_v3_default(false, 8, 9, false, 24.0 * GiB));              // sm_89
-        CHECK(gr_v3_default(false, 12, 1, true, 128.0 * GiB) == kGb10GrV3);  // sm_121 (DGX Spark class, integrated): the BW-7 constant; never on without it
-        CHECK(!gr_v3_default(false, 12, 1, true, 128.0 * GiB, true));       // STRATA_DEFAULTS=026 turns it off there too
-        CHECK(!gr_v3_default(false, 12, 0, true, 128.0 * GiB));             // an integrated 12.0 part: still off (unchanged)
-        CHECK(!gr_v3_default(false, 12, 0, true, 128.0 * GiB));             // integrated
-        CHECK(!gr_v3_default(true, 12, 0, false, 32.0 * GiB));              // a HIP build: gfx1201 reports 12.0 too
-        CHECK(!gr_v3_default(false, 6, 0, false, 16.0 * GiB));              // P100
+        // The stream-split hyper-connection read (GR_V3) defaulted on for a discrete 12.0 card above 13 GiB;
+        // that default went with the Blackwell removal.  On this sm_86-only engine it is off everywhere and
+        // STRATA_GR_V3=1 still turns it on (fused_gr.cu gr_v3_default_on).
     }
     {
         using namespace strata;

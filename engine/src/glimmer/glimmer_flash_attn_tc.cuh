@@ -197,21 +197,6 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
         const int stride = kv_nvfp4_stride(n_kv);
         const uint8_t* cell = cache_ptr + static_cast<size_t>(slot) * static_cast<size_t>(stride);
         const uint8_t* blk = cell + (kvh * 8 + piece) * 9;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ < 1300) && \
-    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
-     defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
-        const float sc = nvfp4_e4m3_to_f32(__ldg(blk));
-        const uint32_t sc_h2 = pack_h2(sc, sc);
-        uint32_t w[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint16_t b16 = static_cast<uint16_t>(__ldg(blk + 1 + i));
-            uint32_t h2_raw;
-            asm("{ .reg .b8 __b0, __b1; mov.b16 {__b0, __b1}, %1; cvt.rn.f16x2.e2m1x2 %0, __b0; }\n"
-                : "=r"(h2_raw) : "h"(b16));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w[i]) : "r"(h2_raw), "r"(sc_h2));
-        }
-#else
         const float half_s = 0.5f * nvfp4_e4m3_to_f32(__ldg(blk));
         uint32_t w[8];
 #pragma unroll
@@ -219,7 +204,6 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
             const uint8_t b = __ldg(blk + 1 + i);
             w[i] = pack_h2(nvfp4_e2m1_deq(b & 0xFu, half_s), nvfp4_e2m1_deq(b >> 4, half_s));
         }
-#endif
         out_lo8 = make_uint4(w[0], w[1], w[2], w[3]);
         out_hi8 = make_uint4(w[4], w[5], w[6], w[7]);
     } else {

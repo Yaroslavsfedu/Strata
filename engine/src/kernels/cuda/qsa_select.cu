@@ -316,11 +316,7 @@ union SmemTcV2Clean {
 };
 static_assert(sizeof(SmemTcV2Clean) == sizeof(SmemTcV2), "SmemTcV2Clean must add 0 B SMEM");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(128, 3)
-#else
 __global__ void __launch_bounds__(128, 2)
-#endif
 block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                              const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
                              float* __restrict__ out) {
@@ -339,21 +335,6 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
     hi_nbid = __shfl_sync(0xffffffffu, hi_nbid, 0);
     if (b_first >= reach || b_first >= hi_nbid) return;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    float qv[16][4];
-    {
-        const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
-        const float* qa = q_idx + (r0 ? q0 + gid : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-        const float* qb = q_idx + (r1 ? q0 + gid + 8 : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-#pragma unroll
-        for (int s = 0; s < 16; ++s) {
-            qv[s][0] = r0 ? qa[8 * s] : 0.f;
-            qv[s][1] = r1 ? qb[8 * s] : 0.f;
-            qv[s][2] = r0 ? qa[8 * s + 4] : 0.f;
-            qv[s][3] = r1 ? qb[8 * s + 4] : 0.f;
-        }
-    }
-#else
     uint32_t qh[16][4], ql[16][4];
     {
         const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
@@ -371,7 +352,6 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
             qh[s][3] = tf32_hi(f3); ql[s][3] = tf32_hi(f3 - __uint_as_float(qh[s][3]));
         }
     }
-#endif
     for (int it = 0; it < TC2_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
@@ -381,11 +361,7 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int i = t; i < TC_NB * (TC2_BK / 4); i += 128) {
                 const int r = i >> 4, c = i & 15;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -408,15 +384,6 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int sg = kh * 8 + s;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                uint32_t ah_s[4], al_s[4];
-                ah_s[0] = tf32_hi(qv[sg][0]); ah_s[1] = tf32_hi(qv[sg][1]);
-                ah_s[2] = tf32_hi(qv[sg][2]); ah_s[3] = tf32_hi(qv[sg][3]);
-                al_s[0] = tf32_hi(qv[sg][0] - __uint_as_float(ah_s[0]));
-                al_s[1] = tf32_hi(qv[sg][1] - __uint_as_float(ah_s[1]));
-                al_s[2] = tf32_hi(qv[sg][2] - __uint_as_float(ah_s[2]));
-                al_s[3] = tf32_hi(qv[sg][3] - __uint_as_float(ah_s[3]));
-#endif
                 const int swz = (gid & 3) << 2;
                 const int c0 = (8 * s + tig) ^ swz, c1 = (8 * s + 4 + tig) ^ swz;
 #pragma unroll
@@ -425,15 +392,9 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
                     const uint2 k0 = kr[c0], k1 = kr[c1];
                     const uint32_t bh[2] = {k0.x, k1.x};
                     const uint32_t bl[2] = {k0.y, k1.y};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                    mma_tf32(acc[n], al_s, bh);
-                    mma_tf32(acc[n], ah_s, bl);
-                    mma_tf32(acc[n], ah_s, bh);
-#else
                     mma_tf32(acc[n], ql[sg], bh);
                     mma_tf32(acc[n], qh[sg], bl);
                     mma_tf32(acc[n], qh[sg], bh);
-#endif
                 }
             }
         }
@@ -468,11 +429,7 @@ block_scores_tc_v2_tc_kernel(const float* __restrict__ pooled, const float* __re
 //   (2) 1 warp = 1 indexer head holding its 16-query slice in registers (0 sQ SMEM, 0 spills, 4x fewer Q cvt.rna.tf32);
 //   (3) half-K pre-split uint2 sK[32][64] = {bh, bl} XOR-swizzled (16.4 KB SMEM <= 32 KiB carveout -> 3+ CTAs/SM);
 //   (4) grid (qtiles, btiles) with TC2_ITER=8 for L2 key sharing + 100% coalesced 128-B output stores.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(128, 3)
-#else
 __global__ void __launch_bounds__(128, 2)
-#endif
 block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                           const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
                           float* __restrict__ out) {
@@ -491,21 +448,6 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
     hi_nbid = __shfl_sync(0xffffffffu, hi_nbid, 0);
     if (b_first >= reach || b_first >= hi_nbid) return;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    float qv[16][4];
-    {
-        const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
-        const float* qa = q_idx + (r0 ? q0 + gid : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-        const float* qb = q_idx + (r1 ? q0 + gid + 8 : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-#pragma unroll
-        for (int s = 0; s < 16; ++s) {
-            qv[s][0] = r0 ? qa[8 * s] : 0.f;
-            qv[s][1] = r1 ? qb[8 * s] : 0.f;
-            qv[s][2] = r0 ? qa[8 * s + 4] : 0.f;
-            qv[s][3] = r1 ? qb[8 * s + 4] : 0.f;
-        }
-    }
-#else
     uint32_t qh[16][4], ql[16][4];
     {
         const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
@@ -523,7 +465,6 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
             qh[s][3] = tf32_hi(f3); ql[s][3] = tf32_hi(f3 - __uint_as_float(qh[s][3]));
         }
     }
-#endif
     for (int it = 0; it < TC2_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
@@ -533,11 +474,7 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int i = t; i < TC_NB * (TC2_BK / 4); i += 128) {
                 const int r = i >> 4, c = i & 15;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -557,15 +494,6 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int sg = kh * 8 + s;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                uint32_t ah_s[4], al_s[4];
-                ah_s[0] = tf32_hi(qv[sg][0]); ah_s[1] = tf32_hi(qv[sg][1]);
-                ah_s[2] = tf32_hi(qv[sg][2]); ah_s[3] = tf32_hi(qv[sg][3]);
-                al_s[0] = tf32_hi(qv[sg][0] - __uint_as_float(ah_s[0]));
-                al_s[1] = tf32_hi(qv[sg][1] - __uint_as_float(ah_s[1]));
-                al_s[2] = tf32_hi(qv[sg][2] - __uint_as_float(ah_s[2]));
-                al_s[3] = tf32_hi(qv[sg][3] - __uint_as_float(ah_s[3]));
-#endif
                 const int swz = (gid & 3) << 2;
                 const int c0 = (8 * s + tig) ^ swz, c1 = (8 * s + 4 + tig) ^ swz;
 #pragma unroll
@@ -574,15 +502,9 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
                     const uint2 k0 = kr[c0], k1 = kr[c1];
                     const uint32_t bh[2] = {k0.x, k1.x};
                     const uint32_t bl[2] = {k0.y, k1.y};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                    mma_tf32(acc[n], al_s, bh);
-                    mma_tf32(acc[n], ah_s, bl);
-                    mma_tf32(acc[n], ah_s, bh);
-#else
                     mma_tf32(acc[n], ql[sg], bh);
                     mma_tf32(acc[n], qh[sg], bl);
                     mma_tf32(acc[n], qh[sg], bh);
-#endif
                 }
             }
         }
@@ -733,11 +655,7 @@ union SmemTcV2Fp16x3 {
 // Same 22-bit mantissa precision as 3xTF32 (q*k ~= qh*kh + (qh*kl + ql*kh)/2048 with separate acc_lo -> zero swamping),
 // at 2x peak TC throughput (m16n8k16 vs m16n8k8), single K-stage (all K=128 fits in 16 KiB SMEM -> half the barriers),
 // zero Q reconversion inside the tile loop, and 0-spill <=128-reg footprint (4 CTAs/SM on sm_120).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(128, 4)
-#else
 __global__ void __launch_bounds__(128, 3)
-#endif
 block_scores_tc_v2_fp16x3_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                  const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
                                  float* __restrict__ out) {
@@ -781,11 +699,7 @@ block_scores_tc_v2_fp16x3_kernel(const float* __restrict__ pooled, const float* 
         const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
         __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int i = t; i < TC_NB * (IDX_DIM / 4); i += 128) {
             const int r = i >> 5, c = i & 31;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2477,11 +2391,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 constexpr int CL_N = 8;        // CTAs per query (the portable cluster size)
 constexpr int CL_T = 1024;     // threads per CTA
 constexpr int CL_MAXQ = 16;    // larger calls (prefill sub-batches) fill the GPU with one CTA per query already
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define STRATA_SEL_CLUSTER 1
-#else
 #define STRATA_SEL_CLUSTER 0   // an older target's code is a trap; qsa_block_topk_cluster never launches it there
-#endif
 
 #if STRATA_SEL_CLUSTER
 __device__ __forceinline__ void cl_arrive_relaxed() {
@@ -5976,11 +5886,7 @@ tp_band_f16_v2_kernel(float* __restrict__ scores, const float* __restrict__ dead
 // loop: 1 warp = 1 head, qv in registers, float4 coalesced pooled loads into XOR-swizzled uint2 sK[32][64], 2D
 // load-balanced grid).  Handles BOTH deduplicated union-band blocks (tiles[t16] == 0) AND full-tile fallback
 // (tiles[t16] != 0 || tile_ucnt[t16] > kTileUnionCap) in one kernel, eliminating tp_full_kernel launches completely.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(128, 3)
-#else
 __global__ void __launch_bounds__(128, 2)
-#endif
 tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                             const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
                             const int* __restrict__ tiles, const int* __restrict__ tile_ucnt,
@@ -6008,21 +5914,6 @@ tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __res
     const int64_t c_first = (int64_t) blockIdx.y * TC_NB;
     if (c_first >= n_todo || hi_lim <= 0) return;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    float qv[16][4];
-    {
-        const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
-        const float* qa = q_idx + (r0 ? q0 + gid : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-        const float* qb = q_idx + (r1 ? q0 + gid + 8 : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + tig;
-#pragma unroll
-        for (int s = 0; s < 16; ++s) {
-            qv[s][0] = r0 ? qa[8 * s] : 0.f;
-            qv[s][1] = r1 ? qb[8 * s] : 0.f;
-            qv[s][2] = r0 ? qa[8 * s + 4] : 0.f;
-            qv[s][3] = r1 ? qb[8 * s + 4] : 0.f;
-        }
-    }
-#else
     uint32_t qh[16][4], ql[16][4];
     {
         const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
@@ -6040,7 +5931,6 @@ tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __res
             qh[s][3] = tf32_hi(f3); ql[s][3] = tf32_hi(f3 - __uint_as_float(qh[s][3]));
         }
     }
-#endif
 
     const int32_t* my_ublk = tile_ublk + (int64_t) t16 * tp::kTileUnionCap;
     const int64_t stride_blk = (int64_t) gridDim.y * TC_NB;
@@ -6056,11 +5946,7 @@ tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __res
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
             for (int i = t; i < TC_NB * (TC2_BK / 4); i += 128) {
                 const int r = i >> 4, c = i & 15;
                 const int32_t b = s_blk[r];
@@ -6081,15 +5967,6 @@ tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __res
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int sg = kh * 8 + s;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                uint32_t ah_s[4], al_s[4];
-                ah_s[0] = tf32_hi(qv[sg][0]); ah_s[1] = tf32_hi(qv[sg][1]);
-                ah_s[2] = tf32_hi(qv[sg][2]); ah_s[3] = tf32_hi(qv[sg][3]);
-                al_s[0] = tf32_hi(qv[sg][0] - __uint_as_float(ah_s[0]));
-                al_s[1] = tf32_hi(qv[sg][1] - __uint_as_float(ah_s[1]));
-                al_s[2] = tf32_hi(qv[sg][2] - __uint_as_float(ah_s[2]));
-                al_s[3] = tf32_hi(qv[sg][3] - __uint_as_float(ah_s[3]));
-#endif
                 const int swz = (gid & 3) << 2;
                 const int c0k = (8 * s + tig) ^ swz, c1k = (8 * s + 4 + tig) ^ swz;
 #pragma unroll
@@ -6098,15 +5975,9 @@ tp_rescore_tile16_v2_kernel(const float* __restrict__ pooled, const float* __res
                     const uint2 k0 = kr[c0k], k1 = kr[c1k];
                     const uint32_t bh[2] = {k0.x, k1.x};
                     const uint32_t bl[2] = {k0.y, k1.y};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                    mma_tf32(acc[n], al_s, bh);
-                    mma_tf32(acc[n], ah_s, bl);
-                    mma_tf32(acc[n], ah_s, bh);
-#else
                     mma_tf32(acc[n], ql[sg], bh);
                     mma_tf32(acc[n], qh[sg], bl);
                     mma_tf32(acc[n], qh[sg], bh);
-#endif
                 }
             }
         }
@@ -7381,11 +7252,7 @@ k_qsa_fp32_shortlist(const float* __restrict__ pooled, const float* __restrict__
 
 // Pass 2 (sm_80+ Fast): Tiled Ozaki 3xFP16 m16n8k16 Tensor-Core scan (22-bit precision, 2x TC throughput, single K-stage,
 // 4 CTAs/SM on sm_120) filtering score >= theta[qi] IN REGISTERS (0 HBM score matrix writes!).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(128, 4)
-#else
 __global__ void __launch_bounds__(128, 3)
-#endif
 k_qsa_tc_shortlist(const float* __restrict__ pooled, const float* __restrict__ dead,
                    const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
                    int64_t nq, int64_t max_blocks, int64_t reach,
@@ -7487,11 +7354,7 @@ k_qsa_tc_shortlist(const float* __restrict__ pooled, const float* __restrict__ d
         const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
         __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-#else
 #pragma unroll 1
-#endif
         for (int i = t; i < TC_NB * (IDX_DIM / 4); i += 128) {
             const int r = i >> 5, c = i & 31;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);

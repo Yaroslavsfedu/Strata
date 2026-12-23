@@ -76,6 +76,7 @@
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/sm86_series.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/mtp_slim.hpp"
 #include "strata/core/expert_source.hpp"
@@ -85,7 +86,6 @@
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
-#include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -100,8 +100,8 @@
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/pf_alias.hpp"
-#include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
+#include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -150,7 +150,6 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
-#include "strata/core/sm120_series.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -3463,59 +3462,6 @@ namespace {
 // The client-cancel flag for the prompt read (the engine half of #962/#3675): the stdin reader thread and the
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
-
-// STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
-// no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
-// (FORCE overrides, for testers: the start never returned on sm_86 / sm_89 pairs), and every expert on one of the two cards (an
-// expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
-// Otherwise one log line and the normal peer path.
-void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
-    if (!peer.valid() || !peer.autonomous()) return;
-    const auto env_on = [](const char* name) { const char* e = ::strata::program::RuntimeConfig::value(name); return e != nullptr && std::atoi(e) != 0; };
-    bool sm120 = false;
-    {
-        int dev = 0, major = 0;
-        sm120 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12;
-    }
-    const bool overlap = adapt_overlap();
-    const bool force = env_on("STRATA_PEER_AUTONOMOUS_FORCE");
-    const bool lossy = env_on("STRATA_PEER_AUTONOMOUS_LOSSY");
-    int64_t uncovered = 0;   // only counted when the verdict can depend on it
-    if (!overlap && (sm120 || force) && !lossy) {
-        if (host_res.size() != (size_t) (n_layers * n_expert)) uncovered = -1;   // the primary's table is not per layer here: not judged
-        else
-            for (int64_t l = 0; l < n_layers; ++l)
-                for (int64_t e = 0; e < n_expert; ++e)
-                    if (host_res[(size_t) (l * n_expert + e)] < 0 && !peer.has(l, e)) ++uncovered;
-    }
-    using strata::core::PeerAutoVerdict;
-    const PeerAutoVerdict v = strata::core::peer_autonomous_decide(overlap, sm120, force, lossy, uncovered);
-    if (strata::core::peer_autonomous_on(v)) {
-        if (v == PeerAutoVerdict::OnForced)
-            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_FORCE=1: the autonomous window runs on a main card that is not sm_120 "
-                                 "(its start never returned on 2x RTX 4090 and 2x RTX A6000)\n");
-        if (v == PeerAutoVerdict::OnLossy || (lossy && v == PeerAutoVerdict::OnForced))
-            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_LOSSY=1: experts on neither card are left out of every window (this changes the answers)\n");
-        return;
-    }
-    peer.set_autonomous(false);
-    switch (v) {
-    case PeerAutoVerdict::OffAdaptOverlap:
-        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: it does not wait for the adaptive copies of STRATA_ADAPT_OVERLAP=1 to land; "
-                             "the normal peer path runs (STRATA_PEER_AUTONOMOUS_FORCE=1 does not override this)\n");
-        break;
-    case PeerAutoVerdict::OffNotSm120:
-        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: it is only enabled when the main card is sm_120 (Blackwell); "
-                             "the normal peer path runs instead (STRATA_PEER_AUTONOMOUS_FORCE=1 overrides, for testers)\n");
-        break;
-    default:
-        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: %s (the host computes them; "
-                             "STRATA_PEER_AUTONOMOUS_LOSSY=1 leaves them out instead)\n",
-                     uncovered < 0 ? "the primary's residency table is not per layer"
-                                   : (std::to_string((long long) uncovered) + " experts are on neither card").c_str());
-        break;
-    }
-}
 }
 
 // --deterministic / STRATA_DETERMINISTIC=1 (opt-in, off by default; ioq-sweep 2026-12-01): which experts of a token run on the CPU and which on the GPU depends on timing
@@ -4333,22 +4279,6 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
 #endif
-                // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
-                // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
-                // explicitly set STRATA_SM120_PERF.
-                bool has_sm120 = false;
-                for (int d = 0; d < nd; ++d) {
-                    int m = 0, n = 0;
-                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == 12 && n == 0) {
-                        has_sm120 = true;
-                        break;
-                    }
-                }
-                if (has_sm120 && ::strata::program::RuntimeConfig::value("STRATA_SM120_PERF") == nullptr) {
-                    setenv("STRATA_SM120_PERF", "0", 0);
-                    std::fprintf(stderr, "strata: mixed-arch multi-GPU with sm_120: STRATA_SM120_PERF=0 (set STRATA_SM120_PERF=1 to override)\n");
-                }
             }
             // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
             // reads the device properties for the first time inside a graph capture
@@ -9399,8 +9329,7 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
                         if (!o.draft_conf_set && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
-                            ((strata::sm120_series() && strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) ||
-                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series())) &&
+                            (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series()) &&
                             strata::nv8211_card(false, dp.major, dp.minor, dp.name, dp.multiProcessorCount, (double) dp.totalGlobalMem, dp.integrated != 0)) {
                             o.draft_conf = 0.35;
                         }
@@ -10690,17 +10619,9 @@ int main(int argc, char** argv) {
         // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
         const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
         const bool nb_batch = o.prefill_auto && o.batch >= 2;
-        // GB10 (sm_121, 119 GiB unified memory): in single-stream --serve as well, borrowing cache slots forces 0.9-11.2 GB
-        // of host expert streaming + refills per prompt while ~23 GiB remains free; keeping own 8192-token buffers measured
-        // +39% (512 tok), +19% (4K tok), +6% (16K tok) prompt speed with 0 MB expert I/O and bit-identical output.
+        // The GB10 (sm_121, unified-memory) no-borrow default went with the Blackwell removal; on this
+        // sm_86-only engine gb10_noborrow is always false.
         bool gb10_noborrow = false;
-        if (o.serve && o.batch < 2 && o.prefill_auto && !strata::qwen_defaults_026() && strata::sm121_series()) {
-            int dev = 0, maj = 0, mnr = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-                gb10_noborrow = strata::is_sm121(maj, mnr);
-        }
         if (auto_cache && pf_borrow && (nb_batch || q4s_solo || gb10_noborrow) && !multi_gpu && stages.empty() && !profile.empty() &&
             sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
             const char* e1 = ::strata::program::RuntimeConfig::value("STRATA_AUTO_NOBORROW");
@@ -15702,7 +15623,6 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
             ver_b.bind_providers(cuda_providers);
@@ -15734,7 +15654,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata verify: resident DFlash2: up to 6 batch layouts (LRU)\n");
         }
 #endif
-        peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
         if (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) {
@@ -15759,10 +15678,6 @@ int main(int argc, char** argv) {
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
-            if (pipe) {
-                peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
-            }
         }
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
@@ -34252,7 +34167,6 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
-        peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
@@ -34264,7 +34178,6 @@ int main(int argc, char** argv) {
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -34297,13 +34210,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
                 if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true)) ureq = 1;
 #else
-                int dev = 0, maj = 0, min = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::sm120_default(maj, min) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) {
-                    ureq = 1;
-                }
+                // The sm_120 nv8211 DF2-tree default (ureq = 1) went with the Blackwell removal; on this
+                // sm_86-only engine there is no card-class default here, so ureq stays 0.
 #endif
             }
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
