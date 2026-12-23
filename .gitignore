@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# configure.py: the generated machine profile (step 3) and its build dirs.
+engine/include/strata/core/hw_profile.h
