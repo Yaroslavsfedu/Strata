@@ -1,8 +1,5 @@
 // AVX2 + F16C tier of Strata's own CPU row kernels (see own_rows_x86.inc).  Compiled with /arch:AVX2 or -mavx2 -mf16c,
 // floating-point contraction off.  Only called after own_rows.cpp's cpuid probe says the CPU has the features.
-#if defined(_MSC_VER)
-#pragma fp_contract(off)
-#endif
 #define OWN_VNNI 0
 #include "own_rows_x86.inc"
 

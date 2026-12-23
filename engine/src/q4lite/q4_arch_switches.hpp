@@ -13,9 +13,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#if defined(STRATA_USE_HIP)
-#include "q4_r9700_pf.hpp"
-#endif
 
 namespace strata::q4lite::arch {
 
@@ -51,10 +48,6 @@ inline bool sub_exact(const char* exact_name) {
 }
 
 inline int cuda_cc_major(int dev) {
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return 0;
-#else
     if (dev < 0) {
         if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     }
@@ -69,7 +62,6 @@ inline int cuda_cc_major(int dev) {
         }
     }
     return v;
-#endif
 }
 
 // PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE decode/verify (M = 1..8).
@@ -82,14 +74,9 @@ inline bool monomoe_on(int dev) {
     const bool explicit_on = (ex == 1) || (sw == 1);
     const bool explicit_off = (ex == 0) || (sw == 0);
     if (explicit_off && !explicit_on) return false;
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return explicit_on;
-#else
     const int maj = cuda_cc_major(dev);
     if (maj < 7) return false;
     return explicit_on;
-#endif
 }
 
 inline bool monomoe_exact() {
@@ -101,25 +88,15 @@ inline bool monomoe_exact() {
 inline bool moe_unified_on(int dev) {
     static const bool req = sub_on("STRATA_Q4_MOE_UNIFIED", "STRATA_Q4_MOE_UNIFIED_EXACT");
     if (!req) return false;
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return false;
-#else
     return cuda_cc_major(dev) >= 8;
-#endif
 }
 
 // PR 2.4: BF16 4-stream HC residual in prefill (exact mode keeps FP32 I.h)
 inline bool hc_bf16_on(int dev) {
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return false;
-#else
     static const bool req = sub_on("STRATA_Q4_HC_BF16", "STRATA_Q4_HC_BF16_EXACT");
     if (!req) return false;
     if (sub_exact("STRATA_Q4_HC_BF16_EXACT")) return false;
     return cuda_cc_major(dev) >= 8;
-#endif
 }
 
 // PR 2.4: Lifetime-aliased scratch slab (PLE / GDN / QSA disjoint lifetimes - lossless in both exact & fast)
@@ -134,12 +111,7 @@ inline bool gdn_fuse_in_on(int dev) {
     static const int ex = env_tri("STRATA_Q4_GDN_FUSE_IN_EXACT");
     static const int sw = env_tri("STRATA_Q4_GDN_FUSE_IN");
     if (ex != 1 && sw != 1) return false;
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return false;
-#else
     return cuda_cc_major(dev) >= 8;
-#endif
 }
 
 inline bool gdn_fuse_in_exact() {

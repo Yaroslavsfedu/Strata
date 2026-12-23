@@ -20,11 +20,7 @@
 namespace cpu = strata::kernels::cpu;
 
 static void put_env(const char* k, const char* v) {
-#if defined(_WIN32)
-    _putenv_s(k, v);
-#else
     setenv(k, v, 1);
-#endif
 }
 // a synthetic Strata-form (s2) expert: random codes, fp16 scales ~0.004-0.016 (as expert_multi_test's)
 static void make_s2_blob(uint8_t* b, std::mt19937& rng) {
@@ -37,11 +33,7 @@ static void make_s2_blob(uint8_t* b, std::mt19937& rng) {
 static bool same_h(const float* a, const float* b) { return std::memcmp(a, b, (size_t) cpu::H * sizeof(float)) == 0; }
 static void nan_h(float* a) { std::fill(a, a + cpu::H, std::numeric_limits<float>::quiet_NaN()); }
 static void unset_env(const char* k) {
-#if defined(_WIN32)
-    _putenv_s(k, "");
-#else
     unsetenv(k);
-#endif
 }
 
 int main(int argc, char** argv) {
@@ -257,7 +249,6 @@ int main(int argc, char** argv) {
         unset_env("STRATA_POOL_SPIN_US");
         if (cpu::active_numa_split().on) { std::fprintf(stderr, "numa-split plan outlived its pool\n"); return 1; }
     }
-#if defined(__linux__)
     {   // the real split refuses STRATA_EXCHANGE_ROTATE=1 (experts move between slots, the slices need fixed ones)
         put_env("STRATA_NUMA_SPLIT", "1");
         put_env("STRATA_EXCHANGE_ROTATE", "1");
@@ -411,7 +402,6 @@ int main(int argc, char** argv) {
             fs::remove_all(root);
         }
     }
-#endif
     std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d with modes 0-4 "
                 "interleaved)\n", checks + split_checks + mixed_checks, split_checks + mixed_checks, mixed_checks);
     return 0;

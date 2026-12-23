@@ -1,13 +1,5 @@
 // engine/src/glimmer/glimmer_engine.cu - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU CUDA engine
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#endif
 
 #include "glimmer_ada_attn.cuh"
 #include "glimmer_ada_sm89.cuh"
@@ -1520,11 +1512,7 @@ struct GlimmerEngine::Impl {
         preq.vision_policy = (opts.vision_mode == VisionDeviceMode::Cpu) ? GlimmerVisionPolicy::Cpu
                            : (opts.vision_mode == VisionDeviceMode::Gpu) ? GlimmerVisionPolicy::Gpu
                                                                          : GlimmerVisionPolicy::Auto;
-#ifdef _WIN32
-        preq.is_windows = true;
-#else
         preq.is_windows = false;
-#endif
         const HostRamBudget host_ram = probe_host_ram_budget();
         preq.host_ram_available_bytes = host_ram.usable_budget_bytes;
         preq.host_pin_ceiling_bytes = host_ram.safe_pin_ceiling_bytes;
@@ -2791,16 +2779,9 @@ struct GlimmerEngine::Impl {
                 (void)cudaGetLastError();
                 continue;
             }
-#ifdef _WIN32
-            // Keep enough Windows WDDM headroom for DWM, cuBLASLt prefill caches, and cond_loop graph upload
-            // so VidMm does not page allocations out on 16 GB discrete GPUs.
-            const size_t cond_extra = (model.num_gpus == 1 && model.df_cfg.enabled) ? (384ull << 20) : 0u;
-            const size_t reserve = std::max<size_t>(2048ull << 20, total_b / 8u) + cond_extra;
-#else
             const size_t reserve = (arch == GlimmerArchClass::Gb10)
                                        ? std::max<size_t>(4096ull << 20, total_b / 10u)
                                        : std::max<size_t>(768ull << 20, total_b / 25u);
-#endif
             budget[d] = (free_b > reserve) ? (free_b - reserve) : 0u;
         }
 

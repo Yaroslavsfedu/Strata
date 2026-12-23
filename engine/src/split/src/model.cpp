@@ -13,19 +13,11 @@
 
 #include <cuda_runtime.h>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <sys/stat.h>
-#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -901,44 +893,16 @@ struct MtpFiles {
     std::map<std::string, Tensor> t;
     void* base = nullptr;
     size_t size = 0;
-#ifdef _WIN32
-    void* hfile = nullptr;
-    void* hmap = nullptr;
-#endif
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
     explicit MtpFiles(const std::string& dir) {
-#ifdef _WIN32
-        HANDLE hf = CreateFileA((dir + "/dense.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
-        LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0) {
-            CloseHandle(hf);
-            throw std::runtime_error("mtp: cannot stat " + dir + "/dense.bin");
-        }
-        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!hm) {
-            CloseHandle(hf);
-            throw std::runtime_error("mtp: cannot map dense.bin");
-        }
-        base = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
-        if (!base) {
-            CloseHandle(hm);
-            CloseHandle(hf);
-            throw std::runtime_error("mtp: cannot map dense.bin");
-        }
-        hfile = (void*) hf;
-        hmap = (void*) hm;
-        size = (size_t) fsz.QuadPart;
-#else
         const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
         size = (size_t) lseek(fd, 0, SEEK_END);
         base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
-#endif
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
         std::string line;
@@ -973,13 +937,7 @@ struct MtpFiles {
         views();
     }
     ~MtpFiles() {
-#ifdef _WIN32
-        if (base) UnmapViewOfFile(base);
-        if (hmap) CloseHandle((HANDLE) hmap);
-        if (hfile && hfile != INVALID_HANDLE_VALUE) CloseHandle((HANDLE) hfile);
-#else
         if (base) munmap(base, size);
-#endif
     }
     const Tensor& operator[](const std::string& n) const {
         const auto it = t.find(n);

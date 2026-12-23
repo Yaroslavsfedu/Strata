@@ -17,25 +17,10 @@
 #include <fstream>
 #include <string>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <malloc/malloc.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#else
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
-#endif
 #endif
 
 namespace strata::nemochonk {
@@ -93,15 +78,9 @@ bool read_u64_sysfs_file(const std::filesystem::path& path, uint64_t& out_val) {
 
 bool set_env_var(const char* name, const char* value, bool overwrite) noexcept {
     if (!name || !value) return false;
-#if defined(_WIN32)
-    if (!overwrite && std::getenv(name) != nullptr) return true;
-    return _putenv_s(name, value) == 0;
-#else
     return ::setenv(name, value, overwrite ? 1 : 0) == 0;
-#endif
 }
 
-#if defined(__linux__)
 uint64_t read_linux_rss_bytes() noexcept {
     std::ifstream ifs("/proc/self/statm");
     if (!ifs.is_open()) return 0u;
@@ -112,7 +91,6 @@ uint64_t read_linux_rss_bytes() noexcept {
     if (page_sz <= 0) return 0u;
     return static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(page_sz);
 }
-#endif
 
 } // namespace
 
@@ -680,58 +658,6 @@ uint64_t compute_unified_memory_budget_bytes(
 TrimWorkingSetResult trim_process_working_set() noexcept {
     TrimWorkingSetResult res{};
 
-#if defined(_WIN32)
-    struct WinProcessMemCounters {
-        DWORD  cb;
-        DWORD  PageFaultCount;
-        SIZE_T PeakWorkingSetSize;
-        SIZE_T WorkingSetSize;
-        SIZE_T QuotaPeakPagedPoolUsage;
-        SIZE_T QuotaPagedPoolUsage;
-        SIZE_T QuotaPeakNonPagedPoolUsage;
-        SIZE_T QuotaNonPagedPoolUsage;
-        SIZE_T PagefileUsage;
-        SIZE_T PeakPagefileUsage;
-    };
-    using GetMemFn = BOOL(WINAPI*)(HANDLE, WinProcessMemCounters*, DWORD);
-    using EmptyWsFn = BOOL(WINAPI*)(HANDLE);
-
-    HMODULE k32 = ::GetModuleHandleA("kernel32.dll");
-    HMODULE psapi = nullptr;
-    auto query_ws = [&](uint64_t& out_rss) {
-        GetMemFn fn = nullptr;
-        if (k32) fn = reinterpret_cast<GetMemFn>(reinterpret_cast<void*>(::GetProcAddress(k32, "K32GetProcessMemoryInfo")));
-        if (!fn && !psapi) psapi = ::LoadLibraryA("psapi.dll");
-        if (!fn && psapi) fn = reinterpret_cast<GetMemFn>(reinterpret_cast<void*>(::GetProcAddress(psapi, "GetProcessMemoryInfo")));
-        if (!fn) return false;
-        WinProcessMemCounters pmc{};
-        pmc.cb = sizeof(pmc);
-        if (!fn(::GetCurrentProcess(), &pmc, sizeof(pmc))) return false;
-        out_rss = static_cast<uint64_t>(pmc.WorkingSetSize);
-        return true;
-    };
-
-    (void) query_ws(res.rss_before_bytes);
-    HANDLE self = ::GetCurrentProcess();
-    const BOOL ws_ok = ::SetProcessWorkingSetSizeEx(
-        self, static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
-
-    EmptyWsFn empty_fn = nullptr;
-    if (k32) empty_fn = reinterpret_cast<EmptyWsFn>(reinterpret_cast<void*>(::GetProcAddress(k32, "K32EmptyWorkingSet")));
-    if (!empty_fn && !psapi) psapi = ::LoadLibraryA("psapi.dll");
-    if (!empty_fn && psapi) empty_fn = reinterpret_cast<EmptyWsFn>(reinterpret_cast<void*>(::GetProcAddress(psapi, "EmptyWorkingSet")));
-    const BOOL emp_ok = empty_fn ? empty_fn(self) : FALSE;
-    (void) query_ws(res.rss_after_bytes);
-    if (psapi) ::FreeLibrary(psapi);
-
-    res.supported = true;
-    res.ok = (ws_ok != FALSE) || (emp_ok != FALSE);
-    res.trimmed_bytes = (res.rss_before_bytes > res.rss_after_bytes)
-        ? (res.rss_before_bytes - res.rss_after_bytes) : 0ull;
-    res.platform_note = res.ok ? "windows: SetProcessWorkingSetSizeEx + EmptyWorkingSet"
-                               : "windows: working set trim failed";
-
-#elif defined(__linux__)
     res.rss_before_bytes = read_linux_rss_bytes();
     res.supported = true;
 #if defined(__GLIBC__)
@@ -746,37 +672,12 @@ TrimWorkingSetResult trim_process_working_set() noexcept {
     res.trimmed_bytes = (res.rss_before_bytes > res.rss_after_bytes)
         ? (res.rss_before_bytes - res.rss_after_bytes) : 0ull;
 
-#elif defined(__APPLE__)
-    auto query_mach_rss = []() -> uint64_t {
-        mach_task_basic_info_data_t info{};
-        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-        if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
-                        reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
-            return static_cast<uint64_t>(info.resident_size);
-        }
-        return 0ull;
-    };
-    res.rss_before_bytes = query_mach_rss();
-    ::malloc_zone_pressure_relief(nullptr, 0);
-    res.rss_after_bytes = query_mach_rss();
-    res.supported = true;
-    res.ok = true;
-    res.trimmed_bytes = (res.rss_before_bytes > res.rss_after_bytes)
-        ? (res.rss_before_bytes - res.rss_after_bytes) : 0ull;
-    res.platform_note = "macos: malloc_zone_pressure_relief";
-
-#else
-    res.supported = false;
-    res.ok = false;
-    res.platform_note = "unsupported platform";
-#endif
 
     return res;
 }
 
 bool release_file_mapped_working_set(const void* addr, size_t bytes) noexcept {
     if (addr == nullptr || bytes == 0u) return false;
-#if defined(__linux__) || defined(__APPLE__)
     const long page_sz = ::sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) return false;
     const uintptr_t p_sz = static_cast<uintptr_t>(page_sz);
@@ -784,11 +685,6 @@ bool release_file_mapped_working_set(const void* addr, size_t bytes) noexcept {
     const uintptr_t aligned = raw & ~(p_sz - 1u);
     const size_t adj_len = bytes + static_cast<size_t>(raw - aligned);
     return ::madvise(reinterpret_cast<void*>(aligned), adj_len, MADV_DONTNEED) == 0;
-#else
-    (void) addr;
-    (void) bytes;
-    return false;
-#endif
 }
 
 } // namespace strata::nemochonk

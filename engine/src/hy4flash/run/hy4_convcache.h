@@ -12,15 +12,9 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
-#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #include "hy4_graph.hip.h"
 
@@ -327,40 +321,22 @@ private:
         }
     }
     static int open_write(const std::string& p) {
-#ifdef _WIN32
-        return ::_open(p.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
-#else
         return ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-#endif
     }
     static int open_read(const std::string& p) {
-#ifdef _WIN32
-        return ::_open(p.c_str(), _O_RDONLY | _O_BINARY);
-#else
         return ::open(p.c_str(), O_RDONLY);
-#endif
     }
     static bool close_fd(int fd) {
-#ifdef _WIN32
-        return ::_close(fd) == 0;
-#else
         return ::close(fd) == 0;
-#endif
     }
     static bool wr(int fd, const void* p, size_t n) {
         const uint8_t* b = (const uint8_t*)p;
         while (n > 0) {
-#ifdef _WIN32
-            unsigned chunk = (unsigned)std::min<size_t>(n, 1u << 30);
-            int w = ::_write(fd, b, chunk);
-            if (w <= 0) return false;
-#else
             ssize_t w = ::write(fd, b, n);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
                 return false;
             }
-#endif
             b += w;
             n -= (size_t)w;
         }
@@ -368,16 +344,6 @@ private:
     }
     static bool rd(int fd, uint64_t off, void* p, size_t n) {
         uint8_t* b = (uint8_t*)p;
-#ifdef _WIN32
-        if (::_lseeki64(fd, (__int64)off, SEEK_SET) < 0) return false;
-        while (n > 0) {
-            unsigned chunk = (unsigned)std::min<size_t>(n, 1u << 30);
-            int g = ::_read(fd, b, chunk);
-            if (g <= 0) return false;
-            b += g;
-            n -= (size_t)g;
-        }
-#else
         while (n > 0) {
             ssize_t g = ::pread(fd, b, n, (off_t)off);
             if (g <= 0) {
@@ -388,7 +354,6 @@ private:
             off += (uint64_t)g;
             n -= (size_t)g;
         }
-#endif
         return true;
     }
     bool d2f(int fd, const void* src, size_t n) {

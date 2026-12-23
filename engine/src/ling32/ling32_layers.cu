@@ -13,11 +13,7 @@
 #include <cstdlib>
 
 // AMD only (kda_chunk_seq2_kernel): an empty asm that takes and returns the values, so the instructions that use them cannot be scheduled ahead of it
-#if defined(STRATA_USE_HIP)
-#define L32_DEP_BARRIER(a, b, c, d, e) asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d), "+v"(e))
-#else
 #define L32_DEP_BARRIER(a, b, c, d, e) ((void)0)
-#endif
 
 namespace strata::ling32::gpu {
 namespace {
@@ -1093,11 +1089,7 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
 //   * every block redoes the (tiny) rmsnorm with the identical code (256 threads, same reduction order) into shared memory; block 0 writes `cur` for the experts;
 //   * 8 rows of the gate matrix per block, one warp per row, all 20 weight float4 of a lane loaded up front (memory-level parallelism) and summed in the same order as gemv_f32_kernel;
 //   * the last block to finish (atomic counter, self-resetting) routes: group scores, top groups, top-8 by warp argmax rounds, weights.
-#if defined(STRATA_USE_HIP)
-#define L32_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // the data of other blocks, read after their fence
-#else
 #define L32_LDCG(p) __ldcg(p)
-#endif
 constexpr int RF_D = 2560, RF_E = 512, RF_KV = RF_D / 128;
 __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const float* __restrict__ gamma, float eps, float* cur, const float* __restrict__ gate_w,
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
@@ -1620,11 +1612,7 @@ int g_kda_chunk_force = 0;
 static bool kda_seq2_on() {
     static const int v = [] {
         if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
-#if defined(STRATA_USE_HIP)
-        return 1;
-#else
         return 0;
-#endif
     }();
     return v != 0;
 }
@@ -1784,11 +1772,7 @@ int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 static int alflb_look_default() {
     const char* e = std::getenv("STRATA_L32_ALFLB_LOOKAHEAD");
     if (e && e[0]) return std::atoi(e) != 0;
-#if defined(STRATA_USE_HIP)
-    return 1;
-#else
     return 0;
-#endif
 }
 int g_alflb_look = alflb_look_default();
 

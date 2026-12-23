@@ -30,31 +30,18 @@
 
 // Loader fix: `fseek`/`ftell` are 32-bit on Windows by default (and the pack is 42.9 GB), and the 64-bit
 // spelling is not the same on the two platforms the engine builds for.
-#ifdef _WIN32
-#define STRATA_FSEEK64(f, o) _fseeki64((f), (long long) (o), SEEK_SET)
-#else
 #define STRATA_FSEEK64(f, o) fseeko((f), (off_t) (o), SEEK_SET)
-#endif
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#ifdef __linux__
 #include <sched.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
-#endif
 #include <unistd.h>
 #include <linux/mman.h>
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
-#endif
 #endif
 
 namespace strata::core {
@@ -74,13 +61,7 @@ struct SharedArenaHeader {
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
-#ifdef _WIN32
-// Shared-section views: MapViewOfFile address -> the section handle, so release() unmaps and closes instead of VirtualFree.
-std::mutex g_views_mu;
-std::map<void*, HANDLE> g_views;
-#endif
 
-#ifndef _WIN32
 // MemAvailable and, in a cgroup v2 group with a limit, the room left under it; ~0 when neither can be read
 uint64_t free_ram_room() {
     uint64_t room = ~uint64_t{0};
@@ -117,9 +98,7 @@ uint64_t free_ram_room() {
     }
     return room;
 }
-#endif
 
-#ifndef _WIN32
 // bytes in free blocks of 2 MiB or more (/proc/buddyinfo, order >= 9): what MADV_HUGEPAGE can get without compaction
 uint64_t free_huge_bytes() {
     uint64_t total = 0;
@@ -146,13 +125,7 @@ uint64_t free_huge_bytes() {
     }
     return total;
 }
-#endif
 
-#if defined(_WIN32)
-// defined below (the Windows STRATA_NUMA_ARENA=1 slice placement): whether the placement can run on this host and
-// pack - reserve() checks it before giving up large pages, so a host or pack it cannot serve keeps them.
-bool numa_arena_usable(uint64_t bytes);
-#endif
 
 // A 2 MB-aligned reservation.  Large pages first, then the largest alignment the OS will give us for free.
 // A non-empty shared_file instead maps one file whose first 4 KiB identify the pack and whose remaining bytes
@@ -164,186 +137,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     mapping_base = nullptr;
     mapping_bytes = 0;
 
-#ifdef _WIN32
-    if (!shared_file.empty()) {
-        // The shared arena on Windows is a named, pagefile-backed section (CreateFileMappingW) that every engine of the
-        // replicas opens by name: "win:Local\\strata-replicas-<server pid>" (a name without the prefix is used as it is).
-        // The first engine creates it at the full size, the others open it; it lives while any process holds a handle or
-        // a view, so a replica that restarts joins the same pages.  The first 4 KiB are the same header as on Linux (the
-        // pack hash, the size, the load state word); a new section is all zeros, so "no magic" means "nobody has been
-        // here" - two engines that both find it empty write the same header.
-        if (shared_pack_hash == 0) {
-            note = "shared arena requires a nonzero pack hash";
-            return nullptr;
-        }
-        if (bytes > UINT64_MAX - kSharedArenaHeaderBytes) {
-            note = "shared arena size overflows its header";
-            return nullptr;
-        }
-        const uint64_t file_bytes = bytes + kSharedArenaHeaderBytes;
-        std::string nm = shared_file.rfind("win:", 0) == 0 ? shared_file.substr(4) : shared_file;
-        std::wstring wname(nm.begin(), nm.end());
-        // the section is committed memory (RAM plus pagefile) from the moment it exists: say so before taking it
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof ms;
-        if (GlobalMemoryStatusEx(&ms) && file_bytes + (2ull << 30) > ms.ullAvailPageFile) {
-            HANDLE probe = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wname.c_str());   // (already there: nothing new is committed)
-            if (probe == nullptr) {
-                note = "not enough free memory (RAM + pagefile) for the shared arena " + nm + ": it needs " +
-                       std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB and " +
-                       std::to_string((unsigned long long) (ms.ullAvailPageFile >> 20)) + " MiB are available (2 GiB are kept back)";
-                return nullptr;
-            }
-            CloseHandle(probe);
-        }
-        HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD) (file_bytes >> 32),
-                                      (DWORD) (file_bytes & 0xffffffffu), wname.c_str());
-        if (h == nullptr) {
-            note = "cannot create shared arena section " + nm + ": Windows error " + std::to_string((unsigned long long) GetLastError());
-            return nullptr;
-        }
-        void* view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);   // (0: the whole section, as big as it was created)
-        if (view == nullptr) {
-            const DWORD e = GetLastError();
-            CloseHandle(h);
-            note = "cannot map shared arena section " + nm + ": Windows error " + std::to_string((unsigned long long) e);
-            return nullptr;
-        }
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(view, &mbi, sizeof mbi) == 0 || (uint64_t) mbi.RegionSize < file_bytes) {
-            UnmapViewOfFile(view);
-            CloseHandle(h);
-            note = "shared arena section " + nm + " is smaller than the " + std::to_string((unsigned long long) file_bytes) +
-                   " B this engine needs (including its header)";
-            return nullptr;
-        }
-        auto* hdr = static_cast<SharedArenaHeader*>(view);
-        bool empty = true;
-        for (char c : hdr->magic) empty = empty && c == 0;
-        if (empty) {
-            SharedArenaHeader fresh{};
-            std::memcpy(fresh.magic, kSharedArenaMagic, sizeof fresh.magic);
-            fresh.version = 1;
-            fresh.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
-            fresh.arena_bytes = bytes;
-            fresh.pack_hash = shared_pack_hash;
-            // fields after the magic first, the magic last: an engine that sees the magic sees a complete header (the
-            // state word, reserved[0], stays zero)
-            std::memcpy(reinterpret_cast<char*>(hdr) + sizeof fresh.magic, reinterpret_cast<char*>(&fresh) + sizeof fresh.magic,
-                        sizeof fresh - sizeof fresh.magic);
-            MemoryBarrier();
-            std::memcpy(hdr->magic, fresh.magic, sizeof fresh.magic);
-        } else {
-            // (an engine that arrives in the instant between another one's header fields and its magic never sees a
-            // half header: the magic is written last)
-            if (std::memcmp(hdr->magic, kSharedArenaMagic, sizeof hdr->magic) != 0 || hdr->version != 1 ||
-                hdr->header_bytes != kSharedArenaHeaderBytes || hdr->arena_bytes != bytes) {
-                UnmapViewOfFile(view);
-                CloseHandle(h);
-                note = "shared arena section " + nm + " has an incompatible or missing header";
-                return nullptr;
-            }
-            if (hdr->pack_hash != shared_pack_hash) {
-                char b[256];
-                std::snprintf(b, sizeof b, "shared arena %s was written for pack hash %016llx, expected %016llx", nm.c_str(),
-                              (unsigned long long) hdr->pack_hash, (unsigned long long) shared_pack_hash);
-                UnmapViewOfFile(view);
-                CloseHandle(h);
-                note = b;
-                return nullptr;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(g_views_mu);
-            g_views[view] = h;
-        }
-        mapping_base = view;
-        mapping_bytes = file_bytes;
-        got = PageBacking::NormalPages;
-        note = "shared section " + nm + " (pack hash checked)";
-        return static_cast<uint8_t*>(view) + kSharedArenaHeaderBytes;
-    }
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege.  Having it assigned to the account is not enough: the
-    // PROCESS must enable it in its own token (AdjustTokenPrivileges) before VirtualAlloc, or the call fails.
-    // An account without the assignment, or a failure to enable, leaves the process as it was: VirtualAlloc
-    // then refuses and the 4 KB fallback below runs - that is the EXPECTED outcome on a desktop.
-    {
-        HANDLE tok = nullptr;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
-            TOKEN_PRIVILEGES tp{};
-            tp.PrivilegeCount = 1;
-            if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
-                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                if (!AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() != ERROR_NOT_ALL_ASSIGNED)
-                    (void) 0;   // nothing actionable: the large-page attempt below reports the outcome
-            }
-            CloseHandle(tok);
-        }
-    }
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege; a normal account does not have it and VirtualAlloc then
-    // fails with ERROR_PRIVILEGE_NOT_HELD.  That is the EXPECTED outcome on a desktop, not an error.
-    SIZE_T large = GetLargePageMinimum();
-    // A/B switch: STRATA_NO_LARGEPAGES=1 skips the large-page attempt, same run, same boot.
-    // STRATA_NUMA_ARENA=1 skips it too - but only when the slice placement can actually run (the switch set, a
-    // native layout it can place, two NUMA nodes): a 2 MB large page cannot split a role across sockets (a
-    // [gate | up | down] role is ~512-614 KiB), so per-slice placement needs 4 KB pages - the same reason the
-    // Linux twin asks for MADV_NOHUGEPAGE.  A host or pack the placement cannot serve keeps its large pages.
-    const bool numa_arena = numa_placeable && numa_arena_usable(bytes);
-    if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr && !numa_arena) {
-        // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
-        // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
-        // Round up: the slack is under 2 MB and the tail stays unused.
-        const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
-        // Chunked commit: a single MEM_LARGE_PAGES call for the whole arena asks the large-page pool for the
-        // full 19-20 GB in ONE contiguous run and is refused with 1450 (ERROR_NO_SYSTEM_RESOURCES) on a
-        // desktop whose free physical memory cannot cover it contiguously - measured on a 32 GB RTX 2070
-        // machine with SeLockMemoryPrivilege held (SYSTEM token): the 20,153,630,720 B arena was refused
-        // outright, while smaller pieces succeed.  Reserve the VA range plain and commit it with large pages
-        // in pieces: each piece only needs its own contiguity, the VA stays one block, and the arena's
-        // single-pointer users see no difference.  All-or-nothing: a refused piece releases the whole
-        // reservation and the 4 KB fallback below runs, so no mixed backing ever reaches the PageBacking
-        // consumers (each of them treats LargePages and NormalPages differently).
-        void* rsv = VirtualAlloc(nullptr, lbytes + large, MEM_RESERVE, PAGE_READWRITE);
-        if (rsv) {
-            // MEM_LARGE_PAGES commits must be large-page-aligned; MEM_RESERVE only guarantees 64 KB granular.
-            uint8_t* lbase = (uint8_t*) (((uintptr_t) rsv + (uintptr_t) large - 1) & ~((uintptr_t) large - 1));
-            const SIZE_T kChunk = (SIZE_T) 1 << 29;   // 512 MiB a piece: 1/40th of the arena per commit
-            SIZE_T done = 0;
-            for (; done < lbytes; done += kChunk) {
-                const SIZE_T part = (std::min)(kChunk, lbytes - done);
-                if (VirtualAlloc(lbase + done, part, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) == nullptr) break;
-            }
-            if (done >= lbytes) {
-                got = PageBacking::LargePages;
-                note = "large pages (" + std::to_string((unsigned long long) large) + " B, " +
-                       std::to_string((unsigned long long) (lbytes / kChunk)) + " pieces)";
-                return lbase;
-            }
-            // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
-            // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
-            const DWORD piece_err = GetLastError();
-            const SIZE_T got_bytes = done;
-            VirtualFree(rsv, 0, MEM_RELEASE);
-            note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B in " +
-                   std::to_string((unsigned long long) kChunk) + " B pieces (GetLargePageMinimum=" +
-                   std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-                   std::to_string((unsigned long long) piece_err) + " at " +
-                   std::to_string((unsigned long long) got_bytes) + " B); using 4 KB pages";
-        } else {
-            note = "large pages refused: no VA for the reserve (VirtualAlloc error " +
-                   std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
-        }
-    } else if (numa_arena) {
-        note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
-    } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
-        note = "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
-    } else {
-        note = "this system has no large-page minimum; using 4 KB pages";
-    }
-    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    got = PageBacking::NormalPages;
-    return p;
-#else
     if (!shared_file.empty()) {
         if (shared_pack_hash == 0) {
             note = "shared arena requires a nonzero pack hash";
@@ -441,7 +234,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // tmpfs: take the pages now (ftruncate only sets the length).  With /dev/shm too small the load would die with a bus
         // error part-way; here a full tmpfs is a plain error at start, for every engine that maps the file (pages already
         // taken cost nothing), and the server then starts its replicas with private copies.  A file on a disk stays sparse.
-#ifdef __linux__
         {
             struct statfs sf{};
             if (fstatfs(fd, &sf) == 0 && (unsigned long) sf.f_type == 0x01021994ul) {
@@ -469,7 +261,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 }
             }
         }
-#endif
         void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const int e = errno;
         close(fd);
@@ -580,31 +371,11 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";
     }
     return p;
-#endif
 }
 
 void release(void* p, uint64_t bytes) {
     if (!p) return;
-#ifdef _WIN32
-    (void) bytes;
-    HANDLE section = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_views_mu);
-        auto it = g_views.find(p);
-        if (it != g_views.end()) {
-            section = it->second;
-            g_views.erase(it);
-        }
-    }
-    if (section != nullptr) {          // a shared-section view: the pages stay while another engine has the section
-        UnmapViewOfFile(p);
-        CloseHandle(section);
-        return;
-    }
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
     munmap(p, bytes);
-#endif
 }
 
 }  // namespace
@@ -659,39 +430,6 @@ int arena_pin_cap_gib() {
 }
 
 namespace {
-#ifdef _WIN32
-// #243: how much of the arena the sliced registration may pin on Windows when the whole arena was refused.
-// Page-locked memory the GPU maps is charged to its shared (non-local) WDDM segment; pinned slice by slice until
-// the driver refused one (28 GiB of a 63 GB PC), that segment was left full and every later cudaMalloc failed
-// "out of memory".  4 GiB of the budget stay free for what the engine allocates after the arena; without the DXGI
-// numbers, RAM/2 - 8 GiB (the budget is about half the RAM).  False: no limit could be worked out.
-bool sliced_pin_limit(uint64_t& limit, std::string& why) {
-    constexpr uint64_t GiB = 1ull << 30;
-    char buf[256];
-    int dev = 0;
-    cudaDeviceProp p{};
-    uint64_t budget = 0, usage = 0;
-    std::string err = "no CUDA device properties";
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-        strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
-        limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
-        std::snprintf(buf, sizeof buf, "the GPU's shared-memory budget %.1f GiB - %.1f GiB in use - 4 GiB",
-                      (double) budget / GiB, (double) usage / GiB);
-        why = buf;
-        return true;
-    }
-    (void) cudaGetLastError();
-    const uint64_t ram = strata::platform::total_physical_memory();
-    if (ram == 0) {
-        why = err + "; total_physical_memory unavailable";
-        return false;
-    }
-    limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;
-    std::snprintf(buf, sizeof buf, "%s: RAM/2 - 8 GiB of %.1f GiB", err.c_str(), (double) ram / GiB);
-    why = buf;
-    return true;
-}
-#endif
 }  // namespace
 
 namespace {
@@ -703,247 +441,12 @@ std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
     return b;
 }
 
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-// #3431.  On Windows the HIP runtime gives every cudaHostRegister'ed range a second address for the GPU (its alias), and it
-// takes any host pointer inside that alias for the registered memory.  Unlike the addresses of cudaMalloc, the alias is not
-// reserved in the process's own address space, so a thread stack, a heap block or a mapping can be placed there.  In about one
-// engine start in ten one was (the stack of the thread that pins the arena): a cudaMemcpy from a local variable then read the
-// arena, a copy back into one wrote the arena, and every long prompt was read wrong until the process ended, with no error.
-// So the alias range is reserved here (address space only, nothing committed), and a range whose alias already covers memory
-// in use is not kept: true when the alias is clear (or there is none), with its reservations added to `claims`.  A runtime that
-// reserves the alias itself would have every range refused here, and logged.
-bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string& why) {
-    void* d = nullptr;
-    if (cudaHostGetDevicePointer(&d, host, 0) != cudaSuccess || d == nullptr || d == host) {
-        (void) cudaGetLastError();
-        return true;
-    }
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uint64_t gran = si.dwAllocationGranularity;                 // where VirtualAlloc can start a reservation
-    const uint64_t top = (uint64_t) si.lpMaximumApplicationAddress;  // nothing of the process lies above
-    const uint64_t a = (uint64_t) d, end = std::min<uint64_t>(a + n, top);
-    std::vector<void*> got;
-    MEMORY_BASIC_INFORMATION mbi;
-    char msg[256] = "";
-    // the granule the alias starts in: when it is free in front of the alias too, the reservation starts at its boundary, or a
-    // small allocation could still be placed there and reach into the alias
-    uint64_t at = a;
-    const uint64_t a0 = a & ~(gran - 1);
-    if (a0 < a && a0 < end && VirtualQuery((void*) a0, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE &&
-        (uint64_t) mbi.BaseAddress + mbi.RegionSize > a)
-        at = a0;
-    while (at < end) {
-        if (VirtualQuery((void*) at, &mbi, sizeof mbi) != sizeof mbi) {
-            std::snprintf(msg, sizeof msg, "VirtualQuery failed at %#llx", (unsigned long long) at);
-            break;
-        }
-        const uint64_t re = std::min<uint64_t>((uint64_t) mbi.BaseAddress + mbi.RegionSize, end);
-        const uint64_t idle_lo = g_idle_stack_lo.load(), idle_hi = g_idle_stack_hi.load();
-        const bool held = mbi.State == MEM_RESERVE && std::binary_search(g_held.begin(), g_held.end(), (uint64_t) mbi.AllocationBase);
-        const bool idle = mbi.State != MEM_FREE && idle_lo < idle_hi && (uint64_t) mbi.AllocationBase == idle_lo && re <= idle_hi;
-        if (held || idle) {
-            // held: main()'s reservation, kept for the life of the process.  idle: the first thread's stack, which only waits
-            at = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
-            continue;
-        }
-        if (mbi.State != MEM_FREE) {
-            ULONG_PTR lo = 0, hi = 0;
-            GetCurrentThreadStackLimits(&lo, &hi);
-            const bool own_stack = at < (uint64_t) hi && (uint64_t) lo < re;
-            const char* kind = own_stack ? "this thread's stack" : mbi.Type == MEM_IMAGE ? "a module" :
-                               mbi.Type == MEM_MAPPED ? "a mapped view" : "private memory";
-            std::snprintf(msg, sizeof msg, "the GPU alias [%#llx, +%llu MiB) of the range at %p covers memory in use at %#llx (%s, from %p)",
-                          (unsigned long long) a, (unsigned long long) (n >> 20), host, (unsigned long long) at, kind,
-                          mbi.AllocationBase);
-            break;
-        }
-        // a free piece that starts inside a granule shares it with an allocation: nothing new can start there
-        const uint64_t b = (at + gran - 1) & ~(gran - 1);
-        if (b < re) {
-            void* r = VirtualAlloc((void*) b, (SIZE_T) (re - b), MEM_RESERVE, PAGE_NOACCESS);
-            if (r == nullptr) {
-                std::snprintf(msg, sizeof msg, "could not reserve the GPU alias [%#llx, +%llu MiB) of the range at %p (error %lu)",
-                              (unsigned long long) a, (unsigned long long) (n >> 20), host, GetLastError());
-                break;
-            }
-            got.push_back(r);
-        }
-        at = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
-    }
-    if (msg[0] != '\0') {
-        for (void* g : got) VirtualFree(g, 0, MEM_RELEASE);
-        why = msg;
-        return false;
-    }
-    claims.insert(claims.end(), got.begin(), got.end());
-    return true;
-}
-#endif
 
 // after the ranges are unregistered
 void release_alias_claims(std::vector<void*>& claims) {
-#ifdef _WIN32
-    for (void* c : claims) VirtualFree(c, 0, MEM_RELEASE);
-#endif
     claims.clear();
 }
 
-#if defined(_WIN32)
-
-// node -> GROUP_AFFINITY for nodes 0 and 1 (the only shape the slice placement serves; a host with more
-// nodes gets its note saying only 0 and 1 were placed).  GetLogicalProcessorInformationEx(RelationNumaNode) is the documented
-// form; this SDK's NUMA_NODE_RELATIONSHIP names the affinity GroupMask (a GroupCount + GroupMask/GroupMasks union)
-// and every layout of the struct keeps it at the same offset, so GroupMask reads across SDK generations.  The older
-// GetNumaNodeProcessorMaskEx is not used: on Win10 19044 it writes a bare GROUP_AFFINITY per node (observed), which
-// reads back as garbage through the documented struct.  A node spanning several processor groups reports its first
-// group only; the touchers still run on that node's cores, which is what first-touch needs.
-struct NumaWinTopology {
-    GROUP_AFFINITY ga[2];
-    bool two_nodes = false;
-    int nodes_seen = 0;   // RelationNumaNode entries of this host (0 and 1 are the ones placed)
-};
-NumaWinTopology numa_win_topology() {
-    NumaWinTopology topo;
-    DWORD need = 0;
-    std::vector<char> buf;
-    bool ok = false;
-    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
-        ok = GetLogicalProcessorInformationEx(RelationNumaNode,
-                                              reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
-                                                  buf.empty() ? nullptr : buf.data()), &need) != 0;
-        if (!ok) {
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || need == 0) return topo;
-            buf.resize(need);
-        }
-    }
-    if (!ok || buf.empty()) return topo;
-    bool filled[2] = {false, false};
-    for (DWORD at = 0; at < need; ) {
-        auto* it = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
-        if (it->Size == 0 || at + it->Size > need) break;
-        if (it->Relationship == RelationNumaNode) {
-            ++topo.nodes_seen;
-            const DWORD n = it->NumaNode.NodeNumber;   // file by NodeNumber: the entry order is not defined
-            if (n < 2 && it->NumaNode.GroupMask.Mask != 0) {
-                topo.ga[n] = it->NumaNode.GroupMask;
-                filled[n] = true;
-            }
-        }
-        at += it->Size;
-    }
-    topo.two_nodes = filled[0] && filled[1];
-    return topo;
-}
-
-// STRATA_NUMA_ARENA=1 (the env the Linux slice placement of #6529 uses; the code paths are OS-disjoint): whether
-// the placement can run here - the switch set, a native layout it knows how to place, and two NUMA nodes.  Every
-// cost the switch carries (the large-page skip in reserve(), the 4 KB touch below) checks this, so a host or a
-// pack the placement cannot serve keeps its default path, large pages included.
-bool numa_arena_usable(uint64_t bytes) {
-    const char* env = std::getenv("STRATA_NUMA_ARENA");
-    if (env == nullptr || env[0] != '1' || bytes == 0) return false;
-    const auto& lay = strata::kernels::cpu::expert_layout();
-    return lay.native && lay.n_layers > 0 && lay.n_expert > 0 && lay.fmt.size() == (size_t) lay.n_layers &&
-           lay.total <= bytes && numa_win_topology().two_nodes;
-}
-
-// STRATA_NUMA_ARENA=1, the Windows twin of the Linux slice placement (#6529, from the Windows evidence in
-// Niko1221/Strata#6023 and mw00/project-maya#56): place Slice 0 and Slice 1 of every expert's [gate | up | down]
-// roles on NUMA nodes 0 and 1 BEFORE cudaHostRegister pins the pages.  Windows has no madvise/mempolicy; the
-// mechanism is the documented first-touch preference (a demand-zero page prefers the node of the CPU that faults
-// it, falling back to another node when that one runs out), reached through processor groups: SetThreadAffinityMask
-// cannot address a second group (36+36 logical CPUs make two on the measurement host), and the #56-era "first-touch
-// does not follow the touching thread" measurement was its pin masks collapsing into group 0 through exactly that
-// plus a wrong struct marshal.  Measured on 2x E5-2696 v3, Win10 19044 (#6023, 2026-11-22): placement follows the
-// touching thread at run granularity >= 128 KB (128 KB / 256 KB / 512 KB alternating blocks and contiguous halves
-// all land ~50/50 on a QueryWorkingSetEx scan, preserved through cudaHostRegister Portable|Mapped), below that the
-// first 2 MB follow it and the rest collapses onto one node.  The per-role halves this function touches are
-// ~256-307 KB, inside the working zone; 8 workers a node saturate the fault path (a 56.2 GiB arena places in 15 s).
-// Commit shape does not matter (one-shot commit, per-page VirtualAllocExNuma: identical distributions), so
-// reserve()'s allocation stays exactly as it is.
-//
-// Called from the first constructor and the Deferred one, whose arenas use the packed expert layout
-// expert_layout().blob_offset.  The ByNeed constructor is NOT called: pin-by-need pads every blob to a 4 KiB
-// stride (ArenaExpertSource's PadMap, so any set of blobs can register exactly) and moves the destination
-// offsets - placing the packed layout there would misplace every blob after the first one.
-void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) {
-    const char* env = std::getenv("STRATA_NUMA_ARENA");
-    if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
-    const auto& lay = strata::kernels::cpu::expert_layout();
-#if defined(STRATA_HAVE_Q4S)
-    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
-#else
-    if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
-#endif
-        lay.total > bytes) {
-        note += "; STRATA_NUMA_ARENA=1: the pack layout is not one this placement can serve (native expert blobs "
-                "required), the switch was ignored";
-        return;
-    }
-    const NumaWinTopology topo = numa_win_topology();
-    if (!topo.two_nodes) {
-        note += "; STRATA_NUMA_ARENA=1: one NUMA node (or the topology query failed), slice placement not needed";
-        return;
-    }
-    const char* extra_nodes = topo.nodes_seen > 2 ? "; more nodes seen, 0 and 1 placed" : "";
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr int kWorkersPerNode = 8;
-    constexpr uint64_t kPage = 4096;
-    std::atomic<int> pin_failures = 0;   // touchers that could not be pinned to their node's group
-    std::vector<std::thread> th;
-    th.reserve(2 * kWorkersPerNode);
-    bool spawned_all = true;
-    for (int k = 0; k < 2 && spawned_all; ++k) {
-        for (int w = 0; w < kWorkersPerNode && spawned_all; ++w) {
-            try {
-                th.emplace_back([base, &lay, k, w, &topo, &pin_failures]() {
-                    if (!SetThreadGroupAffinity(GetCurrentThread(), &topo.ga[(size_t) k], nullptr))
-                        ++pin_failures;
-                    // the same page math as the Linux twin: within each role, the page-aligned first half is
-                    // slice 0 (node 0) and the second half is slice 1 (node 1); a role's halves are ~256-307 KB
-                    for (int64_t l = w; l < lay.n_layers; l += kWorkersPerNode) {
-                        const auto& fm = lay.fmt[(size_t) l];
-                        const uint64_t blob = lay.blob_bytes(l);
-                        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
-                        for (int64_t e = 0; e < lay.n_expert; ++e) {
-                            uint64_t start = lay.blob_offset(l, e);
-                            for (int r = 0; r < 3; ++r) {
-                                const uint64_t mid = start + per[r] / 2, end = start + per[r];
-                                const uint64_t lo = k == 0 ? (start & ~(kPage - 1)) : ((mid + kPage - 1) & ~(kPage - 1));
-                                const uint64_t hi = k == 0 ? ((mid + kPage - 1) & ~(kPage - 1)) : (end & ~(kPage - 1));
-                                for (uint64_t at = lo; at < hi; at += kPage)
-                                    ((volatile uint8_t*) base)[at] = 0;
-                                start = end;
-                            }
-                        }
-                    }
-                });
-            } catch (const std::exception&) {   // a worker could not start: join what exists and say the placement is partial
-                spawned_all = false;
-            }
-        }
-    }
-    for (auto& t : th) t.join();
-    // Touch the trailing spare blob so the entire arena is faulted before cudaHostRegister (a few pages, touched
-    // from the calling thread: far below the placement's own measurement noise)
-    for (uint64_t at = lay.total & ~(kPage - 1); at < bytes; at += kPage)
-        ((volatile uint8_t*) base)[at] = 0;
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    char msg[288];
-    const int failures = pin_failures.load(std::memory_order_relaxed);
-    if (!spawned_all || failures != 0)
-        std::snprintf(msg, sizeof msg,
-                      "; STRATA_NUMA_ARENA=1: WARNING: slice placement partial (%d toucher(s) off-node%s); "
-                      "the pages the missing workers own stay unpinned", failures,
-                      spawned_all ? "" : "; a worker could not start");
-    else
-        std::snprintf(msg, sizeof msg,
-                      "; NUMA slice-placed (STRATA_NUMA_ARENA=1: slice 0 -> node 0, slice 1 -> node 1 in %.2f s%s)", secs,
-                      extra_nodes);
-    note += msg;
-}
-#elif defined(__linux__)
 // STRATA_NUMA_ARENA=1: place Slice 0 and Slice 1 of every expert's [gate | up | down] roles on NUMA nodes 0 and 1
 // before cudaHostRegister locks the pages in place. Toucher threads override any inherited MPOL_INTERLEAVE policy
 // (such as numactl --interleave=all) with MPOL_DEFAULT on their pinned CPU core so first-touch allocates on the
@@ -1015,49 +518,29 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     std::snprintf(msg, sizeof msg, "; NUMA slice-placed (STRATA_NUMA_ARENA=1: slice 0 -> node 0, slice 1 -> node 1 in %.2f s)", secs);
     note += msg;
 }
-#endif
 
 // pin_register for the arena's ranges.  Windows HIP: a range whose GPU alias covers memory in use is unregistered again and
 // reported as refused, so the caller's "the driver refused it" path applies to it (#3431).
-#if defined(__linux__)
 // every range start registered here, for unregister_arena_ranges (kfd_quiet.hpp, EXIT); bookkeeping only
 std::mutex g_reg_mu;
 std::vector<void*> g_reg_starts;
-#endif
 
 // `alias_rejected` (optional): set when the #3431 alias check, not the driver, rejected the range.  `keep_rejected`: such a
 // range stays registered (and unused), for the caller to unregister; see pin by need.  Only the first rejection is logged.
 cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n, bool* alias_rejected = nullptr, bool keep_rejected = false) {
     const cudaError_t e = pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
-#if defined(__linux__)
     if (e == cudaSuccess) {
         std::lock_guard<std::mutex> lk(g_reg_mu);
         g_reg_starts.push_back(p);
     }
-#endif
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-    std::string why;
-    if (e == cudaSuccess && !claim_alias(p, n, arena.alias_claims, why)) {
-        if (!keep_rejected) (void) pin_unregister(p);
-        (void) cudaGetLastError();
-        if (arena.note.find("(#3431)") == std::string::npos) {
-            std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
-            arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
-        }
-        if (alias_rejected) *alias_rejected = true;
-        return cudaErrorMemoryAllocation;
-    }
-#else
     (void) arena;
     (void) alias_rejected;
     (void) keep_rejected;
-#endif
     return e;
 }
 }  // namespace
 
 int unregister_arena_ranges() {
-#if defined(__linux__)
     std::lock_guard<std::mutex> lk(g_reg_mu);
     int n = 0;
     for (void* p : g_reg_starts)
@@ -1065,9 +548,6 @@ int unregister_arena_ranges() {
     (void) cudaGetLastError();
     g_reg_starts.clear();
     return n;
-#else
-    return 0;
-#endif
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, uniform_bounds(bytes, slice)) {
@@ -1078,53 +558,6 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                          uint64_t max_pinned_bytes, const std::string& shared_file,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     if (bytes == 0) return;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (shared_file.empty() && strata::core::halo_q4_active()) {
-        const char* pin_env = std::getenv("STRATA_ARENA_PIN_GIB");
-        const bool explicit_none = pin_env != nullptr && std::string(pin_env) == "none";
-        bool fit = !explicit_none;
-        uint64_t safe_cap = max_pinned_bytes;
-        const int env_gib = arena_pin_cap_gib();
-        if (safe_cap == 0 && env_gib > 0) safe_cap = (uint64_t) env_gib << 30;
-        if (safe_cap > 0 && bytes > safe_cap) fit = false;
-#ifdef _WIN32
-        uint64_t win_lim = 0;
-        std::string win_why;
-        if (fit && sliced_pin_limit(win_lim, win_why) && bytes > win_lim) fit = false;
-#else
-        const uint64_t room = free_ram_room();
-        if (fit && room != ~uint64_t{0} && bytes + (8ull << 30) > room) fit = false;
-#endif
-        if (fit) {
-            void* hp = nullptr;
-            unsigned int hflags = hipHostMallocMapped;
-#ifdef hipHostMallocCoherent
-            hflags |= hipHostMallocCoherent;
-#endif
-            hipError_t he = hipHostMalloc(&hp, (size_t) bytes, hflags);
-            if (he != hipSuccess) {
-                (void) hipGetLastError();
-                he = hipHostMalloc(&hp, (size_t) bytes, hipHostMallocMapped);
-            }
-            if (he == hipSuccess && hp != nullptr) {
-                void* dp = nullptr;
-                if (hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess && dp != nullptr) {
-                    base = hp;
-                    mapping_base = hp;
-                    mapping_bytes = bytes;
-                    backing = PageBacking::PinnedByCuda;
-                    registered_bytes = bytes;
-                    note = "Strix Halo zero-copy coherent GTT (hipHostMallocMapped|Coherent, STRATA_HALO_Q4=1)";
-                    return;
-                }
-                (void) hipGetLastError();
-                (void) hipHostFree(hp);
-            } else {
-                (void) hipGetLastError();
-            }
-        }
-    }
-#endif
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
                       /*numa_placeable=*/true);
     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
@@ -1135,16 +568,8 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         mapping_bytes = bytes;
     }
 
-#if defined(_WIN32)
-    // STRATA_NUMA_ARENA=1 places the slices first: the twin touches every page from node-pinned threads, so the
-    // pages are resident when they register - the cost the comment below warns about, measured at ~90 ms per
-    // 512 MB in the M1 prototype; a partial tier pays it once at start and buys per-slice node locality for it.
-    if (base && shared_state == nullptr && backing == PageBacking::NormalPages)
-        place_arena_numa_slices_win(base, bytes, note);
-#elif defined(__linux__)
     if (base && shared_state == nullptr && backing == PageBacking::NormalPages)
         place_arena_numa_slices(base, bytes, note);
-#endif
     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
     // that has already been faulted in page by page is far more expensive to register and may fail outright.
     if (base && arena_no_register()) {
@@ -1187,23 +612,6 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-        // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
-        // Cap auto pinned RAM to 85% of that limit so hipHostRegister never stalls (overflow stays safely in pageable RAM).
-        if (env_gib != 0) {
-            if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-                unsigned long long pages = 0;
-                if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
-                    const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
-                    if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) {
-                        cap = ttm_cap;
-                        cap_why = "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
-                    }
-                }
-                std::fclose(tf);
-            }
-        }
-#endif
         const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
         const cudaError_t e = capped ? cudaSuccess :
             register_range(*this, base, bytes);
@@ -1217,12 +625,6 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             bool limited = capped;
             uint64_t limit = cap;
             std::string limit_why;
-#ifdef _WIN32
-            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto): not up to the driver's refusal but below the shared-memory
-            // budget, for a PC where the full sliced pin leaves WDDM refusing later allocations.  Not the default: a
-            // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
-            if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
-#endif
             for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                 const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
                 if (limited && (off > limit || n > limit - off)) break;
@@ -1306,33 +708,13 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     // queries sliced_pin_limit() (falling back to 29 GiB if unavailable or 0), and 0 removes the cap.
     const int env_gib = arena_pin_cap_gib();
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
-#ifdef _WIN32
-    constexpr bool kWinHost = true;
-#else
     constexpr bool kWinHost = false;
-#endif
     bool auto_lim_ok = false;
     uint64_t auto_lim_bytes = 0;
     std::string auto_lim_why;
-#ifdef _WIN32
-    if (by_need_needs_auto_limit(kWinHost, none, env_gib, max_pinned_bytes))
-        auto_lim_ok = sliced_pin_limit(auto_lim_bytes, auto_lim_why);
-#endif
     const ByNeedCapDecision cap_decision = resolve_by_need_cap(
         kWinHost, none, env_gib, max_pinned_bytes, auto_lim_ok, auto_lim_bytes, auto_lim_why);
     uint64_t cap = cap_decision.cap_bytes;
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-    if (!none && env_gib != 0) {
-        if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-            unsigned long long pages = 0;
-            if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
-                const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
-                if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) cap = ttm_cap;
-            }
-            std::fclose(tf);
-        }
-    }
-#endif
     constexpr uint64_t kPage = 4096;
     std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
     uint64_t total = 0;
@@ -1432,15 +814,8 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
         mapping_base = base;
         mapping_bytes = bytes;
     }
-#if defined(_WIN32)
-    // Slice placement before the per-layer registration pipeline faults anything (see the first constructor).
-    // No shared_state check: this constructor takes no shared file, the arena is always process-private.
-    if (base && backing == PageBacking::NormalPages)
-        place_arena_numa_slices_win(base, bytes, note);
-#elif defined(__linux__)
     if (base && backing == PageBacking::NormalPages)
         place_arena_numa_slices(base, bytes, note);
-#endif
     slice_bytes = 1;   // sliced: one registration per layer
 }
 
@@ -1519,73 +894,7 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
                               const std::atomic<int>* ready) {
     LoadStats st;
     st.ok = false;
-#ifdef _WIN32
-    constexpr uint64_t kAlign = 4096;
-    if (((uintptr_t) dst % kAlign) != 0 || chunk == 0 || chunk % kAlign != 0) return st;
-    struct Piece { uint64_t off, n; int layer; };
-    std::vector<Piece> pieces;
-    uint64_t bytes = 0;
-    for (size_t L = 0; L < layer_off.size(); ++L) {
-        if (layer_off[L] % kAlign != 0 || layer_bytes[L] % kAlign != 0) return st;
-        for (uint64_t p = 0; p < layer_bytes[L]; p += chunk)
-            pieces.push_back({layer_off[L] + p, std::min<uint64_t>(chunk, layer_bytes[L] - p), (int) L});
-        bytes += layer_bytes[L];
-    }
-    if (threads < 1) threads = 1;
-    const auto t0 = std::chrono::steady_clock::now();
-    std::atomic<size_t> next{0};
-    std::mutex err_mu;
-    std::string err;
-    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::vector<wchar_t> wpath((size_t) (std::max)(wide, 1), L'\0');
-    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
-    auto worker = [&]() {
-        HANDLE h = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            std::lock_guard<std::mutex> g(err_mu);
-            if (err.empty())
-                err = "cannot open " + path + " unbuffered (error " + std::to_string((unsigned long long) GetLastError()) + ")";
-            next = pieces.size();
-            return;
-        }
-        for (;;) {
-            const size_t i = next.fetch_add(1);
-            if (i >= pieces.size()) break;
-            if (ready != nullptr)      // the slice must be registered before its pages are touched
-                while (ready->load(std::memory_order_acquire) <= pieces[i].layer + 1) std::this_thread::yield();
-            OVERLAPPED ov{};
-            ov.Offset = (DWORD) pieces[i].off;
-            ov.OffsetHigh = (DWORD) (pieces[i].off >> 32);
-            DWORD got = 0;
-            if (!ReadFile(h, dst + pieces[i].off, (DWORD) pieces[i].n, &got, &ov) || got != pieces[i].n) {
-                std::lock_guard<std::mutex> g(err_mu);
-                if (err.empty())
-                    err = "short unbuffered read at offset " + std::to_string(pieces[i].off) + ": got " + std::to_string(got) +
-                          " of " + std::to_string(pieces[i].n) + " B (error " +
-                          std::to_string((unsigned long long) GetLastError()) + ")";
-                next = pieces.size();
-                break;
-            }
-        }
-        CloseHandle(h);
-    };
-    std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& t : pool) t.join();
-    st.layers = layer_off.size();
-    if (!err.empty()) {
-        st.seconds = -1.0;
-        st.error = err;
-        return st;
-    }
-    st.ok = true;
-    st.bytes = bytes;
-    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-#else
     (void) path; (void) dst; (void) layer_off; (void) layer_bytes; (void) threads; (void) chunk; (void) ready;
-#endif
     return st;
 }
 
@@ -1596,66 +905,9 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
         why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
         return env[0] != '0';
     }
-#ifdef _WIN32
-    LARGE_INTEGER freq{}, a{}, b{};
-    QueryPerformanceFrequency(&freq);
-    constexpr DWORD kRead = 64 << 10;
-    constexpr int kSamples = 16;
-    std::vector<uint8_t> buf(kRead);
-    uint64_t total_bytes = 0;
-    int fast = 0, n = 0;
-    uint64_t seed = (uint64_t) GetTickCount64() * 6364136223846793005ull + 1442695040888963407ull;
-    for (const std::string& f : files) {
-        const int wide = MultiByteToWideChar(CP_UTF8, 0, f.c_str(), -1, nullptr, 0);
-        std::vector<wchar_t> w((size_t) (std::max)(wide, 1), L'\0');
-        if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, f.c_str(), -1, w.data(), wide);
-        HANDLE h = CreateFileW(w.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS,
-                               nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        LARGE_INTEGER size{};
-        GetFileSizeEx(h, &size);
-        total_bytes += (uint64_t) size.QuadPart;
-        // random offsets: a probe must not find the blocks an earlier probe put into the cache
-        for (int i = 0; i < kSamples && (uint64_t) size.QuadPart > 2ull * kRead; ++i) {
-            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-            const uint64_t off = ((seed >> 17) % ((uint64_t) size.QuadPart - kRead)) / kRead * kRead;
-            OVERLAPPED ov{};
-            ov.Offset = (DWORD) off;
-            ov.OffsetHigh = (DWORD) (off >> 32);
-            DWORD got = 0;
-            QueryPerformanceCounter(&a);
-            const BOOL ok = ReadFile(h, buf.data(), kRead, &got, &ov);
-            QueryPerformanceCounter(&b);
-            if (!ok) continue;
-            ++n;
-            fast += (double) (b.QuadPart - a.QuadPart) * 1e6 / (double) freq.QuadPart < 30.0;
-        }
-        CloseHandle(h);
-    }
-    const bool cached = n > 0 && fast * 4 >= n * 3;
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    GlobalMemoryStatusEx(&ms);
-    const uint64_t avail = ms.ullAvailPhys;
-    // what the cache could keep beside the arena (~4 GiB for everything else)
-    const uint64_t need = read_bytes == kAllFileBytes ? total_bytes : read_bytes;
-    const bool keepable = strata::platform::file_cache_keeps(avail, arena_bytes, need);
-    char msg[256];
-    if (read_bytes == kAllFileBytes)
-        std::snprintf(msg, sizeof msg, "%d of %d probe reads from the file cache; %.1f GiB available, %.1f GiB of files",
-                      fast, n, (double) avail / (1ull << 30), (double) total_bytes / (1ull << 30));
-    else
-        std::snprintf(msg, sizeof msg, "%.1f GiB available, %.1f GiB of it still to be taken by the RAM copy, %.1f GiB "
-                      "of experts read from the files: the file cache %s keep them",
-                      (double) avail / (1ull << 30), (double) arena_bytes / (1ull << 30), (double) need / (1ull << 30),
-                      keepable ? "can" : "cannot");
-    why = msg;
-    return (!cached || !cache_counts) && !keepable;
-#else
     (void) files; (void) arena_bytes; (void) cache_counts; (void) read_bytes;
     why = "buffered (not Windows)";
     return false;
-#endif
 }
 
 LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::vector<uint64_t>& layer_off,
@@ -1749,10 +1001,8 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                 h = fnv1a64(buf.data(), n, h);
                 copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - t_copy).count();
-#if defined(__linux__)
                 // this chunk is in the arena now: its file-cache pages are only a second copy.  Advice; a failure is ignored.
                 if (drop_behind) (void) strata::core::page_cache_drop::drop_range(::fileno(f), off + pos, n);
-#endif
                 pos += n;
                 remaining -= n;
             }

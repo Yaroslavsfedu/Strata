@@ -10,27 +10,16 @@
 #include <set>
 #include <thread>
 #include <vector>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 
 using namespace strata::core;
 
 namespace {
 // 2 MiB aligned memory from the C library: MSVC's C runtime has no std::aligned_alloc (its free cannot release it), so _aligned_malloc there
 void* aligned_2m(size_t bytes) {
-#ifdef _WIN32
-    return _aligned_malloc(bytes, size_t(2) << 20);
-#else
     return std::aligned_alloc(size_t(2) << 20, bytes);
-#endif
 }
 void aligned_free(void* p) {
-#ifdef _WIN32
-    _aligned_free(p);
-#else
     std::free(p);
-#endif
 }
 
 int checks = 0;

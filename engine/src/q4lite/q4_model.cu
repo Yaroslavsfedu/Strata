@@ -300,24 +300,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         const char* pf = std::getenv("STRATA_Q4_PF_I8");
         const char* pft = std::getenv("STRATA_Q4_PF_I8_TRUNK");
         bool ok = pack_on && !(np1 && np1[0] == '1') && !np2;
-#if defined(STRATA_USE_HIP)
-        // HIP: stream-pack inline when the register-direct int8 WMMA trunk path is active (gfx11 / gfx12 default); keep Strix Halo wire-direct unless STRATA_Q4_PACK_S8=1 explicitly
-        cudaDeviceProp dp{};
-        const bool wmma_card = cudaGetDeviceProperties(&dp, device_) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
-        const bool halo_keep_raw = halo_q4_mode(device_) != 0 && !strata::core::q4_arch_env_set("STRATA_Q4_PACK_S8");
-        ok = ok && wmma_card && !halo_keep_raw && !(pf && pf[0] == '0') && !(pft && pft[0] == '0');
-#else
         (void) pf; (void) pft;
-#endif
         L.stream_pack = ok;
-#if defined(STRATA_USE_HIP)
-        // On RDNA3/4 wave32 HIP, FP32 k_router outperforms BF16 k_router_bf16 unless explicitly requested.
-        L.bf16_gates = strata::core::q4_arch_env_set("STRATA_Q4_BF16_GATES")
-                           ? strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true)
-                           : false;
-#else
         L.bf16_gates = strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true);
-#endif
     }
     // pass 1: size
     L.dry = true;
@@ -507,11 +492,7 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
-#if defined(STRATA_USE_HIP)
-    gpu::r9700_vhead_release(vhead_bp);
-#else
     gpu::bw_vhead_release(vhead_bp);
-#endif
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;

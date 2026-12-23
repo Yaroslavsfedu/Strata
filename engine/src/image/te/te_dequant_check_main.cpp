@@ -14,11 +14,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include "strata/hip_compat/cuda_runtime.h"
-#else
 #include <cuda_runtime.h>
-#endif
 
 #include <chrono>
 #include <cstdio>

@@ -43,14 +43,10 @@
 
 namespace {
 
-#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 [[maybe_unused]] static int q6k_tc_exact_mode() {
     static const int mode = q6k_tc_exact::parse_mode(std::getenv("STRATA_Q6K_TC_EXACT"));
     return mode;
 }
-#else
-[[maybe_unused]] static int q6k_tc_exact_mode() { return 0; }
-#endif
 
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && (STRATA_VERIFY_MAX_T > 8)
 

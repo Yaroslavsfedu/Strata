@@ -20,13 +20,8 @@
 #define STRATA_GGUF_MAIN_DISABLED 1
 #include "strata/artifact/gguf_reader.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include "strata/hip_compat/cuda_runtime.h"
-#include "strata/hip_compat/cublas_v2.h"
-#else
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
-#endif
 
 #include <algorithm>
 #include <chrono>

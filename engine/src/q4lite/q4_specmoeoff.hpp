@@ -115,11 +115,7 @@ inline int more_max_experts() {
 }
 
 inline bool doorbell_enabled() {
-#if defined(STRATA_USE_HIP)
-    static const bool on = env_tri_bool("STRATA_Q4_SPECMOEOFF_DOORBELL", false);
-#else
     static const bool on = env_tri_bool("STRATA_Q4_SPECMOEOFF_DOORBELL", true);
-#endif
     return on && specmoeoff_on();
 }
 

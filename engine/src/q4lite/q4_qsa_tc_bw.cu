@@ -20,14 +20,6 @@
 
 namespace strata::q4lite::gpu {
 
-#if defined(STRATA_USE_HIP)
-
-bool bw_qsa_prompt_tc_gqa16(const float*, const strata::kernels::QsaAttnPools&, int, const int32_t*, const int32_t*,
-                            int64_t, const strata::kernels::QsaShapes&, int, const float*, float*, bool, cudaStream_t) {
-    return false;
-}
-
-#else
 
 namespace K = strata::kernels;
 
@@ -653,6 +645,5 @@ bool bw_qsa_prompt_tc_gqa16(const float* q,
     }
 }
 
-#endif
 
 }  // namespace strata::q4lite::gpu

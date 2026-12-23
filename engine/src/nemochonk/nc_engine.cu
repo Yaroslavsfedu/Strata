@@ -25,11 +25,7 @@ namespace strata::nemochonk {
 // Tensor-core (nvcuda::wmma) kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
 // sm_version >= 80 check would select kernels that are compiled out (empty bodies) on HIP: always false there.
 static inline bool nc_tc_ok(int sm) {
-#if defined(STRATA_USE_HIP)
-    (void)sm; return false;
-#else
     return sm >= 80;
-#endif
 }
 
 
@@ -2323,11 +2319,7 @@ struct NcEngine::Impl {
             cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
         }
         // Inside a --cuda-graph capture the event must be an external node, or the host wait below would not see it.
-#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
-        cudaEventRecord(g.ev_router, g.stream);
-#else
         cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
-#endif
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
     }
 
@@ -3197,12 +3189,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
-#if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
-        if (impl_->seg_graphs_on) {
-            std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
-            impl_->seg_graphs_on = false;
-        }
-#endif
         if (impl_->seg_graphs_on) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
     }
     auto t0 = std::chrono::steady_clock::now();
@@ -3324,7 +3310,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
-#if !defined(STRATA_USE_HIP)
         // Reserve a fixed 32 MiB cuBLAS workspace up front so runtime elastic KV growth never causes
         // on-demand cuBLAS workspace cudaMalloc failures for new prefill shapes (#10711).
         if (cudaMalloc(&g.d_cublas_ws, 32u << 20) == cudaSuccess) {
@@ -3333,7 +3318,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             cudaGetLastError();
             g.d_cublas_ws = nullptr;
         }
-#endif
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
@@ -3866,18 +3850,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventSynchronize(pe1);
                     float ms = 0.0f;
                     cudaEventElapsedTime(&ms, pe0, pe1);
-#if defined(STRATA_USE_HIP)
-                    {
-                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
-                        (void)cudaStreamSynchronize(g.copy_stream);
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                        (void)cudaStreamSynchronize(g.copy_stream);
-                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
-#endif
                     const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);

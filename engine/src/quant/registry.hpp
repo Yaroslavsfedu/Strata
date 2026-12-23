@@ -38,9 +38,5 @@ DotTable avx512_dot_table() noexcept;    // x86/dot_avx512.cpp   (Arith::Avx2 bi
 DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-activation VPDPBUSD/VPDPWSSD kernels)
 #endif
 
-#ifdef STRATA_QUANT_ARM_TIERS
-DotTable neon_dot_table() noexcept;      // arm/dot_neon.cpp     (Arith::Neon, Isa::Neon)
-ActTable neon_act_table() noexcept;      // arm/act_neon.cpp
-#endif
 
 }  // namespace strata::quant

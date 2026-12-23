@@ -12,7 +12,6 @@
 
 namespace strata::q4lite::gpu {
 
-#if !defined(STRATA_USE_HIP)
 namespace {
 
 constexpr int kK = 2048;
@@ -1077,15 +1076,10 @@ __global__ void __launch_bounds__(256) k_bp_draft_merge_exact(
 }
 
 }  // namespace
-#endif  // !defined(STRATA_USE_HIP)
 
 bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* qp, const float* ep,
                     int V, int K, uint64_t keep_free, int device, std::string& err) {
     bw_vhead_release(bp);
-#if defined(STRATA_USE_HIP)
-    (void)wire_s8k; (void)qp; (void)ep; (void)V; (void)K; (void)keep_free; (void)device; (void)err;
-    return true;
-#else
     if (!bw::vhead_on(device) || (!wire_s8k && !(qp && ep)) || K != 2048 || V <= 0) return true;
     const size_t hi_bytes = static_cast<size_t>(V) * 1024;
     const size_t ep_bytes = ep ? 0 : static_cast<size_t>(V) * kGroups * sizeof(float);
@@ -1135,7 +1129,6 @@ bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* 
     std::fprintf(stderr, "q4lite bw: lossless kBlocks=64 bit-plane lm_head built (%.1f MiB, V=%d, qp=%s)\n",
                  bp.bytes / 1048576.0, V, qp ? "yes" : "wire");
     return true;
-#endif
 }
 
 void bw_vhead_release(BwVheadBitplane& bp) {
@@ -1146,10 +1139,6 @@ void bw_vhead_release(BwVheadBitplane& bp) {
 
 bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err) {
     bw_vhead_scratch_free(sc);
-#if defined(STRATA_USE_HIP)
-    (void)max_n; (void)V; (void)err;
-    return true;
-#else
     if (max_n <= 0 || V <= 0) return true;
     const int mn = std::min(max_n, 16);
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -1201,7 +1190,6 @@ bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& e
     sc.draft_cval  = static_cast<float*>(take(b_dcv));
     sc.draft_cidx  = static_cast<int32_t*>(take(b_dci));
     return true;
-#endif
 }
 
 void bw_vhead_scratch_free(BwVheadScratch& sc) {
@@ -1211,9 +1199,6 @@ void bw_vhead_scratch_free(BwVheadScratch& sc) {
 
 void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N,
                      int* d_argmax, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)bp; (void)sc; (void)x; (void)N; (void)d_argmax; (void)s;
-#else
     if (!bp.valid() || !sc.arena || N < 1 || sc.max_n < 1) return;
     int dev = 0;
     const bool has_tc80 = (cudaGetDevice(&dev) == cudaSuccess) && bw::device_profile(dev).has_tc_sm80;
@@ -1248,14 +1233,10 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
             bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.surv_idx, sc.surv_cnt, sc.seed_pack,
             bp.V, sc.part_v, sc.part_i, sc.part_ctr, am_sub);
     }
-#endif
 }
 
 void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x_rot, int ndraft,
                            float* out_val, int32_t* out_tok, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)bp; (void)sc; (void)x_rot; (void)ndraft; (void)out_val; (void)out_tok; (void)s;
-#else
     int dev = 0;
     if (!bp.valid() || !sc.arena || !sc.draft_xq || ndraft < 1 || ndraft > 8) return;
     if (cudaGetDevice(&dev) != cudaSuccess || !bw::device_profile(dev).has_tc_sm80) return;
@@ -1265,7 +1246,6 @@ void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const 
         bp.V, ndraft, sc.draft_cval, sc.draft_cidx);
     k_bp_draft_merge_exact<<<ndraft, 256, 0, s>>>(
         bp.wire_s8k, bp.qp_view, bp.ep_view, x_rot, sc.draft_cval, sc.draft_cidx, out_val, out_tok);
-#endif
 }
 
 }  // namespace strata::q4lite::gpu

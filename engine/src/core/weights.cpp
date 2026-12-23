@@ -16,11 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(_WIN32)
-#include <io.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 namespace {
@@ -394,12 +390,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             cur = strata::PackFile::open(p, err);
             if (!cur) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
             cur_file = r.file;
-#if !defined(_WIN32)
             // ask for this file's remaining rows up front so their reads overlap
             for (size_t j = row_i; cur->plain() && j < rows.size(); ++j)
                 if (rows[j].file == r.file && !skipped[j])
                     strata::platform::advise_willneed(fileno(cur->plain()), rows[j].src_off, rows[j].src_bytes);
-#endif
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms

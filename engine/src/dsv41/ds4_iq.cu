@@ -5,16 +5,11 @@
 // plus cleanroom Q1_0 (1-bit, 18 B / 128 values) CUDA kernels.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_iq.cuh"
-#if defined(STRATA_METAL)
-#include <ds4_metal_host.h>
-#endif
 #include "ds4_numerics.cuh"
 #include "ds4_experts_rule.hpp"
 
 #include <cuda_fp16.h>
-#if !defined(STRATA_USE_HIP)
 #include <mma.h>
-#endif
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -541,7 +536,6 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
 // The token kernels (gate_up_kernel / down_kernel) are bound by instructions per weight, not by memory, so on CUDA a type may
 // decode through a larger shared-memory table that folds more of the work into one lookup.  The arithmetic is unchanged
 // (the same integer codes into the same dp4a sums, the same F32 scales in the same order), so the results are the same bits.
-#if !defined(STRATA_USE_HIP)
 template <int T> struct Fast { static constexpr int WORDS = 0; };   // 0: this type decodes as decode<T>
 // IQ1_M: the 12-bit (neg, 11-bit grid index) -> its 8 int8 codes (iq1_codes with the sub-block delta's sign), 2 words
 template <> struct Fast<kIQ1_M> { static constexpr int WORDS = 8192; };
@@ -550,28 +544,19 @@ template <> struct Fast<kQ1_0> { static constexpr int WORDS = 512; };
 __device__ __align__(16) const uint2 kIq1mCodes[4096] = {
 #include "ds4_iq1m_codes.inc"
 };
-#else
-template <int T> struct Fast { static constexpr int WORDS = 0; };
-#endif
 // F: whether the fast form is wanted (the kernels of many rows a pass are bound by the dot products and their registers, and the
 // larger codebook's shared memory costs them occupancy: they keep decode<T>)
 template <int T, bool F = true> constexpr int kTabWords = F && Fast<T>::WORDS > 0 ? Fast<T>::WORDS : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
 
 // Persistent grids (blocks looping over work items) only for the types with a codebook worth keeping in the block (8 KiB and
 // more); the others run a block (tile, group) as before - their blocks leave at once when the group is empty.
-#if defined(STRATA_USE_HIP)
-template <int T>
-constexpr bool kPersist = false;   // (HIP keeps the release grids)
-#else
 template <int T>
 constexpr bool kPersist = kTabWords<T> * 4 >= 8192;
-#endif
 
 template <int T, bool F = true>
 __device__ __forceinline__ void load_tab_fast(uint32_t* tab) {
     if constexpr (!F || Fast<T>::WORDS == 0) {
         load_tab<T>(tab);
-#if !defined(STRATA_USE_HIP)
     } else if constexpr (T == kIQ1_M) {   // a copy of the generated table (ds4_iq1m_codes.inc): 2048 x 16 bytes
         const uint4* src = (const uint4*) kIq1mCodes;
         uint4* dst = (uint4*) tab;
@@ -580,7 +565,6 @@ __device__ __forceinline__ void load_tab_fast(uint32_t* tab) {
         static_assert(kThreads == 256, "Q1_0 fast table requires 256 threads");
         const uint32_t i = threadIdx.x;
         ((uint2*) tab)[i] = make_uint2((uint32_t) q10_signs4(i & 15u), (uint32_t) q10_signs4(i >> 4));
-#endif
     }
 }
 template <int T, bool F = true>
@@ -871,7 +855,6 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 // the same on the tensor cores (sm_70+): 8 warps each 16 rows x 32 outputs, the tiles F16 in shared memory
 constexpr int kLdT = 40;
 template <int T, bool GATE_UP>
@@ -962,7 +945,6 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     (void) a;
 #endif
 }
-#endif
 
 // ---------------------------------------------------------------- GEMVs
 constexpr int kMaxJobs = 8;
@@ -1257,10 +1239,6 @@ struct IqArchTune {
 };
 
 const IqArchTune& iq_arch_tune() {
-#if defined(STRATA_USE_HIP)
-    static const IqArchTune kHip{0, 0, false, false, false, 0, 0, kLightRows};
-    return kHip;
-#else
     static IqArchTune cache[16];
     static std::atomic<int> ready[16];
     int dev = 0;
@@ -1377,7 +1355,6 @@ const IqArchTune& iq_arch_tune() {
         ready[dev].store(1, std::memory_order_release);
     }
     return cache[dev];
-#endif
 }
 
 bool tc_ok() {   // per-arch Tensor Core gate (sm_70+); STRATA_DS4_NO_TC=1 keeps the F32 kernel
@@ -1408,9 +1385,6 @@ bool tc_ok() {   // per-arch Tensor Core gate (sm_70+); STRATA_DS4_NO_TC=1 keeps
 // its codebook loaded once; HIP keeps the full grid (one tile a block)
 template <auto Kernel>
 int resident_ctas() {   // (a static a kernel: the occupancy differs by the codebook's shared memory)
-#if defined(STRATA_USE_HIP) || defined(STRATA_METAL)
-    return 1 << 30;
-#else
     static std::atomic<int> cache[16];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1426,7 +1400,6 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
         cache[dev].store(v, std::memory_order_relaxed);
     }
     return v;
-#endif
 }
 // The grid: CUDA takes the device's resident blocks (at most one a work item) and every block loops over the items (group, row
 // tile) round the grid (group by group, so that the blocks work on one expert's rows together): whichever groups are active,
@@ -1466,15 +1439,10 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 #include "ds4_iq_hip.inc"
 template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    if (hipk::launch<T, GU>(a, s)) return;   // (gfx12, STRATA_DS4_HIPK=1: the matrix-core tiles)
-#endif
-#if !defined(STRATA_USE_HIP)
     if (tc_ok()) {
         strata_ds4_launch(set_tc_kernel<T, GU>, grid, kThreads, 0, s, a);
         return;
     }
-#endif
     if (a.max_rows <= 16) {   // (a block of 64 rows would do 64 rows' FMAs for the few there are)
         grid.x = (unsigned) ((a.max_rows + 15) / 16);
         strata_ds4_launch(set_kernel<T, GU, 16>, grid, kThreads, 0, s, a);
@@ -1515,12 +1483,6 @@ bool light_on() {   // STRATA_DS4_NO_LIGHT=1: every set through the GEMM tiles
         return v[0] == '1' ? 0 : 1;
     }();
     if (env >= 0) return env != 0;
-#if defined(STRATA_USE_HIP)
-    // RDNA2 (gfx103x, e.g. RX 6700 XT): light_kernel_rows<kQ1_0, 16, true> hits an AMDGPU
-    // memory aperture fault during chunked prefill; set_kernel runs at identical throughput
-    // (~79 tok/s pp4K, ~108 tok/s pp8K) with zero faults.
-    if (hipk::device_arch() == hipk::HipArch::Rdna2) return false;
-#endif
     return true;
 }
 template <int T, bool GU>
@@ -1594,28 +1556,6 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
         }
     }
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
-#if defined(STRATA_USE_HIP)
-    // gfx12 (HIP), Q2_K: the 1-column and the 4/16-column instantiations of this GEMV round a column one ulp apart on some outputs
-    // (ds4_gguf_test --rows on p620 and r9700: about 0.4% of the outputs on random data; it depends on the call's column count class
-    // only - not on the neighbours, the column's place, nor the int8 rounding of the activations; cause not found).  Every Q2_K call
-    // therefore runs the 4-column kernel, in slices of 4 columns beyond that, so a column's result is the same whatever the rows
-    // beside it (--parallel's multi step against a decode token).  No pack we ship or test has a Q2_K tensor.
-    if constexpr (T == kQ2_K) {
-        for (int c0 = 0; c0 < std::max(1, max_c); c0 += 4) {
-            Jobs K = J;
-            for (int j = 0; j < nj; ++j) {
-                MvJob& b = K.j[j];
-                const int nsb = b.k / 32;
-                b.ncol = std::max(0, std::min(4, J.j[j].ncol - c0));
-                b.xq += (size_t) c0 * b.k;
-                b.xd += (size_t) c0 * nsb;
-                b.y += (size_t) c0 * b.ycs;
-            }
-            strata_ds4_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, K);
-        }
-        return;
-    }
-#endif
     if (max_c <= 1) strata_ds4_launch(mv_kernel<T, 1>, grid, kThreads, 0, s, J);
     else if (max_c <= 4) strata_ds4_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, J);
     else if (max_c <= 8) strata_ds4_launch(mv_kernel<T, 8>, grid, kThreads, 0, s, J);
@@ -1693,7 +1633,6 @@ __global__ void __launch_bounds__(kThreads) dq_rows_q5k_kernel(const uint8_t* __
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 // Cleanroom FP16->FP32 WMMA Tensor Core GEMM (64x128x32 tile, double-buffered SMEM + reg-staged LDG/MMA overlap).
 // Computes y[r][c] = sum_k x16[r][k] * w16[c][k] (+ beta * y[r][c]) for r < rows, c < nc.
 // Used on GB10 (sm_121) under CUDA 12.x where libcublas lacks native sm_121 TC SASS (~9.8 TFLOPS fallback vs 36-50+ TFLOPS here).
@@ -1808,7 +1747,6 @@ __global__ void __launch_bounds__(kThreads) wmma_gemm_f16_f32_kernel(
     (void) rows; (void) nc; (void) K; (void) beta;
 #endif
 }
-#endif
 
 __global__ void __launch_bounds__(kThreads) f16_to_f32_kernel(
     const uint16_t* __restrict__ src, int lds, float* __restrict__ dst, int ldd, int rows, int cols) {
@@ -1953,22 +1891,7 @@ __global__ void __launch_bounds__(kThreads) dq_rows_kernel(const uint8_t* __rest
 // forces it, and only for the types its staging serves (dq_old_ok); anywhere else DS4_DQ_OLD=0 forces kernel2 and DS4_DEFAULTS=026 /
 // DS4_DQ_OLD=1 keep 0.2.6's kernel.  The detection is the device's gcnArchName (HIP only; a CUDA build has no gfx11).
 static bool dq_device_is_gfx11() {
-#if defined(STRATA_USE_HIP)
-    static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
-    int c = cache[dev].load();
-    if (c == 0) {
-        cudaDeviceProp prop{};
-        const bool yes = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
-        c = yes ? 2 : 1;
-        cache[dev].store(c);
-    }
-    return c == 2;
-#else
     return false;
-#endif
 }
 static bool dq_use_old_kernel() {
     const char* dq_env = std::getenv("DS4_DQ_OLD");
@@ -2018,10 +1941,6 @@ bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* 
 }
 
 bool supported(int t) {
-#if defined(STRATA_METAL)
-    // Native Q1_0 (qt=41) and IQ1_S/IQ1_M/IQ2_*/IQ3_XXS/Q4_K/Q5_K/Q6_K are supported in Metal MSL.
-    if (t == kIQ4_NL) return false;
-#endif
     // the types the kernels below are instantiated for (DS4_IQ_SWITCH + the dense K-quants)
     switch (t) {
         case kQ1_0:
@@ -2092,12 +2011,6 @@ const char* name(int t) {
 }
 
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    // gate_up_kernel on the Metal dispatch (the prompt / window path's expert GEMM); the launch below is the fallback
-    if (::strata::dsv41::metal_host::iq_gu(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups, a.tr, a.n_embd,
-                                           a.n_ff, a.limit, a.xq, a.xd, a.h, a.tg, groups))
-        return true;
-#endif
     if (is_tq(a.tg)) return tq::gate_up(a, groups, ne_max, s);
     if (a.n_embd % 256 != 0 || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #define GU_(T) gu_ne<T>(a, groups, ne_max, s)
@@ -2107,12 +2020,6 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 }
 
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    // down_kernel on the Metal dispatch; the launch below is the fallback
-    if (::strata::dsv41::metal_host::iq_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups, a.tr, a.n_embd,
-                                           a.n_ff, a.hq, a.hd, a.part, a.td, groups))
-        return true;
-#endif
     if (is_tq(a.td)) return tq::down(a, groups, ne_max, s);
     if (a.n_ff % 256 != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
 #define DN_(T) dn_ne<T>(a, groups, ne_max, s)
@@ -2133,27 +2040,14 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
 }
 
 bool hipk_force(int mode) {
-#if defined(STRATA_USE_HIP)
-    hipk::force_mode().store(mode, std::memory_order_relaxed);
-    return mode < 0 || hipk::ok_device() || mode == 0;
-#else
     (void) mode;
     return false;
-#endif
 }
 long long hipk_launches() {
-#if defined(STRATA_USE_HIP)
-    return hipk::launches().load(std::memory_order_relaxed);
-#else
     return -1;
-#endif
 }
 
 bool set_gate_up(const SetArgs& a, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    if (a.hbounds != nullptr && ::strata::dsv41::metal_host::iq_set_gu(a.wbase, a.stride, a.tr, a.hbounds, a.n_exp, a.total_rows, a.n_embd, a.n_ff, a.limit, a.xf, a.ldx, a.idx, a.h, a.ldo, a.tg, a.td))
-        return true;
-#endif
     if (is_tq(a.tg)) return tq::set_gate_up(a, s);
     if (a.n_embd % 256 != 0 || a.n_ff % BN != 0) return false;
     SetArgs t = a;
@@ -2169,10 +2063,6 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
 }
 
 bool set_down(const SetArgs& a, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    if (a.hbounds != nullptr && ::strata::dsv41::metal_host::iq_set_dn(a.wbase, a.stride, a.tr, a.hbounds, a.n_exp, a.total_rows, a.n_embd, a.n_ff, a.limit, a.xh, a.ldx, a.y, a.ldo, a.tg, a.td))
-        return true;
-#endif
     if (is_tq(a.td)) return tq::set_down(a, s);
     if (a.n_ff % 256 != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
@@ -2260,9 +2150,6 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    if (n > 0 && n <= 64 && ::strata::dsv41::metal_host::iq_mv((const void*) jobs, n)) return true;
-#endif
     {   // the trellis jobs go to their kernels, the others on
         MvJob tqj[64], oth[64];
         int nt = 0, no = 0;
@@ -2326,18 +2213,12 @@ bool device_is_gb10() {
 
 bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ldx,
                        float* y, int ldy, int rows, int nc, int k, float beta, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void) w16; (void) ldw; (void) x16; (void) ldx; (void) y; (void) ldy;
-    (void) rows; (void) nc; (void) k; (void) beta; (void) s;
-    return false;
-#else
     if (!tc_ok() || rows <= 0 || nc <= 0 || k <= 0 || (k % 32) != 0 || (ldw % 8) != 0 || (ldx % 8) != 0 ||
         ((uintptr_t) w16 & 15u) != 0 || ((uintptr_t) x16 & 15u) != 0)
         return false;
     const dim3 grid((unsigned) ((rows + 63) / 64), (unsigned) ((nc + 127) / 128));
     strata_ds4_launch(wmma_gemm_f16_f32_kernel, grid, kThreads, 0, s, w16, ldw, x16, ldx, y, ldy, rows, nc, k, beta);
     return cudaGetLastError() == cudaSuccess;
-#endif
 }
 
 // Cleanroom trellis stubs (not used by DeepSeek-V4.1-Flash-1214 GGUF quants).

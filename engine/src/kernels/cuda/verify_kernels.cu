@@ -132,7 +132,6 @@ __global__ void gdn_conv_commit_groups_kernel(GdnConvCommitGroups gg, const floa
     hist[c * 3 + 2] = seq[2];
 }
 
-#if !defined(__HIPCC__)
 __global__ void gdn_conv_commit_groups_kernel(GdnGroups groups, long long conv_off, const float* __restrict__ qkv0, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -151,16 +150,11 @@ __global__ void gdn_conv_commit_groups_kernel(GdnGroups groups, long long conv_o
     hist[c * 3 + 1] = seq[1];
     hist[c * 3 + 2] = seq[2];
 }
-#endif  // !__HIPCC__
 
 // `fast` of gdn_ab_body: bit 0 = STRATA_SMALL_UNR bit 1 (gdn_ab_fast).  The q4_lite 2048-wide read (STRATA_Q4_OPT) takes it on CUDA, as before.  A
 // HIP q4_lite build compiles it only for the STRATA_RDNA23 cards: there it also needs bit 1 (2), which gdn_ab_fast sets when q4_opt_enabled(), so
 // every other AMD card reads a 2048-wide row as a build without the macro did.
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-#define STRATA_GDN_AB_Q4W(fast) (((fast) & 2) != 0)
-#else
 #define STRATA_GDN_AB_Q4W(fast) ((fast) != 0)
-#endif
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
 __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
@@ -523,9 +517,6 @@ struct GdnQ81 { half2 ds; int8_t qs[32]; };
 __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t idx, float xi) {
     // no contraction: xi is a product here, and fma(a, b, shfl) would round the first sum unlike the separate
     // quantizer, which reads xi from memory (S26 harness: ds.sum differed by 1 ulp without this)
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -640,7 +631,6 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
-#if !defined(__HIPCC__)
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
@@ -757,7 +747,6 @@ __global__ void __launch_bounds__(S * RG) gdn_deferred_flush_kernel(float* state
     __syncthreads();
     if (tid == 0) d->count = 0;
 }
-#endif  // !__HIPCC__
 
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
@@ -1288,277 +1277,6 @@ __global__ void __launch_bounds__(S) gdn_out_norm_pdl_128_kernel(
 #endif
 
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// R9700 (gfx1201, wave32): 2-way BF16 WMMA GDN alpha+beta gate projection (64 rows x 2048 K, T <= 16).
-__global__ void __launch_bounds__(256) gdn_ab_wmma_r97_kernel(
-    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
-    const float* __restrict__ dt, const float* __restrict__ ssm_a,
-    float* __restrict__ gate, float* __restrict__ beta, int n_tok) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
-    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
-    const int tid  = (int) threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int l16  = lane & 15;
-    const int hi   = lane >> 4;
-    const int bx   = (int) blockIdx.x;
-    const bool is_beta = (bx >= 2);
-    const int row0 = (bx & 1) * 16;
-    const int r_my = row0 + l16;
-    const int k_base = wave * 256;
-    const uint16_t* w_row = (is_beta ? wb : wa) + (size_t) r_my * 2048u + k_base;
-    const float* x_tok = (l16 < n_tok) ? (x + (size_t) l16 * 2048u + k_base) : nullptr;
-
-    f32x8_t c_hi = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    f32x8_t c_cor = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-    for (int ks = 0; ks < 256; ks += 16) {
-        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
-        const uint32_t wa4[4] = {wv.x, wv.y, wv.z, wv.w};
-        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa4);
-        // Exact 3-way BF16 split of FP32 x (x = x_hi + x_md + x_lo): FULL 24-bit FP32 mantissa (0 bits lost!)
-        uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
-        uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
-        uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
-        if (x_tok != nullptr) {
-            const float4 x0 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8);
-            const float4 x1 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8 + 4);
-            auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
-                uint32_t u = __float_as_uint(v);
-                uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
-                float r1 = v - __uint_as_float(uh);
-                uint32_t u1 = __float_as_uint(r1);
-                uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
-                float r2 = r1 - __uint_as_float(um);
-                uint32_t u2 = __float_as_uint(r2);
-                uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
-                h = uh >> 16; m = um >> 16; l = ul;
-            };
-            uint32_t h0, m0, l0, h1, m1, l1;
-            split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
-            split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
-            split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
-            split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
-        }
-        const bf16x8_t b_hi = __builtin_bit_cast(bf16x8_t, xb_hi);
-        const bf16x8_t b_md = __builtin_bit_cast(bf16x8_t, xb_md);
-        const bf16x8_t b_lo = __builtin_bit_cast(bf16x8_t, xb_lo);
-        c_cor = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_lo, c_cor);
-        c_cor = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_md, c_cor);
-        c_hi  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_hi, c_hi);
-    }
-    __shared__ float red[8][16][16];
-    if (l16 < n_tok) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) red[wave][l16][hi * 8 + k] = c_hi[k] + c_cor[k];
-    }
-    __syncthreads();
-    const int tk = tid >> 4;
-    const int rr = tid & 15;
-    if (tk < n_tok) {
-        float a = 0.0f;
-#pragma unroll
-        for (int wv = 0; wv < 8; ++wv) a += red[wv][tk][rr];
-        const int r = row0 + rr;
-        if (is_beta) {
-            beta[(size_t) tk * 32u + r] = 1.0f / (1.0f + __expf(-a));
-        } else {
-            const float v = a + dt[r];
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
-            gate[(size_t) tk * 32u + r] = sp * ssm_a[r];
-        }
-    }
-#else
-    (void) x; (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) n_tok;
-#endif
-}
-
-
-__global__ void __launch_bounds__(256) gdn_ab_wmma_t32_r97_kernel(
-    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
-    const float* __restrict__ dt, const float* __restrict__ ssm_a,
-    float* __restrict__ gate, float* __restrict__ beta, int n_tok) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
-    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
-    const int tid  = (int) threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int l16  = lane & 15;
-    const int hi   = lane >> 4;
-    const int bx   = (int) blockIdx.x;
-    const bool is_beta = (bx >= 2);
-    const int row0 = (bx & 1) * 16;
-    const int r_my = row0 + l16;
-    const int k_base = wave * 256;
-    const uint16_t* w_row = (is_beta ? wb : wa) + (size_t) r_my * 2048u + k_base;
-
-    auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
-        uint32_t u = __float_as_uint(v);
-        uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
-        float r1 = v - __uint_as_float(uh);
-        uint32_t u1 = __float_as_uint(r1);
-        uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
-        float r2 = r1 - __uint_as_float(um);
-        uint32_t u2 = __float_as_uint(r2);
-        uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
-        h = uh >> 16; m = um >> 16; l = ul;
-    };
-
-    f32x8_t c_hi[2]  = {{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f}};
-    f32x8_t c_cor[2] = {{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f}};
-#pragma unroll 1
-    for (int ks = 0; ks < 256; ks += 16) {
-        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
-        const uint32_t wa4[4] = {wv.x, wv.y, wv.z, wv.w};
-        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa4);
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const int tk = mt * 16 + l16;
-            uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
-            uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
-            uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
-            if (tk < n_tok) {
-                const float* xp = x + (size_t) tk * 2048u + k_base + ks + hi * 8;
-                const float4 x0 = *reinterpret_cast<const float4*>(xp);
-                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-                uint32_t h0, m0, l0, h1, m1, l1;
-                split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
-                split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
-                split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
-                split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
-            }
-            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_lo), c_cor[mt]);
-            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_md), c_cor[mt]);
-            c_hi[mt]  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_hi), c_hi[mt]);
-        }
-    }
-    __shared__ float red[8][32][16];
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int tk = mt * 16 + l16;
-        if (tk < n_tok) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) red[wave][tk][hi * 8 + k] = c_hi[mt][k] + c_cor[mt][k];
-        }
-    }
-    __syncthreads();
-    for (int idx = tid; idx < n_tok * 16; idx += 256) {
-        const int tk = idx >> 4;
-        const int rr = idx & 15;
-        float a = 0.0f;
-#pragma unroll
-        for (int wv = 0; wv < 8; ++wv) a += red[wv][tk][rr];
-        const int r = row0 + rr;
-        if (is_beta) {
-            beta[(size_t) tk * 32u + r] = 1.0f / (1.0f + __expf(-a));
-        } else {
-            const float v = a + dt[r];
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
-            gate[(size_t) tk * 32u + r] = sp * ssm_a[r];
-        }
-    }
-#else
-    (void) x; (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) n_tok;
-#endif
-}
-
-// R9700 (gfx1201, wave32): 512-CTA, 1-wave32/CTA, 0-barrier, 0-ULP bit-exact GDN recurrence (GS_COLS8 = 8, RG = 4).
-template<bool OUT, bool RO_STATE>
-__global__ void __launch_bounds__(32) gdn_step_split8_r97_kernel(
-    float* __restrict__ state, const float* __restrict__ hbuf, int C,
-    const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ y,
-    int h_k, int h_v, int T, const int32_t* __restrict__ n_keep, int t_out_begin) {
-    __shared__ __align__(16) float sk[S], sq[S];
-    const int head = (int) blockIdx.x;
-    const int c0 = (int) blockIdx.y * 8;
-    const int lane = (int) threadIdx.x;
-    const int lc = lane & 7;
-    const int rg = lane >> 3;
-    const int col = c0 + lc;
-    const int qh = STRATA_GDN_QH(head, h_k, h_v);
-    const int qk = S * h_k;
-    const int value_dim = S * h_v;
-    const size_t row_stride = (size_t) h_v * S;
-    const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
-
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-
-    const float inv_sqrt_s = rsqrtf((float) S);
-    for (int t = 0; t < n; ++t) {
-        const float* ht = hbuf + (size_t) t * C;
-        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
-        *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
-        #if defined(__HIP_DEVICE_COMPILE__)
-        __builtin_amdgcn_wave_barrier();
-#endif
-
-        const float g = __expf(gate[(size_t) t * h_v + head]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
-        const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
-        const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
-        const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
-        const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
-        const float kv_col = ((k0 + k1) + k2) + k3;
-
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
-        float o = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
-        }
-        if constexpr (OUT) {
-            const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
-            const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
-            const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
-            const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
-            if (rg == 0 && t >= t_out_begin)
-                y[(size_t) t * value_dim + head * S + col] = (((o0 + o1) + o2) + o3) * inv_sqrt_s;
-        }
-    }
-    if constexpr (!RO_STATE) {
-        if (n_keep != nullptr && n > 0) {
-#pragma unroll
-            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
-        }
-    }
-}
-
-template<bool Q>
-__global__ void __launch_bounds__(S) gdn_out_norm_r97_kernel(
-    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
-    float* __restrict__ y, int h_v, int T, const int32_t* __restrict__ n_keep,
-    int t_out_begin, GdnQ81* __restrict__ xq) {
-    __shared__ float wsum[4];
-    const int head = (int) blockIdx.x;
-    const int t = (int) blockIdx.y + t_out_begin;
-    const int col = (int) threadIdx.x;
-    const int n = n_keep ? *n_keep : T;
-    if (t >= n) return;
-    const int value_dim = S * h_v;
-    const float oc = y[(size_t) t * value_dim + head * S + col];
-    float sq_part = oc * oc;
-#pragma unroll
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
-    __syncthreads();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float scale = rsqrtf(ss / (float) S + eps);
-    const float zz = z[(size_t) t * value_dim + head * S + col];
-    const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-    y[(size_t) t * value_dim + head * S + col] = yv;
-    if constexpr (Q) {
-        gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
-    }
-}
-#endif
 
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
@@ -1682,9 +1400,6 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     const float* l = logits + (size_t) t * n_vocab;
     const float m = l[ids[t]];
     float s = 0.0f;
-#if defined(__HIPCC__)
-#pragma unroll 8
-#endif
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
@@ -2055,61 +1770,22 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
     check("or_u32_rows");
 }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-namespace {
-// 0 unknown, 1 default-on wave32 (gfx12: #3264; gfx1101: RX 7800 XT),
-// 2 other wave32 (opt-in via STRATA_MULTI_BLOCK_ARGMAX=1), 3 wave64 / unavailable
-int hip_head_ops_arch() {
-    static int arch[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 3;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.warpSize != 32) {
-            arch[dev] = 3;
-        } else if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
-                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
-            arch[dev] = 1;
-        } else {
-            arch[dev] = 2;
-        }
-    }
-    return arch[dev];
-}
-}  // namespace
-#endif
 
 bool multi_block_head_ops() {
-#if defined(STRATA_HIP_GFX906)
-    return false;
-#else
     static const int env = [] {
         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
-#if defined(__HIPCC__)
-    const int a = hip_head_ops_arch();
-    if (env == 1) return a == 1 || a == 2;   // opt-in on any wave32 HIP device
-    return a == 1;
-#else
     return true;
-#endif
-#endif
 }
 
 bool argmax_rows_wanted() {
-#if defined(STRATA_HIP_GFX906)
-    return false;
-#else
     static const int env = [] {
         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0 && multi_block_head_ops();
-#if defined(__HIPCC__)
-    return multi_block_head_ops();
-#else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
         int dev = 0, major = 0;
@@ -2122,8 +1798,6 @@ bool argmax_rows_wanted() {
         return major == 8;
     }();
     return want && multi_block_head_ops();
-#endif
-#endif
 }
 
 namespace {
@@ -2271,7 +1945,6 @@ void gdn_conv_commit_groups(const GdnConvCommitGroups& groups, const float* qkv,
     check("gdn_conv_commit_groups");
 }
 
-#if !defined(__HIPCC__)
 void gdn_conv_commit_groups(const GdnGroups& groups, int64_t conv_off, const float* qkv, int channels, void* stream) {
     if (groups.n < 1 || groups.n > kGdnGroupsMax || conv_off < 0 || !qkv || channels <= 0) {
         std::fprintf(stderr, "gdn_conv_commit_groups: invalid arguments\n");
@@ -2287,7 +1960,6 @@ void gdn_conv_commit_groups(const GdnGroups& groups, int64_t conv_off, const flo
                                     (cudaStream_t) stream>>>(groups, (long long) conv_off, qkv, channels);
     check("gdn_conv_commit_groups");
 }
-#endif  // !__HIPCC__
 
 __global__ void __launch_bounds__(32 * RG) gdn_commit_slots_kernel(GdnGroups groups, int64_t stride, int64_t offset,
         const float* qkv, const float* hidden, const float* gate, const float* beta, int channels, int keys, int heads, int rows, int layers) {
@@ -2348,11 +2020,6 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 static int gdn_ab_fast() {
     static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
-#if defined(__HIPCC__)
-    // HIP: bit 1 (STRATA_GDN_AB_Q4W) only with bit 0 and where q4_opt_enabled() (the STRATA_RDNA23 cards; a constant false without STRATA_Q4_OPT)
-    const int b = e != nullptr ? (std::atoi(e) >> 1) & 1 : 0;
-    return b != 0 && strata::core::q4_opt_enabled() ? 3 : b;
-#else
     if (e != nullptr) return (std::atoi(e) >> 1) & 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
@@ -2364,7 +2031,6 @@ static int gdn_ab_fast() {
         per_dev[dev] = 1 + (ok ? ((strata::small_unr_default(ma, mi) >> 1) & 1) : 0);
     }
     return per_dev[dev] - 1;
-#endif
 }
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
@@ -2372,29 +2038,6 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::r9700_q4_gdn_ab_wmma() &&
-        n_embd == 2048 && h_v == 32 && n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 64 &&
-        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
-        (reinterpret_cast<uintptr_t>(w_alpha) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w_beta) & 15u) == 0) {
-        if (n_tok <= 16) {
-            gdn_ab_wmma_r97_kernel<<<4u, 256u, 0, (cudaStream_t) stream>>>(
-                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_tok);
-        } else if (n_tok <= 32) {
-            gdn_ab_wmma_t32_r97_kernel<<<4u, 256u, 0, (cudaStream_t) stream>>>(
-                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_tok);
-        } else {
-            for (int t0 = 0; t0 < n_tok; t0 += 16) {
-                const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
-                gdn_ab_wmma_r97_kernel<<<4u, 256u, 0, (cudaStream_t) stream>>>(
-                    x + (size_t) t0 * 2048u, w_alpha, w_beta, dt, ssm_a,
-                    gate + (size_t) t0 * 32u, beta + (size_t) t0 * 32u, nt);
-            }
-        }
-        check("gdn_ab_wmma_r97");
-        return;
-    }
-#endif
     if (n_tok > 8) {
         if ((n_embd & 255) == 0) {
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
@@ -2429,7 +2072,6 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
-#if !defined(__HIPCC__)
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
@@ -2449,7 +2091,6 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* s
     gdn_deferred_flush_kernel<<<(unsigned)hv, dim3(S, RG), 0, (cudaStream_t)stream>>>(state, deferred, hv);
     check("gdn_deferred_flush");
 }
-#endif  // !__HIPCC__
 
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -2514,7 +2155,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             const int n = std::atoi(v);
             return n > 1 ? n : 2;
         }
-#if !defined(__HIPCC__)
         if constexpr (kVerifyMaxT >= 16) {
             if (!strata::qwen_defaults_026()) {
                 int dev = 0, maj = 0, mnr = 0;
@@ -2527,7 +2167,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 (void) cudaGetLastError();
             }
         }
-#endif
         return 0;
     }();
     const bool split = split_min_t > 0;
@@ -2536,36 +2175,6 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_GDN_SPLIT8", false) &&
-        n_tok <= kVerifyMaxT && (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0)) {
-        cudaStream_t st = (cudaStream_t) stream;
-        const bool want_out = (t_out_begin < n_tok);
-        const bool ro_state = (n_keep == nullptr);
-        const dim3 gridw((unsigned) h_v, S / 8u);
-        if (want_out && ro_state) {
-            gdn_step_split8_r97_kernel<true, true><<<gridw, 32u, 0, st>>>(
-                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin);
-        } else if (want_out && !ro_state) {
-            gdn_step_split8_r97_kernel<true, false><<<gridw, 32u, 0, st>>>(
-                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
-        } else if (!want_out && ro_state) {
-            return;
-        } else {
-            gdn_step_split8_r97_kernel<false, false><<<gridw, 32u, 0, st>>>(
-                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
-        }
-        if (want_out) {
-            const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
-            if (xq) gdn_out_norm_r97_kernel<true><<<ng, (unsigned) S, 0, st>>>(
-                z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
-            else gdn_out_norm_r97_kernel<false><<<ng, (unsigned) S, 0, st>>>(
-                z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
-        }
-        check("gdn_step_norm_multi (r97_split8)");
-        return;
-    }
-#endif
 #if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
     {
         // STRATA_GDN_PIPE_T8=1 (opt-in, CUDA sm_80+): 0-ULP bit-exact 2-warp double-buffered cp.async.cg GDN
@@ -2806,30 +2415,12 @@ namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
 __device__ __forceinline__ unsigned long long strata_now_ns() {
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
-    t = wall_clock64() * 40ull;
-#elif defined(__HIPCC__)
-    t = wall_clock64() * 10ull;
-#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-#endif
     return t;
 }
 
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-#if defined(__HIPCC__) && defined(_WIN32)
-    // Windows WDDM enforces a strict 2,000 ms TdrDelay; cap a single spin to 1,200 ms so an extreme
-    // host/NVMe stall never resets the display driver.
-    constexpr unsigned long long kWddmTdrEscapeNs = 1'200'000'000ull;
-    const unsigned long long t0 = strata_now_ns();
-    uint32_t iter = 0;
-    while (*flag < value) {
-        strata_spin_pause();
-        if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
-    }
-#else
     while (*flag < value) strata_spin_pause();
-#endif
     __threadfence_system();
 }
 
@@ -2838,10 +2429,6 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 // kernels still run (on whatever the hand-off buffer holds) so the graph completes and no stream is left hanging.
 __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err,
                                     unsigned long long timeout_ns) {
-#if defined(__HIPCC__) && defined(_WIN32)
-    constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
-    if (timeout_ns == 0ull || timeout_ns > kWddmCapNs) timeout_ns = kWddmCapNs;
-#endif
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
     while (*flag < value) {
         strata_spin_pause();
@@ -2917,7 +2504,6 @@ static_assert(kVerifyMaxT == 128 || kVerifyMaxT * (int) strata::core::kCompiledG
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 1024 && kResidentPlanMax % 32 == 0, "resident_plan: at most 32 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
-#if !defined(__HIPCC__)
 // Expert-indexed plan, preserving row order within each expert. The 40-word mask
 // covers 1280 entries and keeps total static shared memory below 48 KiB (44,036 B).
 template <bool Partial>
@@ -3001,7 +2587,6 @@ inline int resident_plan_fast_mode() {
     const char* value = std::getenv("STRATA_RESIDENT_PLAN_FAST");
     return value && value[0] == '1' && !value[1] ? 1 : value && value[0] == '2' && !value[1] ? 2 : 0;
 }
-#endif
 template <int NT, bool AllowPartial = false>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
@@ -4752,24 +4337,10 @@ __global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
 }
 }  // namespace
 
-#if defined(STRATA_Q4_OPT) && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// wave32 HIP cards that q4_opt_enabled() switches on (STRATA_RDNA23, the Strix Halo, STRATA_XTX_Q4, STRATA_Q4_ARCH), except the R9700, which has
-// its own route_and_plan_256x8 below: the fused router / plan kernels run as on CUDA, plain launches (no PDL).  A wave64 device keeps the
-// two-launch path.
-static bool hip_wave32_route_plan() {
-    if (strata::core::r9700_q4_active()) return false;
-    if (!strata::core::q4_opt_enabled()) return false;
-    int dev = 0, warp = 0;
-    if (hipGetDevice(&dev) != hipSuccess) return false;
-    if (hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
-    return warp == 32;
-}
-#endif
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
                    bool allow_partial) {
-#if !defined(__HIPCC__)
     const int fast_mode = resident_plan_fast_mode();
     // Preserve Q4 T=1 warp path contract on duplicate synthetic inputs in mode 1.
 #if defined(STRATA_Q4_OPT)
@@ -4785,7 +4356,6 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
             resident_plan_indexed_kernel<false><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err, fast_mode);
         check("resident_plan_indexed"); return;
     }
-#endif
     if (allow_partial) {
         if (n_entries > kResidentPlanNarrow) {
             if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
@@ -5339,13 +4909,11 @@ bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, 
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {
-#if !defined(__HIPCC__)
     const int fast_mode = resident_plan_fast_mode();
     if (fast_mode && n_expert > 0 && n_expert <= 256 && n_entries >= 0 && n_entries <= 1280) {
         resident_plan_indexed_kernel<true><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0, nullptr, fast_mode);
         check("resident_hits_plan_indexed"); return;
     }
-#endif
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             resident_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
@@ -5447,7 +5015,6 @@ constexpr unsigned kL2PfChunk = 16384;   // bytes one bulk prefetch covers
 // BW-5: one thread per 16 KiB chunk (strided); the hint is asynchronous, so the kernel itself ends in a few microseconds
 // while the L2 fills.  Nothing is read into registers and nothing is written.
 __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
-#if !defined(__HIPCC__)
     for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
         int r = 0;
         while (r + 1 < s.n && s.first_chunk[r + 1] <= c) ++r;
@@ -5460,9 +5027,6 @@ __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks)
         for (unsigned long long o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
 #endif
     }
-#else
-    (void) s; (void) total_chunks;
-#endif
 }
 }  // namespace
 
@@ -5529,13 +5093,7 @@ __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
         pdl_wait();
     }
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
-    t = wall_clock64() * 40ull;   // gfx906: the wall clock runs at 25 MHz (hipDeviceAttributeWallClockRate) -> ns
-#elif defined(__HIPCC__)
-    t = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12: a constant 100 MHz counter, in ns
-#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-#endif
     buf[i] = t;
 }
 }  // namespace
@@ -5611,7 +5169,6 @@ bool pdl_supported() {
 #endif
 }
 
-#if !defined(__HIPCC__)
 bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 #if !defined(CUDART_VERSION) || CUDART_VERSION < 12030
     (void) kernel; (void) stream;
@@ -5662,462 +5219,10 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     return true;
 #endif
 }
-#endif
 
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-namespace {
-
-struct GdnCoopScratchR97 {
-    float*    ab_part = nullptr;   // 64 * 32 * 16 floats = 128 KB
-    float*    sq_half = nullptr;   // 32 * 32 * 2  floats =   8 KB
-    uint32_t* bar     = nullptr;   // 64 uint32s (4 cache lines)
-};
-GdnCoopScratchR97 g_gdn_coop_scr[64]{};
-
-void gdn_coop_ensure_scratch(int dev) {
-    if (dev < 0 || dev >= 64) return;
-    auto& s = g_gdn_coop_scr[dev];
-    if (s.ab_part != nullptr) return;
-    if (cudaMalloc(&s.ab_part, (size_t) 64 * 32 * 16 * sizeof(float)) != cudaSuccess) { s.ab_part = nullptr; return; }
-    if (cudaMalloc(&s.sq_half, (size_t) 32 * 32 * 4  * sizeof(float)) != cudaSuccess) { s.sq_half = nullptr; return; }
-    if (cudaMalloc(&s.bar, (size_t) 64 * sizeof(uint32_t)) != cudaSuccess) { s.bar = nullptr; return; }
-    (void) cudaMemset(s.bar, 0, (size_t) 64 * sizeof(uint32_t));
-}
-
-// 64-CTA (1 CTA/CU, 256 threads = 8 waves/CTA) Persistent Cooperative GDN Mixer Mega-Kernel!
-// Fuses gdn_conv_l2_multi + gdn_ab_wmma + 64-CU split-8 GDN recurrence + gdn_out_norm_q8 into 1 launch (90 -> 30 nodes!).
-// Exact 3-way BF16 split for a/b (full FP32 mantissa) + exact sequential 4-way split-8 recurrence, <=16 KB LDS, PRIV=0!
-__device__ __forceinline__ float gdn_conv4_exact(float v0, float cw0, float v1, float cw1,
-                                                 float v2, float cw2, float x, float cw3) {
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
-    float s = v1 * cw1;
-    s = fmaf(v0, cw0, s);
-    s = fmaf(v2, cw2, s);
-    return fmaf(x, cw3, s);
-}
-
-template <int MTILE, bool Q, bool EXACT = false>
-__global__ void __launch_bounds__(EXACT ? 256 : 512, 1) gdn_mixer_coop_r97_kernel(
-    const float* __restrict__ state, const float* __restrict__ conv_hist, const float* __restrict__ qkv,
-    const float* __restrict__ conv_w, float* __restrict__ h_out, const float* __restrict__ xm,
-    const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
-    const float* __restrict__ dt, const float* __restrict__ ssm_a,
-    float* __restrict__ gate_out, float* __restrict__ beta_out,
-    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
-    float* __restrict__ y_out, GdnQ81* __restrict__ xq,
-    float* __restrict__ ab_part, float* __restrict__ sq_half, uint32_t* __restrict__ bar,
-    int n_tok) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
-    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
-    constexpr int NT    = EXACT ? 256 : 512;
-    constexpr int NW    = NT >> 5;       // 8 (EXACT) or 16 (FAST)
-    constexpr int kRows = MTILE * 16;
-    constexpr int C_DIM = 8192;
-    constexpr int HK = 16;
-    constexpr int HV = 32;
-    constexpr int QK_DIM = S * HK;     // 2048
-    constexpr int VAL_DIM = S * HV;    // 4096
-
-    __shared__ uint32_t s_gen;
-    __shared__ union {
-        float conv_part[4];
-        float ab_red[8][kRows][16];    // 8,192 B / 16,384 B
-        struct {
-            __align__(16) float sk[kRows][S];   //  8 KB / 16 KB
-            __align__(16) float sq[kRows][S];   //  8 KB / 16 KB
-            __align__(16) float sv[kRows][64];  //  4 KB /  8 KB
-            float s_sq[kRows][64];              //  4 KB /  8 KB  (total 24.25 KB / 48.25 KB <= 64 KB!)
-            float s_gate[32];
-            float s_beta[32];
-        } rec;
-    } u;
-
-    const int cid  = (int) blockIdx.x;   // 0..63
-    const int tid  = (int) threadIdx.x;  // 0..NT-1
-    const int wave = tid >> 5;           // 0..NW-1
-    const int lane = tid & 31;           // 0..31
-    const int l16  = lane & 15;
-    const int hi   = lane >> 4;
-
-    if (tid == 0) s_gen = __hip_atomic_load(bar + 48, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
-    const uint32_t gen = s_gen;
-    const uint32_t target = (gen + 1u) * 64u;
-
-    auto coop_bar = [&](int slot) {
-        __syncthreads();
-        if (tid == 0) {
-            __hip_atomic_fetch_add(bar + slot * 16, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
-                __builtin_amdgcn_s_sleep(0);
-            }
-        }
-        __syncthreads();
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    };
-
-    // ==================== PHASE 0a: Conv + SiLU + L2 Norm (64 CTAs = 64 channel groups, 1 read/tok!) ====================
-    {
-        const bool need_l2 = (cid < 2 * HK);
-        float v0 = 0.f, v1 = 0.f, v2 = 0.f;
-        float cw0 = 0.f, cw1 = 0.f, cw2 = 0.f, cw3 = 0.f;
-        const int ch = cid * S + tid;
-        if (tid < S) {
-            v0 = conv_hist[ch * 3 + 0];
-            v1 = conv_hist[ch * 3 + 1];
-            v2 = conv_hist[ch * 3 + 2];
-            cw0 = conv_w[ch * 4 + 0];
-            cw1 = conv_w[ch * 4 + 1];
-            cw2 = conv_w[ch * 4 + 2];
-            cw3 = conv_w[ch * 4 + 3];
-        }
-#pragma unroll 1
-        for (int t = 0; t < n_tok; ++t) {
-            float y = 0.f;
-            if (tid < S) {
-                const float x = qkv[(size_t) t * C_DIM + ch];
-                const float sum = EXACT
-                    ? gdn_conv4_exact(v0, cw0, v1, cw1, v2, cw2, x, cw3)
-                    : (v0 * cw0 + v1 * cw1 + v2 * cw2 + x * cw3);
-                y = sum / (1.0f + __expf(-sum));
-                v0 = v1; v1 = v2; v2 = x;
-                if (need_l2) {
-                    float sq = y * y;
-#pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-                    if (lane == 0) u.conv_part[wave] = sq;
-                }
-            }
-            if (need_l2) {
-                __syncthreads();
-                if (tid < S) {
-                    const float ss = EXACT
-                        ? (((u.conv_part[0] + u.conv_part[1]) + u.conv_part[2]) + u.conv_part[3])
-                        : ((u.conv_part[0] + u.conv_part[1]) + (u.conv_part[2] + u.conv_part[3]));
-                    y *= rsqrtf(ss + eps);
-                }
-                __syncthreads();
-            }
-            if (tid < S) h_out[(size_t) t * C_DIM + ch] = y;
-        }
-    }
-
-    // ==================== PHASE 0b: GDN Alpha/Beta (EXACT: 1 CTA/row exact gdn_ab_body; FAST: 4 row-tiles x 16 K-splits) ====================
-    if constexpr (EXACT) {
-        const bool is_beta = (cid >= 32);
-        const int r = cid & 31;
-        const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * 2048u);
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-        for (int jj = 0; jj < 8; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int tk = wave + p * 8;
-                if (tk >= n_tok) break;
-                const float* xt = xm + (size_t) tk * 2048u;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[p];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[p] = a;
-            }
-        }
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int tk = wave + p * 8;
-            if (tk >= n_tok) break;
-            float a = acc[p];
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) {
-                if (is_beta) {
-                    beta_out[(size_t) tk * HV + r] = 1.0f / (1.0f + __expf(-a));
-                } else {
-                    const float vv = a + dt[r];
-                    const float sp = vv > 20.0f ? vv : log1pf(__expf(vv));
-                    gate_out[(size_t) tk * HV + r] = sp * ssm_a[r];
-                }
-            }
-        }
-    } else {
-        const int rt = cid & 3;          // 0: wa[0..15], 1: wa[16..31], 2: wb[0..15], 3: wb[16..31]
-        const int ks = cid >> 2;         // 0..15 -> 128 dims/CTA = 8 waves x 16 dims!
-        const bool is_beta = (rt >= 2);
-        const int row0 = (rt & 1) * 16;
-        const int r_my = row0 + l16;
-        if (wave < 8) {
-            const int k_base = ks * 128 + wave * 16;
-            const uint16_t* w_row = (is_beta ? wb : wa) + (size_t) r_my * 2048u + k_base;
-
-            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + hi * 8);
-            const uint32_t wa4[4] = {wv.x, wv.y, wv.z, wv.w};
-            const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa4);
-
-            auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
-                uint32_t ui = __float_as_uint(v);
-                uint32_t uh = (ui + 0x7fffu + ((ui >> 16) & 1u)) & 0xffff0000u;
-                float r1 = v - __uint_as_float(uh);
-                uint32_t u1 = __float_as_uint(r1);
-                uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
-                float r2 = r1 - __uint_as_float(um);
-                uint32_t u2 = __float_as_uint(r2);
-                uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
-                h = uh >> 16; m = um >> 16; l = ul;
-            };
-
-#pragma unroll
-            for (int mt = 0; mt < MTILE; ++mt) {
-                const int tk = mt * 16 + l16;
-                uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
-                uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
-                uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
-                if (tk < n_tok) {
-                    const float* xt = xm + (size_t) tk * 2048u + k_base + hi * 8;
-                    const float4 x0 = *reinterpret_cast<const float4*>(xt);
-                    const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
-                    uint32_t h0, m0, l0, h1, m1, l1;
-                    split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
-                    split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
-                    split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
-                    split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
-                }
-                const bf16x8_t b_hi = __builtin_bit_cast(bf16x8_t, xb_hi);
-                const bf16x8_t b_md = __builtin_bit_cast(bf16x8_t, xb_md);
-                const bf16x8_t b_lo = __builtin_bit_cast(bf16x8_t, xb_lo);
-                f32x8_t c_hi  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                f32x8_t c_cor = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                c_cor = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_lo, c_cor);
-                c_cor = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_md, c_cor);
-                c_hi  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_hi, c_hi);
-                if (tk < n_tok) {
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) u.ab_red[wave][tk][hi * 8 + k] = c_hi[k] + c_cor[k];
-                }
-            }
-        }
-        __syncthreads();
-        for (int idx = tid; idx < n_tok * 16; idx += NT) {
-            const int tk = idx >> 4;
-            const int rr = idx & 15;
-            const float sum = ((u.ab_red[0][tk][rr] + u.ab_red[1][tk][rr]) + (u.ab_red[2][tk][rr] + u.ab_red[3][tk][rr])) +
-                              ((u.ab_red[4][tk][rr] + u.ab_red[5][tk][rr]) + (u.ab_red[6][tk][rr] + u.ab_red[7][tk][rr]));
-            ab_part[((size_t) (rt * 16 + ks) * (size_t) n_tok + (size_t) tk) * 16u + rr] = sum;
-        }
-    }
-
-    coop_bar(0);
-
-    // ==================== PHASE 1: Zero-Barrier 64-CU GDN Recurrence (32 heads x 2 V-halves; 16w/RPG=16 FAST, 8w/RPG=32 EXACT) ====================
-    const int head = cid >> 1;    // 0..31
-    const int half = cid & 1;     // 0..1 -> cols [half*64 .. half*64+63]
-    const int qh = STRATA_GDN_QH(head, HK, HV);
-    {
-        // Phase 1a: Reduce 16 K-splits of alpha/beta (or load exact) + bulk pre-stage sk/sq/sv for ALL n_tok ONCE!
-        if constexpr (EXACT) {
-            if (tid < n_tok) {
-                u.rec.s_gate[tid] = __expf(gate_out[(size_t) tid * HV + head]);
-                u.rec.s_beta[tid] = beta_out[(size_t) tid * HV + head];
-            }
-        } else if (tid < n_tok) {
-            const int tk = tid;
-            const int rt_a = head >> 4;
-            const int rt_b = 2 + rt_a;
-            const int rr = head & 15;
-            float sa = 0.0f, sb = 0.0f;
-#pragma unroll
-            for (int ks = 0; ks < 16; ++ks) {
-                sa += ab_part[((size_t) (rt_a * 16 + ks) * (size_t) n_tok + (size_t) tk) * 16u + rr];
-                sb += ab_part[((size_t) (rt_b * 16 + ks) * (size_t) n_tok + (size_t) tk) * 16u + rr];
-            }
-            const float vv = sa + dt[head];
-            const float sp = vv > 20.0f ? vv : log1pf(__expf(vv));
-            const float g_val = sp * ssm_a[head];
-            const float b_val = 1.0f / (1.0f + __expf(-sb));
-            u.rec.s_gate[tk] = __expf(g_val);
-            u.rec.s_beta[tk] = b_val;
-            if (half == 0) {
-                gate_out[(size_t) tk * HV + head] = g_val;
-                beta_out[(size_t) tk * HV + head] = b_val;
-            }
-        }
-        // Bulk coalesced float4 staging of sk[0..n_tok-1], sq[0..n_tok-1], sv[0..n_tok-1] -> ZERO global loads & ZERO barriers inside t-loop!
-        for (int idx = tid; idx < n_tok * 32; idx += NT) {
-            const int tk = idx >> 5;
-            const int j4 = idx & 31;
-            const float* ht = h_out + (size_t) tk * C_DIM;
-            *reinterpret_cast<float4*>(&u.rec.sk[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + QK_DIM + qh * S + j4 * 4);
-            *reinterpret_cast<float4*>(&u.rec.sq[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + j4 * 4);
-        }
-        for (int idx = tid; idx < n_tok * 16; idx += NT) {
-            const int tk = idx >> 4;
-            const int j4 = idx & 15;
-            const float* ht = h_out + (size_t) tk * C_DIM;
-            *reinterpret_cast<float4*>(&u.rec.sv[tk][j4 * 4]) = *reinterpret_cast<const float4*>(ht + 2 * QK_DIM + head * S + half * 64 + j4 * 4);
-        }
-        __syncthreads();
-
-        const float inv_sqrt_s = rsqrtf((float) S);
-        const size_t row_stride = (size_t) HV * S;
-
-        if constexpr (EXACT) {
-            // 0-ULP EXACT: 8 waves x 8 cols, 4 row-groups x RPG=32, ZERO barriers inside t-loop!
-            const int lc = lane & 7;
-            const int rg = lane >> 3;        // 0..3
-            const int col64 = wave * 8 + lc;
-            const int col = half * 64 + col64;
-            const float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
-
-            float s[RPG];
-#pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-
-#pragma unroll 1
-            for (int t = 0; t < n_tok; ++t) {
-                const float gv = u.rec.s_gate[t];
-                const float bv = u.rec.s_beta[t];
-                const float* sk_t = &u.rec.sk[t][rg * RPG];
-                const float* sq_t = &u.rec.sq[t][rg * RPG];
-                float kv = 0.0f;
-#pragma unroll
-                for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk_t[r], kv);
-                const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
-                const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
-                const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
-                const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
-                const float kv_col = k0 + k1 + k2 + k3;
-
-                const float delta = (u.rec.sv[t][col64] - gv * kv_col) * bv;
-                float o = 0.0f;
-#pragma unroll
-                for (int r = 0; r < RPG; ++r) {
-                    s[r] = fmaf(gv, s[r], sk_t[r] * delta);
-                    o = fmaf(s[r], sq_t[r], o);
-                }
-                const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
-                const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
-                const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
-                const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
-                if (rg == 0) {
-                    const float oc = (o0 + o1 + o2 + o3) * inv_sqrt_s;
-                    y_out[(size_t) t * VAL_DIM + head * S + col] = oc;
-                    u.rec.s_sq[t][col64] = oc * oc;
-                }
-            }
-            __syncthreads();
-            for (int widx = wave; widx < n_tok * 2; widx += 8) {
-                const int tk = widx >> 1;
-                const int h32 = widx & 1;
-                float p = u.rec.s_sq[tk][h32 * 32 + lane];
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
-                if (lane == 0) sq_half[((size_t) tk * HV + head) * 4u + half * 2 + h32] = p;
-            }
-        } else {
-            // FAST: 16 waves x 4 cols, 8 row-groups x RPG16=16 -> HALF VGPRs, 2x compute, ZERO barriers inside t-loop!
-            constexpr int RPG16 = S / 8;     // 16
-            const int lc = lane & 3;         // 0..3
-            const int rg = lane >> 2;        // 0..7
-            const int col64 = wave * 4 + lc; // 0..63
-            const int col = half * 64 + col64;
-            const float* base = state + ((size_t) (rg * RPG16) * HV + head) * S + col;
-
-            float s[RPG16];
-#pragma unroll
-            for (int r = 0; r < RPG16; ++r) s[r] = base[r * row_stride];
-
-#pragma unroll 1
-            for (int t = 0; t < n_tok; ++t) {
-                const float gv = u.rec.s_gate[t];
-                const float bv = u.rec.s_beta[t];
-                const float* sk_t = &u.rec.sk[t][rg * RPG16];
-                const float* sq_t = &u.rec.sq[t][rg * RPG16];
-                float kv = 0.0f;
-#pragma unroll
-                for (int r = 0; r < RPG16; ++r) kv = fmaf(s[r], sk_t[r], kv);
-                kv += __shfl_xor_sync(0xffffffffu, kv, 4);
-                kv += __shfl_xor_sync(0xffffffffu, kv, 8);
-                kv += __shfl_xor_sync(0xffffffffu, kv, 16);
-
-                const float delta = (u.rec.sv[t][col64] - gv * kv) * bv;
-                float o = 0.0f;
-#pragma unroll
-                for (int r = 0; r < RPG16; ++r) {
-                    s[r] = fmaf(gv, s[r], sk_t[r] * delta);
-                    o = fmaf(s[r], sq_t[r], o);
-                }
-                o += __shfl_xor_sync(0xffffffffu, o, 4);
-                o += __shfl_xor_sync(0xffffffffu, o, 8);
-                o += __shfl_xor_sync(0xffffffffu, o, 16);
-                if (rg == 0) {
-                    const float oc = o * inv_sqrt_s;
-                    y_out[(size_t) t * VAL_DIM + head * S + col] = oc;
-                    u.rec.s_sq[t][col64] = oc * oc;
-                }
-            }
-            __syncthreads();
-            for (int tk = wave; tk < n_tok; tk += 16) {
-                float p = u.rec.s_sq[tk][lane] + u.rec.s_sq[tk][lane + 32];
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
-                if (lane == 0) sq_half[((size_t) tk * HV + head) * 2u + half] = p;
-            }
-        }
-    }
-
-    coop_bar(1);
-    if (cid == 0 && tid == 0) {
-        __hip_atomic_store(bar + 48, gen + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    }
-
-    // ==================== PHASE 2: RMSNorm + Gamma * Sigmoid(Z) + Optional Q8_1 Quantize ====================
-    for (int widx = wave; widx < n_tok * 2; widx += NW) {
-        const int tk = widx >> 1;
-        const int blk2 = widx & 1;
-        const int col = half * 64 + blk2 * 32 + lane;
-        const float ss = EXACT
-            ? (((sq_half[((size_t) tk * HV + head) * 4u + 0] + sq_half[((size_t) tk * HV + head) * 4u + 1]) +
-                 sq_half[((size_t) tk * HV + head) * 4u + 2]) + sq_half[((size_t) tk * HV + head) * 4u + 3])
-            : (sq_half[((size_t) tk * HV + head) * 2u + 0] + sq_half[((size_t) tk * HV + head) * 2u + 1]);
-        const float scale = rsqrtf(ss / (float) S + eps);
-        const float oc = y_out[(size_t) tk * VAL_DIM + head * S + col];
-        const float zz = z[(size_t) tk * VAL_DIM + head * S + col];
-        const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-        y_out[(size_t) tk * VAL_DIM + head * S + col] = yv;
-        if constexpr (Q) {
-            gdn_q8_1_store(xq, (size_t) tk * VAL_DIM + head * S + col, yv);
-        }
-    }
-#else
-    (void) state; (void) conv_hist; (void) qkv; (void) conv_w; (void) h_out; (void) xm;
-    (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate_out; (void) beta_out;
-    (void) z; (void) gamma; (void) eps; (void) y_out; (void) xq;
-    (void) ab_part; (void) sq_half; (void) bar; (void) n_tok;
-#endif
-}
-}  // namespace
-#endif
 
 void gdn_mixer_coop_init_r97() {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (!strata::core::r9700_q4_active()) return;
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-        gdn_coop_ensure_scratch(dev);
-    }
-#endif
 }
 
 bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
@@ -6125,64 +5230,11 @@ bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, 
                         const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
                         const float* z, const float* gamma, float eps, float* y_out,
                         int conv_channels, int h_k, int h_v, int n_tok, void* xq_out, void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (!strata::core::r9700_q4_active()) return false;
-    const bool is_exact = strata::core::r9700_q4_exact();
-    static const bool on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_GDN_COOP", true);
-    static const bool ex_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_GDN_COOP_EXACT", true);
-    if (!on || (is_exact && !ex_on)) return false;
-    if (conv_channels != 8192 || h_k != 16 || h_v != 32 || n_tok < 2 || n_tok > 32) return false;
-    if ((((uintptr_t) h_out & 15u) != 0) || (((uintptr_t) qkv & 15u) != 0)) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    cudaStream_t st = (cudaStream_t) stream;
-    if (g_gdn_coop_scr[dev].ab_part == nullptr) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
-            gdn_coop_ensure_scratch(dev);
-    }
-    const auto& scr = g_gdn_coop_scr[dev];
-    if (scr.ab_part == nullptr || scr.sq_half == nullptr || scr.bar == nullptr) return false;
-    GdnQ81* xq = static_cast<GdnQ81*>(xq_out);
-    if (is_exact) {
-        if (n_tok <= 16) {
-            if (xq) gdn_mixer_coop_r97_kernel<1, true, true><<<64u, 256u, 0, st>>>(
-                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-                z, gamma, eps, y_out, xq, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-            else gdn_mixer_coop_r97_kernel<1, false, true><<<64u, 256u, 0, st>>>(
-                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-                z, gamma, eps, y_out, nullptr, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-        } else {
-            if (xq) gdn_mixer_coop_r97_kernel<2, true, true><<<64u, 256u, 0, st>>>(
-                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-                z, gamma, eps, y_out, xq, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-            else gdn_mixer_coop_r97_kernel<2, false, true><<<64u, 256u, 0, st>>>(
-                state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-                z, gamma, eps, y_out, nullptr, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-        }
-    } else if (n_tok <= 16) {
-        if (xq) gdn_mixer_coop_r97_kernel<1, true, false><<<64u, 512u, 0, st>>>(
-            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-            z, gamma, eps, y_out, xq, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-        else gdn_mixer_coop_r97_kernel<1, false, false><<<64u, 512u, 0, st>>>(
-            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-            z, gamma, eps, y_out, nullptr, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-    } else {
-        if (xq) gdn_mixer_coop_r97_kernel<2, true, false><<<64u, 512u, 0, st>>>(
-            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-            z, gamma, eps, y_out, xq, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-        else gdn_mixer_coop_r97_kernel<2, false, false><<<64u, 512u, 0, st>>>(
-            state, conv_hist, qkv, conv_w, h_out, xm, wa, wb, dt, ssm_a, gate_out, beta_out,
-            z, gamma, eps, y_out, nullptr, scr.ab_part, scr.sq_half, scr.bar, n_tok);
-    }
-    return cudaGetLastError() == cudaSuccess;
-#else
     (void) state; (void) conv_hist; (void) qkv; (void) conv_w; (void) h_out; (void) xm;
     (void) wa; (void) wb; (void) dt; (void) ssm_a; (void) gate_out; (void) beta_out;
     (void) z; (void) gamma; (void) eps; (void) y_out; (void) conv_channels;
     (void) h_k; (void) h_v; (void) n_tok; (void) xq_out; (void) stream;
     return false;
-#endif
 }
 
 }  // namespace strata::kernels

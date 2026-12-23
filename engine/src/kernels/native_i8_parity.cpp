@@ -184,11 +184,7 @@ struct Setup {
 };
 
 void set_env(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
     setenv(name, value, 1);
-#endif
 }
 
 uint64_t hash_bits(const std::vector<float>& v) {
@@ -295,11 +291,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     const int tokens = 40, kpt = 8;   // cap 320 entries
     // A pair the device does not cover (its smallest tile does not fit the shared memory per block, or the layout is out of range) is skipped, not an error;
     // the earlier pass of another pair may have left a pretended limit in the environment, so ask with the device's own.
-#ifdef _WIN32
-    _putenv_s("STRATA_I8_SMEM_LIMIT", "0");
-#else
     setenv("STRATA_I8_SMEM_LIMIT", "0", 1);
-#endif
     if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
         std::printf("%-8s/%-7s %5lld x %4lld  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
         ++g_skipped;
@@ -322,13 +314,8 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
     for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
         const int tm = tl.first;
-#ifdef _WIN32
-        _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
-        _putenv_s("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str());
-#else
         setenv("STRATA_I8_TM", std::to_string(tm).c_str(), 1);
         setenv("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str(), 1);
-#endif
         if (tl.second && !k::native_expert_i8_supported(S.L)) continue;
         for (const int base : {0, 9}) {
             for (const auto& sizes : plans) {
@@ -405,11 +392,7 @@ int main() {
     {   // for the log: what the device reports (the call's own limit is one of its own to find: i8_smem_limit)
         int dev = 0, a = 0, b = 0, mj = 0, mn = 0;
         cudaGetDevice(&dev);
-#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-        cudaDeviceGetAttribute(&a, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
-#else
         cudaDeviceGetAttribute(&a, cudaDevAttrMaxSharedMemoryPerBlock, dev);
-#endif
         cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev);

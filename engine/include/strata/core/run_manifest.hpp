@@ -125,14 +125,6 @@ public:
         ok = ok && std::rename(tmp.c_str(), file_.c_str()) == 0;
         if (!ok) {
             std::remove(tmp.c_str());
-#if defined(_WIN32)
-            // rename does not replace on Windows: remove the old one and try again
-            std::remove(file_.c_str());
-            if (std::FILE* g = std::fopen(file_.c_str(), "wb")) {
-                ok = std::fwrite(text.data(), 1, text.size(), g) == text.size();
-                std::fclose(g);
-            }
-#endif
         }
         if (!ok && !warned_) {
             warned_ = true;

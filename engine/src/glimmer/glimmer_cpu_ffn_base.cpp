@@ -26,9 +26,6 @@ extern const uint8_t*  const g_host_kmask_iq2xs     = kmask_iq2xs;
 #include <limits>
 #include <vector>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <intrin.h>
-#endif
 
 namespace strata::glimmer {
 namespace {
@@ -133,32 +130,17 @@ inline float silu_f32(float x) noexcept {
 }
 
 // --- Runtime CPUID + OS XGETBV detection (pure baseline, no wide instructions) ---
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 inline void query_cpuid(int leaf, int subleaf, uint32_t out[4]) noexcept {
-#if defined(_MSC_VER)
-    int regs[4] = {0, 0, 0, 0};
-    __cpuidex(regs, leaf, subleaf);
-    for (int i = 0; i < 4; ++i) out[i] = static_cast<uint32_t>(regs[i]);
-#elif defined(__GNUC__) || defined(__clang__)
     uint32_t a = 0, b = 0, c = 0, d = 0;
     __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(subleaf));
     out[0] = a; out[1] = b; out[2] = c; out[3] = d;
-#else
-    out[0] = out[1] = out[2] = out[3] = 0;
-#endif
 }
 
 inline uint64_t query_xcr0() noexcept {
-#if defined(_MSC_VER)
-    return _xgetbv(0);
-#elif defined(__GNUC__) || defined(__clang__)
     uint32_t a = 0, d = 0;
     // xgetbv opcode 0x0f 0x01 0xd0 avoids requiring -mxsave at baseline compile flags.
     __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(a), "=d"(d) : "c"(0));
     return (static_cast<uint64_t>(d) << 32) | a;
-#else
-    return 0;
-#endif
 }
 
 CpuSimdLevel detect_x86_simd() noexcept {
@@ -193,7 +175,6 @@ CpuSimdLevel detect_x86_simd() noexcept {
     }
     return CpuSimdLevel::Avx2;
 }
-#endif
 
 // --- Scalar quantized dot products for a single row against a single token ---
 float dot_row_f32(const uint8_t* w, const float* x, int K) noexcept {
@@ -1037,12 +1018,8 @@ const char* cpu_ffn_qtype_name(int qtype) noexcept {
 }
 
 CpuSimdLevel cpu_ffn_detect_simd() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     static const CpuSimdLevel cached = detect_x86_simd();
     return cached;
-#else
-    return CpuSimdLevel::Base;
-#endif
 }
 
 const char* cpu_ffn_simd_name(CpuSimdLevel level) noexcept {

@@ -27,12 +27,10 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace strata::kernels::cpu {
 
@@ -222,7 +220,6 @@ inline bool card_node_read_file(const std::string& path, std::string& text) {
 /// node -> its CPUs, from <sys>/devices/system/node/node<N>/cpulist (nodes without CPUs are left out).
 inline std::map<int, std::vector<int>> card_node_node_cpus(const std::string& sys_root) {
     std::map<int, std::vector<int>> nodes;
-#if defined(__linux__)
     const std::string dir = sys_root + "/devices/system/node";
     if (DIR* dd = opendir(dir.c_str())) {
         while (const dirent* e = readdir(dd)) {
@@ -237,9 +234,6 @@ inline std::map<int, std::vector<int>> card_node_node_cpus(const std::string& sy
         }
         closedir(dd);
     }
-#else
-    (void) sys_root;
-#endif
     return nodes;
 }
 
@@ -320,7 +314,6 @@ inline bool card_node_switch_off(const char* v) {
     return s == "0" || s == "off" || s == "false" || s == "no";
 }
 
-#if defined(__linux__)
 /// Restricts every thread of the process that exists now to its own CPUs among `cpus` (the calling thread first; a
 /// thread with none of them keeps its mask), as `taskset` before the start would have: threads created later inherit
 /// the restriction from the thread that creates them.  Returns how many threads were changed; `failed` counts refusals.
@@ -361,6 +354,5 @@ inline std::vector<int> card_node_thread_cpus() {
             if (CPU_ISSET(c, &now)) out.push_back(c);
     return out;
 }
-#endif
 
 }  // namespace strata::kernels::cpu

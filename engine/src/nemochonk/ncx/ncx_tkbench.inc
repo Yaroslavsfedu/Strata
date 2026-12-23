@@ -1,15 +1,7 @@
 // ncx_tkbench.inc - `ncx tkbench`: cold-cache (L2 flushed) timing of the single-token trunk kernels, one at a time (sp-trunk lane).
 // Included by ncx_main.cu after the Engine is complete. Weights come from the real pack; activations are whatever the scratch holds.
 // streaming read of n16 uint4 words by `blocks` x 256 threads, UNROLL independent loads per thread per step (what a pure bandwidth-bound GEMV could reach)
-#if defined(STRATA_USE_HIP)
-__device__ __forceinline__ uint4 tk_ldcs(const uint4* p) {  // no __ldcs(uint4) on HIP: non-temporal 16-byte load
-    typedef unsigned int tk_u32x4 __attribute__((ext_vector_type(4)));
-    const tk_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const tk_u32x4*>(p));
-    return make_uint4(v.x, v.y, v.z, v.w);
-}
-#else
 __device__ __forceinline__ uint4 tk_ldcs(const uint4* p) { return __ldcs(p); }
-#endif
 template <int UNROLL>
 __global__ void k_readonly(const uint4* __restrict__ p, size_t n16, unsigned* __restrict__ sink) {
     uint32_t acc = 0;

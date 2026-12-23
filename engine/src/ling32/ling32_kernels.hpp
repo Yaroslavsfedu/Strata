@@ -25,7 +25,6 @@ namespace strata::ling32::gpu {
 // ---- programmatic dependent launch (sm_90+): a kernel launched through launch_pdl may start while the previous kernel of the stream is still running; it must call dev::pdl_wait() before it reads
 // anything the previous kernels wrote (weights may be prefetched before).  Off (plain launches) unless the engine switches it on.
 inline bool g_pdl_on = false;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
 template <typename... KA, typename... A>
 inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) {
     cudaLaunchConfig_t cfg{};
@@ -36,17 +35,8 @@ inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream
     cfg.attrs = at; cfg.numAttrs = g_pdl_on ? 1 : 0;
     cudaLaunchKernelEx(&cfg, k, static_cast<KA>(a)...);
 }
-#elif defined(STRATA_USE_SYCL)
-// SYCL: no kernel pointers, no programmatic dependent launch (kernels are SYCL lambdas inside the launchers of src/ling32/sycl/)
-#else
-template <typename... KA, typename... A>
-inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) { hipLaunchKernelGGL(k, g, b, smem, s, static_cast<KA>(a)...); }
-#endif
 
 inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
-#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
-    return 64 * 1024;
-#else
     static std::atomic<int> cache[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -56,7 +46,6 @@ inline int device_smem_optin() {   // the largest dynamic shared memory a block 
     if (cudaDeviceGetAttribute(&x, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || x <= 0) { cudaGetLastError(); x = 48 * 1024; }
     cache[dev & 63].store(x);
     return x;
-#endif
 }
 inline void check_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -185,16 +174,6 @@ void mla_attn_fast(const float* qabs, const float* q, const void* cache, const i
 void mla_prep_old(const float* ckv, int ckv_stride, const float* kva_ln, void* cache_old, const int* d_pos0, int N, int nope, int rope, int kv_lora, double theta, float eps, int max_ctx, int emul_lat, int emul_pe,
                   bool rope_f32, cudaStream_t s, const int* d_mpos = nullptr, const int* d_rdelta = nullptr);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
-#if defined(STRATA_USE_HIP)
-// ---- expanded-form MLA prefill on AMD (WMMA), ling32_mla_exp_hip.cu: per-head K / V projected per key slab, 192-deep scores.  q [N][H][192] (nope, rope; as mla_prep leaves it), cache cfmt 0: fp32 [kv][lat_stride = 576],
-// cfmt 3: the f16x2 planes (row = [hi[576] | lo[576]] halves, lat_stride = 1152 halves),
-// wk16 / wv16 = the BF16 wk_b / wv_b as fp16 x 256 (mla_exph_convert_weights), gate [N][H] logits, out [N][H][128] (times sigmoid(gate)); pos0 = cache position of token 0 (host).
-bool mla_exph_ok(int nope, int rope, int vhead, int kv_lora);
-size_t mla_exph_workspace_bytes(int nmax, int H, int slab);
-void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s);
-void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfmt, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
-                      size_t ws_bytes, int slab, cudaStream_t s);
-#else
 // Expanded-form MLA for long prefill chunks (ling32_mla_exp.cu): per-head K / V projected from the latent cache slab by slab (fixed workspace), attention with 192-deep scores; the result is out [N][H][vhead]
 // already multiplied by sigmoid(gate), i.e. what mla_attn_fast + mla_out give.  Weights: wk16 / wv16 = the BF16 wk_b / wv_b converted by mla_exp_convert_weights (fp16 x 256).  Geometry 128 / 64 / 128 / 512 only.
 bool mla_exp_ok(int nope, int rope, int vhead, int kv_lora);
@@ -202,7 +181,6 @@ size_t mla_exp_workspace_bytes(int nmax, int H, int slab);
 void mla_exp_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s);
 void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
                      size_t ws_bytes, int slab, cudaStream_t s);
-#endif
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.
 // Fused decode router (N = 1): rmsnorm + fp32 gate GEMV + ALF-LB top-8 in one launch, bit-identical to the three kernels. router_fused_ok: the shapes it supports (Ling-3.2-Air).
@@ -254,11 +232,5 @@ void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, in
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
 
-#if defined(STRATA_USE_HIP)
-// AMD WMMA paths: the activations are split into fp16 hi / lo (/ mid) rows first (scratch per stream).  Returns the hi array; lo = hi + *dl, mid = hi + *dm (halves).
-const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm);
-// reserve the scratch of a stream now (a stream capture must not allocate)
-void w2_reserve(cudaStream_t s);
-#endif
 
 }  // namespace strata::ling32::gpu

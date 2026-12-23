@@ -25,15 +25,9 @@ constexpr int kGemmK = 256;
 #include <utility>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
 #define EXL3_X86 1
 #include <immintrin.h>
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <cpuid.h>
-#endif
-#endif
 
 #if defined(EXL3_X86) && (defined(__GNUC__) || defined(__clang__))
 #define EXL3_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
@@ -52,12 +46,8 @@ constexpr int kGemmK = 256;
 namespace strata::dsv41k::cpu {
 // Strata's cpu_avx2_ok lives in strata_kernels_cpu, which this path does not link: AVX2 + FMA here
 static bool cpu_avx2_ok() {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return false;
-#endif
 }
 using strata::kernels::f32_from_f16;
 using strata::kernels::f16_from_f32;

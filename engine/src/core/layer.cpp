@@ -52,18 +52,8 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
-#else
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 #include <memory>
 #include <vector>
 namespace strata::core {
@@ -637,76 +627,16 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-// #10733: ROCm libamdhip64 can segfault instead of returning OOM when pinned host KV
-// exceeds the Linux AMDGPU TTM page limit (~50% RAM by default).  Query ttm.pages_limit
-// (falling back to 50% physical RAM) and keep a safe margin before calling hipHostAlloc /
-// hipHostRegister so oversized contexts fail cleanly with an actionable OOM message.
-static uint64_t hip_linux_ttm_pin_cap_bytes() {
-    uint64_t limit = 0;
-    if (std::FILE* f = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-        unsigned long long pages = 0;
-        if (std::fscanf(f, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
-            limit = (uint64_t) pages * 4096ull;
-        }
-        std::fclose(f);
-    }
-    if (limit == 0) {
-        const long phys_pages = sysconf(_SC_PHYS_PAGES);
-        const long page_sz = sysconf(_SC_PAGESIZE);
-        if (phys_pages > 0 && page_sz > 0) {
-            limit = ((uint64_t) phys_pages * (uint64_t) page_sz) / 2ull;
-        }
-    }
-    if (limit == 0) return 0;
-    const uint64_t margin = std::max<uint64_t>(1024ull << 20, limit / 8ull);
-    return limit > margin ? (limit - margin) : 0;
-}
-static std::atomic<uint64_t> g_hip_kv_pinned_bytes{0};
-#endif
 
 uint8_t* kv_host_alloc(uint64_t bytes) {
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    {
-        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
-        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
-        if (cap > 0 && (bytes > cap || cur + bytes > cap)) {
-            std::fprintf(stderr,
-                         "strata: KV streaming: requested %.2f GiB (+ %.2f GiB already pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB); "
-                         "lower --max-context or raise ttm.pages_limit (#10733)\n",
-                         (double) bytes / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
-            return nullptr;
-        }
-    }
-#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-            g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
-#endif
             return h;
         }
         (void) cudaGetLastError();
         return nullptr;
     };
-#ifdef _WIN32
-    if (uint8_t* h = host_alloc(bytes)) return h;
-    // Fallback under WDDM pin pressure: commit ordinary pages and register Portable|Mapped through the pin budget.
-    void* m = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (m == nullptr) return nullptr;
-    if (strata::core::pin_register(m, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
-        (void) cudaGetLastError();
-        VirtualFree(m, 0, MEM_RELEASE);
-        return nullptr;
-    }
-    static bool said_win = false;
-    if (!said_win) {
-        std::fprintf(stderr, "strata: KV streaming: Windows host copy pinned via VirtualAlloc+cudaHostRegister fallback\n");
-        said_win = true;
-    }
-    return (uint8_t*) m;
-#else
     static const bool register_first = [] {
         const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
@@ -720,9 +650,6 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             munmap(m, (size_t) n);
             return nullptr;
         }
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-        g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
-#endif
         static bool said = false;
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
@@ -736,7 +663,6 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
     return register_anon(bytes);
-#endif
 }
 
 // ---- lazy K/V host copy (STRATA_KV_HOST_LAZY=1, STRATA_KV_HOST_SHRINK=1; strata/core/kv_lazy.hpp)
@@ -760,39 +686,14 @@ bool kv_host_lazy_env() {
     const char* e = std::getenv("STRATA_KV_HOST_LAZY");
     if (e != nullptr && e[0] != '\0') {
         if (e[0] != '1') return false;
-#if defined(__linux__)
         return true;
-#else
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is supported on Linux only; ignoring\n");
-        }
-        return false;
-#endif
     }
-#if defined(__linux__)
     return g_kv_host_lazy_auto == 1;
-#else
-    return false;
-#endif
 }
 
 // Kernels address the host copy by its host pointer (UVA): each registration must map at the identical address and
 // is noted in host_ranges so HIP async copies never span two separate registrations.
 bool kv_lazy_register(uint8_t* p, uint64_t n) {
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    {
-        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
-        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
-        if (cap > 0 && (n > cap || cur + n > cap)) {
-            std::fprintf(stderr,
-                         "strata: KV streaming: lazy pin %.2f GiB (+ %.2f GiB pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB) (#10733)\n",
-                         (double) n / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
-            return false;
-        }
-    }
-#endif
     void* dp = nullptr;
     if (cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -803,21 +704,13 @@ bool kv_lazy_register(uint8_t* p, uint64_t n) {
         (void) cudaHostUnregister(p);
         return false;
     }
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
-#endif
     strata::core::note_registered_range(p, static_cast<size_t>(n));
     return true;
 }
 
 void kv_lazy_unregister(uint8_t* p, uint64_t n) {
     if (cudaHostUnregister(p) != cudaSuccess) (void) cudaGetLastError();
-#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
-    while (cur >= n && !g_hip_kv_pinned_bytes.compare_exchange_weak(cur, cur - n, std::memory_order_relaxed)) {}
-#else
     (void) n;
-#endif
     strata::core::forget_registered_range(p);
 }
 
@@ -1119,11 +1012,7 @@ int64_t qsa_kv_resident_min() {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
         const long long n = e != nullptr ? std::atoll(e) : 0;
-        #if defined(STRATA_GPU_METAL)
-        return n >= 1024 ? (int64_t) n : (int64_t) 20480;   // a Mac keeps the old floor: its pool is the host's RAM (strata/core/spill_gate.hpp)
-#else
         return n >= 1024 ? (int64_t) n : (int64_t) 4096;
-#endif
     }();
     return v;
 }
@@ -1197,9 +1086,7 @@ void qsa_kv_host_release(QsaState& st) {
         const size_t n = g_kv_lazy[i].alloc_bytes;
         if (g_kv_host_bytes >= n) g_kv_host_bytes -= n;
         if (g_kv_lazy_reserved_bytes >= n) g_kv_lazy_reserved_bytes -= n;
-#if defined(__linux__)
         if (n > 0) (void) munmap(g_kv_lazy[i].base, n);
-#endif
         g_kv_lazy.erase(g_kv_lazy.begin() + static_cast<std::ptrdiff_t>(i));
         st.host = strata::kernels::KvHostPools{};
         st.host_cpu_base = nullptr;
@@ -1214,12 +1101,7 @@ bool qsa_kv_host_shrink_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_KV_HOST_SHRINK");
         if (e == nullptr || e[0] != '1') return false;
-#if defined(__linux__)
         return true;
-#else
-        std::fprintf(stderr, "strata: STRATA_KV_HOST_SHRINK=1 is supported on Linux only; ignoring\n");
-        return false;
-#endif
     }();
     return on && !g_kv_lazy.empty();
 }
@@ -1641,7 +1523,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = lazy ? ((raw_bytes + 4 * pg + pg - 1) / pg * pg) : (raw_bytes + 4 * 256);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-#if defined(__linux__)
         if (lazy) {   // reserved, untouched: only pinned steps become resident
 #ifdef MAP_NORESERVE
             constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
@@ -1651,7 +1532,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, kLazyFlags, -1, 0);
             h = d = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
         }
-#endif
         if (lazy ? h == nullptr
                  : (h = kv_host_alloc(bytes)) == nullptr || cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
@@ -1701,9 +1581,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 st.host_cpu_base = nullptr;
                 st.host_device_base = nullptr;
                 st.host_allocation_bytes = 0;
-#if defined(__linux__)
                 (void) munmap(h, (size_t) bytes);
-#endif
                 kv_lazy_refresh_min_cells();
                 cleanup_e12_on_fail();
                 return 0;

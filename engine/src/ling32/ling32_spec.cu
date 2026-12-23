@@ -14,9 +14,6 @@ namespace strata::ling32 {
 // Programmatic dependent launch (sm_90+): a kernel launched with the programmatic-stream-serialization attribute may start while its predecessor is still finishing; it must not touch anything the
 // predecessor writes before pdl_wait().  Weights are constant, so the GEMV kernels stage them first.  pdl_trigger() lets the successor start as soon as every block of this grid is running.
 __device__ __forceinline__ void pdl_wait() {
-#if defined(STRATA_USE_HIP)
-#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
-#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

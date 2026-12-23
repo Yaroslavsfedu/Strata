@@ -19,11 +19,7 @@
 #include "strata/quant/fp16.hpp"
 #include "strata/quant/types.hpp"
 
-#if defined(_MSC_VER)
-#define STRATA_RESTRICT __restrict
-#else
 #define STRATA_RESTRICT __restrict__
-#endif
 
 namespace strata::quant {
 

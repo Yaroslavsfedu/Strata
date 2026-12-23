@@ -40,7 +40,6 @@ int detect_default_threads() {
     }
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 8;
-#ifdef __linux__
     bool smt = false;
     if (FILE* f = std::fopen("/sys/devices/system/cpu/smt/active", "r")) {
         int c = std::fgetc(f);
@@ -49,10 +48,6 @@ int detect_default_threads() {
     }
     if (smt && hw >= 2) return static_cast<int>(std::min(16u, hw / 2));
     return static_cast<int>(std::min(16u, hw));
-#else
-    if (hw >= 16) return static_cast<int>(std::min(16u, hw / 2));
-    return static_cast<int>(std::min(16u, hw));
-#endif
 }
 
 inline float div255_exact(uint32_t u) {

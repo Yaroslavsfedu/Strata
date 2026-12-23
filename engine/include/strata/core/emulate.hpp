@@ -8,17 +8,14 @@
 #pragma once
 
 #include <cstdlib>
-#if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 #include <dlfcn.h>
 #include <string>
-#endif
 
 namespace strata {
 
 /// nbald/volta-forever version string when running under the CUDA 13 Volta compatibility proxy (libcuda.so.1
 /// exports volta_forever_version()), or "" when not loaded.  Cached once per process.
 inline const char* volta_forever_version() {
-#if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
     static const std::string ver = []() -> std::string {
         using Fn = const char* (*)();
         auto probe = [](void* handle) -> std::string {
@@ -48,9 +45,6 @@ inline const char* volta_forever_version() {
         return {};
     }();
     return ver.c_str();
-#else
-    return "";
-#endif
 }
 
 inline bool volta_forever_active() { return volta_forever_version()[0] != '\0'; }

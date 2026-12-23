@@ -490,11 +490,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
     for (const Tensor& t : tensors_) {
-#if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
-#else
         fseeko(f, data_off + (off_t) t.off, SEEK_SET);
-#endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
@@ -525,29 +521,6 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     };
     int prio_lo = 0, prio_hi = 0;
     cudaError_t ce = cudaSuccess;
-#if defined(STRATA_USE_HIP)
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
-    if (hi_prio && hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != hipSuccess) {
-        (void) hipGetLastError();
-        prio_lo = prio_hi = 0;
-    }
-    const int dprio = hi_prio ? prio_hi : 0;
-    ce = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, dprio);
-    if (ce == cudaSuccess) ce = hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, dprio);
-    if (ce != cudaSuccess) {
-        // #10735: some ROCm drivers/cards (e.g. gfx906) reject hipStreamCreateWithPriority even at priority 0;
-        // fall back cleanly to default non-blocking streams before failing.
-        reset_streams();
-        (void) cudaGetLastError();
-        ce = hipStreamCreateWithFlags(&cs_, hipStreamNonBlocking);
-        if (ce == cudaSuccess) ce = hipStreamCreateWithFlags(&cs2_, hipStreamNonBlocking);
-    }
-    if (ce != cudaSuccess) {
-        reset_streams();
-        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
-        return false;
-    }
-#else
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
     if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -578,7 +551,6 @@ bool Dflash2Drafter::make_streams(std::string& err) {
             return false;
         }
     }
-#endif
     for (auto& e : ev_hs_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -713,7 +685,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
     sparse_kv_on_ = !blob_shared_ && ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     if (sparse_kv_on_) {
         int def_long_cap = 24576;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         // Preserve 100% expert residency on 24 GB consumer cards (RTX 4090 / 3090): 8192 BF16 slots = 80 MiB
         // (more than offset by the -158 MiB Q4_0 draft head savings!).
         {
@@ -723,7 +694,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
                 def_long_cap = 8192;
             }
         }
-#endif
         const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
         long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : def_long_cap;
         const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
@@ -1222,14 +1192,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (!skip_part("head")) {
             bool fused_short_done = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
             if (short_i8_ != nullptr && short_scratch_ != nullptr && short_base_ > 0 && !tree_mode_) {
                 const int max_r = short_base_ + (short_live_on_ ? kShortlistLiveMax : 0);
                 fused_short_done = kernels::df2_head_i8_mma_topk(
                     short_i8_, short_sc_, short_vocab_, max_r, short_live_on_ ? short_n_dev_ : nullptr,
                     fn_ + N_, N_, ndraft_, short_scratch_, topval_, toptok_, cs);
             }
-#endif
             if (!fused_short_done) {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
@@ -1327,11 +1295,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
         // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
         // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
-#if defined(STRATA_USE_HIP)
-        static const bool fork_default = false;
-#else
         static const bool fork_default = true;
-#endif
         static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
         const bool context_only = split_block_ && !tree_mode_;
         fork_ = !context_only && fork_on && prof_ == nullptr && cs2_ != nullptr;
@@ -1897,7 +1861,6 @@ void Dflash2Drafter::shortlist_reset_live() {
 }
 
 void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (!short_live_on_ || short_i8_ == nullptr || full_head_w_ == nullptr || toks == nullptr || n <= 0) return;
     if (short_live_ >= kShortlistLiveMax) return;
     std::vector<int32_t> add;
@@ -1923,9 +1886,6 @@ void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
     (void) kernels::df2_head_repack_i8(full_head_type_, full_head_w_, short_live_ids_dev_, n_add, N_,
                                        short_i8_ + (size_t) dst_off * (size_t) N_, short_sc_ + dst_off, cs_);
     (void) cudaMemcpy(short_n_dev_, &new_total, sizeof(int32_t), cudaMemcpyHostToDevice);
-#else
-    (void) toks; (void) n;
-#endif
 }
 
 void Dflash2Drafter::discard_live() {

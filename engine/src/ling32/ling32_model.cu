@@ -12,14 +12,9 @@
 #include <thread>
 #include <atomic>
 
-#if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
-#if defined(_WIN32)
-#include <windows.h>
-#endif
 
 namespace strata::ling32 {
 
@@ -298,7 +293,6 @@ struct LoaderImpl {
 
     // Section 4 -> one device block, double-buffered reads
     bool map_experts() {
-#if defined(__linux__)
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, opt.device) != cudaSuccess || !prop.pageableMemoryAccess) {
@@ -351,10 +345,6 @@ struct LoaderImpl {
             }
         }
         return true;
-#else
-        err = "map_experts is Linux only";
-        return false;
-#endif
     }
 
     // Section 4 in chunks: device memory while the driver gives it (1 GiB pieces, then 256 MiB, then 64 MiB; the end of it goes back as the engine's reserve), then pinned host memory (1 GiB pieces, the last one
@@ -409,11 +399,6 @@ struct LoaderImpl {
                 if (!host_checked) {
                     host_checked = true;
                     uint64_t avail = ~0ull;
-#if defined(_WIN32)
-                    MEMORYSTATUSEX ms;
-                    ms.dwLength = sizeof ms;
-                    if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
-#endif
                     std::fprintf(stderr, "ling32: routed experts: %.2f GiB in %zu device chunks, %.2f GiB to pin in host memory (system RAM available %.1f GiB, keeping %.0f GiB free)\n",
                                  (total - remaining) / 1073741824.0, n_dev, remaining / 1073741824.0, avail == ~0ull ? -1.0 : avail / 1073741824.0, opt.host_free_floor / 1073741824.0);
                     if (avail != ~0ull && avail < remaining + opt.host_free_floor) {
@@ -423,19 +408,8 @@ struct LoaderImpl {
                 }
                 size_t cap = static_cast<size_t>(std::min<uint64_t>(kGiB, (remaining + 16 * kMiB + 64 * kMiB - 1) / (64 * kMiB) * (64 * kMiB)));
                 void* h = nullptr;
-#if defined(_WIN32)
-                // hipHostMalloc memory counts against the same ~63 GiB the driver lets a process allocate for the GPU as device memory does; ordinary pages registered with the driver do not
-                l32::trace("segmented: pinned chunk, VirtualAlloc %.2f GiB", cap / 1073741824.0);
-                h = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-                if (!h) { err = "VirtualAlloc failed for a pinned chunk of the routed experts"; return false; }
-                l32::trace("segmented: pinned chunk, cudaHostRegister %.2f GiB", cap / 1073741824.0);
-                cudaError_t e = cudaHostRegister(h, cap, cudaHostRegisterMapped | cudaHostRegisterPortable);
-                l32::trace("segmented: pinned chunk registered (%s)", e == cudaSuccess ? "ok" : "failed");
-                if (e != cudaSuccess) { cudaGetLastError(); VirtualFree(h, 0, MEM_RELEASE); err = cuda_err(e, "cudaHostRegister (pinned chunk of the routed experts)"); return false; }
-#else
                 cudaError_t e = cudaHostAlloc(&h, cap, cudaHostAllocMapped | cudaHostAllocPortable);
                 if (e != cudaSuccess) { cudaGetLastError(); err = cuda_err(e, "cudaHostAlloc (pinned chunk of the routed experts)"); return false; }
-#endif
                 m.exp_chunks_.push_back({h, true});
                 std::fprintf(stderr, "ling32: pinned chunk %zu (%.2f GiB) registered\n", ch.size() - n_dev + 1, cap / 1073741824.0);
                 void* dp = h;
@@ -526,7 +500,6 @@ struct LoaderImpl {
         size_t n_prev = 0;
         uint64_t off_prev = 0;
         int cur = 0;
-#if defined(__linux__)
         // read with pread and drop each chunk from the page cache right after: 77 GiB of slabs must not sit in the cache next to the copy in GPU memory
         // (on a unified-memory machine they are the same RAM)
         const int fd = ::open(f.path().c_str(), O_RDONLY);
@@ -541,43 +514,10 @@ struct LoaderImpl {
             }
             posix_fadvise(fd, static_cast<off_t>(base + off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
         };
-#elif defined(_WIN32)
-        // unbuffered reads (FILE_FLAG_NO_BUFFERING): 81 GB of slabs must not pass through the Windows file cache on a machine with 32 GB of system RAM.  The pinned staging
-        // buffers are page aligned and the section is 16 KiB aligned; anything else falls back to the buffered reader.  STRATA_L32_BUFFERED=1 turns this off.
-        HANDLE wh = INVALID_HANDLE_VALUE;
-        if (const char* bv = std::getenv("STRATA_L32_BUFFERED"); !(bv && bv[0] == '1'))
-            wh = CreateFileA(f.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) {
-            good = true;
-            const uint64_t at = base + off;
-            if (wh == INVALID_HANDLE_VALUE || (at & 4095u) || (reinterpret_cast<uintptr_t>(dst) & 4095u) || n > kStage) { good = f.reader().read_at(at, dst, n, er); return; }
-            const size_t want = (n + 4095u) & ~static_cast<size_t>(4095u);
-            size_t got = 0;
-            while (got < want) {
-                const uint64_t pos = at + got;
-                OVERLAPPED ov = {};
-                ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFu);
-                ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
-                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(want - got, 1u << 30));
-                DWORD r = 0;
-                if (!ReadFile(wh, dst + got, chunk, &r, &ov) || r == 0) break;
-                got += r;
-                if (r < chunk) break;
-            }
-            if (got < n) { good = false; er = "unbuffered read failed or short at Section 4 offset " + std::to_string(off + got); }
-        };
-#else
-        auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) { good = f.reader().read_at(base + off, dst, n, er); };
-#endif
         if (seg) {
             const bool sok = upload_segmented(rd, pin[0], total);
             for (auto& p : pin) cudaFreeHost(p);
-#if defined(__linux__)
             if (fd >= 0) ::close(fd);
-#endif
-#if defined(_WIN32)
-            if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
-#endif
             std::fprintf(stderr, "ling32: %s\n", "staging buffers released"); 
             if (!sok) return false;
             m.expert_bytes = total;
@@ -605,12 +545,7 @@ struct LoaderImpl {
             cur ^= 1;
         }
         for (auto& p : pin) cudaFreeHost(p);
-#if defined(__linux__)
         if (fd >= 0) ::close(fd);
-#endif
-#if defined(_WIN32)
-        if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
-#endif
         if (!ok) return false;
         m.expert_bytes = total;
         if (opt.verify_upload) {  // a few slabs back from the device against the file
@@ -675,7 +610,6 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     l32::trace("loader: cudaMemGetInfo free %.2f GiB of %.2f GiB", free_b / 1073741824.0, total_b / 1073741824.0);
-#if defined(__linux__)
     {   // unified memory (GB10, Strix Halo): the GPU shares the host RAM and cudaMemGetInfo counts only MemFree, not the page cache the kernel gives back on demand
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, opt.device) == cudaSuccess && prop.integrated) {
@@ -689,7 +623,6 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
             }
         }
     }
-#endif
     const uint64_t need = arena_size_ + (opt.load_experts && !opt.map_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     bool integrated = false;
     {
@@ -787,10 +720,6 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
 }
 
 bool GpuModel::build_mla_expanded(std::string& err) {
-#if defined(STRATA_USE_HIP)
-    err = "the expanded-form MLA prefill is CUDA only for now";
-    return false;
-#else
     std::vector<MlaLayer*> mlas;   // the trunk MLA layers and, when the sidecar is loaded, the MTP layer (its prefill chunks take the expanded form too: the speculative prefill otherwise pays the absorbed attention for one extra layer)
     for (auto& L : layers) mlas.push_back(&L.mla);
     if (mtp.loaded) mlas.push_back(&mtp.layer.mla);
@@ -816,7 +745,6 @@ bool GpuModel::build_mla_expanded(std::string& err) {
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { err = std::string("mla_exp_convert_weights: ") + cudaGetErrorString(e); return false; }
     return true;
-#endif
 }
 
 bool GpuModel::load_mtp(const std::string& path, std::string& err) {
@@ -1004,19 +932,12 @@ void GpuModel::release() {
     if (slab_tab_) cudaFree(slab_tab_);
     for (auto& c : exp_chunks_) {
         if (!c.second) { cudaFree(c.first); continue; }
-#if defined(_WIN32)
-        cudaHostUnregister(c.first);
-        VirtualFree(c.first, 0, MEM_RELEASE);
-#else
         cudaFreeHost(c.first);
-#endif
     }
     exp_chunks_.clear();
     seg_tab_host_.clear();
     experts_segmented = false;
-#if defined(__linux__)
     if (map_base_) { ::munmap(map_base_, map_len_); }
-#endif
     map_base_ = nullptr; map_len_ = 0; sec4_mapped_ = nullptr; slab_tab_ = nullptr; d_slab_ptrs = nullptr; experts_mapped = false;
     arena_ = nullptr; sec4_ = nullptr; d_experts = nullptr; d_sec4 = nullptr;
     arena_used_ = arena_size_ = 0;
@@ -1036,9 +957,3 @@ std::string GpuModel::report() const {
 
 }  // namespace strata::ling32
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-// the shim routes cudaMemGetInfo through the main engine's WDDM-budget helper (src/core/device.cu); the standalone Ling build uses the runtime's own numbers
-namespace strata::hip_compat {
-hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) { return hipMemGetInfo(free_bytes, total_bytes); }
-}  // namespace strata::hip_compat
-#endif

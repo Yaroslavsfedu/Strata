@@ -661,19 +661,11 @@ void attn_gamma_1pw(const float* w, float* out, int n, cudaStream_t st) { gamma_
 
 bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
     if (!shape_ok(s, err)) return false;
-#if defined(_WIN32)
-    _putenv_s("STRATA_ROPE_TABLE", "1");
-#else
     setenv("STRATA_ROPE_TABLE", "1", 1);
-#endif
     // the decode attention variant with the lower latency at this geometry (attn_chunk_kernel_pre75 + merge v2, qsa_decode_attn.cu): 83 -> 55 us per layer at 4K on an A6000,
     // same results (tests); a user setting of STRATA_ATTN_DAILY (0 / 1) wins.  Read once at the first attention call.
     if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
-#if defined(_WIN32)
-        _putenv_s("STRATA_ATTN_DAILY", "1");
-#else
         setenv("STRATA_ATTN_DAILY", "1", 1);
-#endif
     }
     if (g_cos) attn_global_release();
     const int pairs = s.n_rot / 2;
@@ -1175,9 +1167,6 @@ __global__ void win_tree_pos_dev_kernel(const AttnShape s,
 // Matches native_qsa_indexer.cu bit-for-bit without mutating st.ix_tail or st.ix_pooled.
 // Grid: (n, 5), Block: 128 (4 warps = ixd=128 dims).
 __device__ __forceinline__ float q4_tree_qsa_warp_sum_nc(float v) {
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;

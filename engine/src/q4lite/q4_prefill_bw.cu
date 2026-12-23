@@ -20,18 +20,10 @@
 #include <map>
 #include <mutex>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
 #include <dlfcn.h>
-#endif
 
 namespace strata::q4lite::gpu {
 
-#if !defined(STRATA_USE_HIP)
 namespace {
 
 constexpr int kBwM  = 64;
@@ -364,23 +356,12 @@ struct CublasLtApi {
     void init() {
         if (tried) return;
         tried = true;
-#if defined(_WIN32)
-        const char* names[] = {"cublasLt64_13.dll", "cublasLt64_12.dll"};
-        for (const char* nm : names) {
-            HMODULE h = LoadLibraryA(nm);
-            if (h) { lib = reinterpret_cast<void*>(h); break; }
-        }
-        auto sym = [&](const char* s) -> void* {
-            return lib ? reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), s)) : nullptr;
-        };
-#else
         const char* names[] = {"libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"};
         for (const char* nm : names) {
             void* h = dlopen(nm, RTLD_LAZY | RTLD_LOCAL);
             if (h) { lib = h; break; }
         }
         auto sym = [&](const char* s) -> void* { return lib ? dlsym(lib, s) : nullptr; };
-#endif
         if (!lib) return;
         create = reinterpret_cast<decltype(create)>(sym("cublasLtCreate"));
         destroy = reinterpret_cast<decltype(destroy)>(sym("cublasLtDestroy"));
@@ -690,15 +671,10 @@ std::map<int, BwPrefillWs>& bw_pf_map() {
 }
 
 }  // namespace
-#endif  // !defined(STRATA_USE_HIP)
 
 bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N, int ns,
                       const int8_t* x1, const int8_t* x2, const float* xs,
                       float* out, int out_stride, int dev, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)qp; (void)ep; (void)rows; (void)K; (void)N; (void)ns; (void)x1; (void)x2; (void)xs; (void)out; (void)out_stride; (void)dev; (void)s;
-    return false;
-#else
     if (!qp || !ep || !x1 || !xs || (K & 255) || rows < 16 || N < 16) return false;
     if (ns >= 2 && !x2) return false;
     const auto& prof = bw::device_profile(dev);
@@ -764,16 +740,11 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
             ws->part, nz, zstride, N, rows, out, out_stride);
     }
     return true;
-#endif
 }
 
 bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, const float* ep,
                                 int rows, int K, const float* x, int N,
                                 float* out, int out_stride, int dev, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)W; (void)code; (void)qp; (void)ep; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)dev; (void)s;
-    return false;
-#else
     if (!bw::cublaslt_on(dev)) return false;
     const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
     const bool ok_shape = (N >= 512 && rows >= 256 && K >= 256);
@@ -916,16 +887,11 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, ws.x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
     return st == 0;
-#endif
 }
 
 bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, const float* ep,
                                 int rows, int K, const void* x_f16, int N,
                                 float* out, int out_stride, int dev, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)W; (void)code; (void)qp; (void)ep; (void)rows; (void)K; (void)x_f16; (void)N; (void)out; (void)out_stride; (void)dev; (void)s;
-    return false;
-#else
     if (!bw::cublaslt_on(dev) || !x_f16) return false;
     const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
     if (!ok_code || N < 16 || rows < 64 || K < 256 || (K & 255) != 0) return false;
@@ -1007,13 +973,9 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
     return st == 0;
-#endif
 }
 
 void bw_prefill_warmup(int dev) {
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-#else
     if (!bw::cublaslt_on(dev)) return;
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     g_lt_api.init();
@@ -1055,11 +1017,9 @@ void bw_prefill_warmup(int dev) {
     if (lb) g_lt_api.layout_destroy(lb);
     if (la) g_lt_api.layout_destroy(la);
     if (desc) g_lt_api.matmul_desc_destroy(desc);
-#endif
 }
 
 void bw_prefill_release() {
-#if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     if (!bw_pf_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_pf_map()) {
@@ -1083,7 +1043,6 @@ void bw_prefill_release() {
         if (ws.lt && g_lt_api.destroy) g_lt_api.destroy(ws.lt);
     }
     bw_pf_map().clear();
-#endif
 }
 
 }  // namespace strata::q4lite::gpu

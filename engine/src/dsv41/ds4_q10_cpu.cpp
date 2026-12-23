@@ -6,17 +6,8 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
 #define DS4_Q10_X86 1
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <cpuid.h>
-#endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define DS4_Q10_ARM64 1
-#include <arm_neon.h>
-#endif
 
 namespace strata::ds4::gguf {
 namespace {

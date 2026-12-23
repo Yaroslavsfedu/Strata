@@ -17,9 +17,6 @@
 #include <mutex>
 
 #include <cuda_runtime.h>
-#if defined(STRATA_USE_HIP)
-#include "strata/kernels/gfx_arch.hpp"
-#endif
 #include "strata/core/halo_env.hpp"
 
 namespace strata::q4lite {
@@ -43,32 +40,8 @@ inline bool card_ok(int dev) {
     if (dev < 0 || dev >= 64) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (st[dev] == 0) {
-#if defined(STRATA_USE_HIP)
-        cudaDeviceProp p{};
-        int integ = 0;
-        const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                         cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
-        (void)cudaGetLastError();
-        const bool is_gfx1201 = got && p.gcnArchName[0] != '\0' && std::strstr(p.gcnArchName, "gfx1201") != nullptr;
-        const bool cu_ok = got && (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
-        const bool vram_ok = got && (static_cast<uint64_t>(p.totalGlobalMem) >= (30ULL << 30));
-        const bool ok = is_gfx1201 && cu_ok && vram_ok && (integ == 0);
-        st[dev] = ok ? 1 : 2;
-        if (ok) {
-            std::fprintf(stderr, "q4lite: STRATA_R9700_Q4 drafter on (%s form) for device %d (%s, %s, %d MPs, %.1f GiB)\n",
-                         env_mode() == 1 ? "exact" : "fast", dev, p.name, p.gcnArchName,
-                         p.multiProcessorCount, static_cast<double>(p.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0));
-        } else {
-            std::fprintf(stderr, "q4lite: STRATA_R9700_Q4 drafter refused for device %d (%s, %s, %d MPs, %.1f GiB, integrated=%d): "
-                                 "requires Radeon AI PRO R9700 (gfx1201, 64 CUs/32 WGPs, >=30 GiB discrete)\n",
-                         dev, got ? p.name : "?", got ? p.gcnArchName : "?",
-                         got ? p.multiProcessorCount : 0,
-                         got ? static_cast<double>(p.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0) : 0.0, integ);
-        }
-#else
         st[dev] = 2;
         std::fprintf(stderr, "q4lite: STRATA_R9700_Q4 drafter refused for device %d (non-HIP build)\n", dev);
-#endif
     }
     return st[dev] == 1;
 }

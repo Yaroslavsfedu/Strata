@@ -48,11 +48,7 @@
 #include "strata/image/qwen3vl_te.hpp"
 #include "strata/image/wan_vae.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include "strata/hip_compat/cuda_runtime.h"
-#else
 #include <cuda_runtime.h>
-#endif
 
 #include <sys/resource.h>
 

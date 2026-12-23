@@ -16,11 +16,7 @@
 #define UNUSED(x) (void) (x)
 
 // Keeps a float product a separate rounded value, so the compiler cannot fuse it with the add that follows (where ggml-cpu's build does not).
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 #define STRATA_NOFUSE(v) __asm__("" : "+x"(v))
-#else
-#define STRATA_NOFUSE(v) (void) (v)   // MSVC: checked by the Windows run of tests/quant/quant_parity (RESULTS-OWN-2A.md)
-#endif
 
 // ggml's own choice: F16C hardware conversions where the flavour has them (same values as the software ones for every finite input), software otherwise.
 #if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))

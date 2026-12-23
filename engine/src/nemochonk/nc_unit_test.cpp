@@ -1711,10 +1711,6 @@ static bool test_gpu_sampling() {
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
-#if defined(STRATA_USE_HIP)
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
-    return true;
-#endif
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
@@ -2029,9 +2025,7 @@ static bool test_auto_cpu_threads() {
     const int auto_thr = nc_auto_cpu_threads();
     const int hc = static_cast<int>(std::thread::hardware_concurrency());
     bool ok = usable >= 1 && auto_thr >= 1 && auto_thr <= usable && (hc <= 0 || usable <= hc);
-#if defined(__linux__)
     ok = ok && auto_thr <= std::max(1, usable - 3);
-#endif
     CpuMxfp4Pool pool;   // num_threads = 0 -> auto
     ok = ok && pool.num_threads() == auto_thr;
     std::printf("[PASS/CHECK] Auto CPU threads: usable=%d of %d online -> pool=%d: %s\n",

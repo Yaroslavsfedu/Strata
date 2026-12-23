@@ -3,9 +3,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
 
-#if !defined(STRATA_USE_HIP)
 #include <mma.h>
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -934,7 +932,6 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 // sp-pp-old: BF16 GEMM C[M,N] = A[M,K] W[N,K]^T on FP16 tensor cores (wmma 16x16x16, FP32 accumulate) for sm_70 / sm_75, which have no BF16 tensor cores and
 // used to take the 4-row GEMV loop below (one pass over W per 4 rows of A). No scratch: both operands are rounded bf16 -> fp16 while they are staged in shared
 // memory (bf16 values are exact in FP16 unless |x| leaves [6e-5, 65504]; larger magnitudes saturate). Block = 64 rows x 64 outputs, K tiles of 32; K % 32 == 0.
@@ -1013,7 +1010,6 @@ template <typename OutT>
 static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, OutT* C, int M, int N, int K, cudaStream_t stream) {
     k_bf16_gemm_wmma<OutT><<<dim3((N + 63) / 64, (M + 63) / 64), 128, 0, stream>>>(A, W, C, M, N, K);
 }
-#endif
 
 void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
@@ -1071,10 +1067,8 @@ void nc_bf16_linear(cublasHandle_t handle,
                      c_f16, CUDA_R_16F, N,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear f16");
         k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, nc);
-#if !defined(STRATA_USE_HIP)
     } else if (sm >= 70 && (K & 31) == 0 && (reinterpret_cast<uintptr_t>(A) & 15) == 0 && (reinterpret_cast<uintptr_t>(W) & 15) == 0) {
         launch_bf16_gemm_wmma<__nv_bfloat16>(A, W, C, M, N, K, stream);  // sp-pp-old
-#endif
     } else {
         // Safe fallback if no sm_75 scratch supplied
         for (int m = 0; m < M; m += 4) {
@@ -1135,10 +1129,8 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                      &beta,
                      C, CUDA_R_32F, N,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear_f32 f16");
-#if !defined(STRATA_USE_HIP)
     } else if (sm >= 70 && (K & 31) == 0 && (reinterpret_cast<uintptr_t>(A) & 15) == 0 && (reinterpret_cast<uintptr_t>(W) & 15) == 0) {
         launch_bf16_gemm_wmma<float>(A, W, C, M, N, K, stream);  // sp-pp-old
-#endif
     } else {
         for (int m = 0; m < M; m += 4) {
             int mc = (M - m < 4) ? (M - m) : 4;
@@ -2370,7 +2362,6 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
         fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
 }
 
-#if !defined(STRATA_USE_HIP)
 // ---- sp-mega: GDP decode step (T = 1) in ONE launch: conv1d+SiLU of q/k/v, the delta-product recurrence and the gated o-norm.
 // One block (256 threads, 8 dv rows per warp) per head. Every value is computed with the expressions of k_gdp_conv1d_silu_qkv, k_gdp_recurrence_warp128x8
 // (n_hh = 3, hh_outer = false, neg_exp_a not prebaked) and k_gdp_o_norm_gated, in the same order, and the conv outputs / recurrence outputs
@@ -2524,9 +2515,6 @@ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_
     ncpdl::launch(k_gdp_t1_fused, dim3(n_heads), dim3(256), 0, stream, q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
                   A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps);
 }
-#else
-void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
-#endif
 
 // ============================================================================
 // 5. DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, KV=1, D=256)
@@ -3050,15 +3038,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-#if !defined(STRATA_USE_HIP)
     if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
         k_dsa_indexer_scores_tc<<<grid_tc, 64, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
     } else
-#else
-    (void)use_tc;
-#endif
     {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
@@ -3350,7 +3334,6 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ void nc_mma_m16n8k16_bf16(float* x, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile(
@@ -3367,7 +3350,6 @@ __device__ __forceinline__ uint32_t nc_pack_bf16_pair_dev(float x, float y) {
     return (uint32_t)__bfloat16_as_ushort(nc_f32_to_bf16_dev(x)) |
            ((uint32_t)__bfloat16_as_ushort(nc_f32_to_bf16_dev(y)) << 16);
 }
-#endif
 
 // Exact Tiled cp.async + BF16 mma.sync.m16n8k16 MQA Prefill (sm_80..sm_120a)
 // Two-pass hi+lo probability residual preserves full FP32 softmax precision (zero BF16 truncation).
@@ -3515,7 +3497,6 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       bool use_tc) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
-#if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
         T > 8 && out_act_q8 == nullptr) {
         if (sparse_idx != nullptr) {
@@ -3540,9 +3521,6 @@ void nc_mqa_attention(const __nv_bfloat16* q,
             return;
         }
     }
-#else
-    (void)use_tc;
-#endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
         if (T <= 8) n_splits = 32;  // nc-fastmtp: one split count for every row of a decode window, so a row gives the bits it gives alone (T == 1)
@@ -4626,9 +4604,6 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     bool use_tc) {
     if (n_groups <= 0) return;
-#if defined(STRATA_USE_HIP)
-    use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
-#endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(

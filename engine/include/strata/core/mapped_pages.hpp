@@ -11,18 +11,8 @@
 #include <cstdint>
 #include <cstdlib>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 
@@ -41,20 +31,11 @@ inline bool file_release_opt_in() noexcept {
 }
 
 inline size_t mapped_page_size() noexcept {
-#ifdef _WIN32
-    static const size_t page = []() noexcept -> size_t {
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        return static_cast<size_t>(info.dwPageSize);
-    }();
-    return page;
-#else
     static const size_t page = []() noexcept -> size_t {
         const long sz = ::sysconf(_SC_PAGESIZE);
         return sz > 0 ? static_cast<size_t>(sz) : 0;
     }();
     return page;
-#endif
 }
 
 // Unconditional helper for read-only file mappings: releases only whole OS pages inside [p, p + n)
@@ -73,17 +54,7 @@ inline size_t release_readonly_mapped_pages(const void* p, size_t n) noexcept {
     const size_t len = tail - (tail % page);
     if (len == 0) return 0;
     void* const aligned = reinterpret_cast<void*>(addr + static_cast<uintptr_t>(head));
-#ifdef _WIN32
-    // VirtualUnlock on pages that are not locked trims them from the working set (returning FALSE with ERROR_NOT_LOCKED).
-    // ERROR_NOT_LOCKED is success for an unlocked range; any other error is a real failure.
-    SetLastError(ERROR_SUCCESS);
-    if (VirtualUnlock(aligned, static_cast<SIZE_T>(len)) || GetLastError() == ERROR_NOT_LOCKED) {
-        return len;
-    }
-    return 0;
-#else
     return ::madvise(aligned, len, MADV_DONTNEED) == 0 ? len : 0;
-#endif
 }
 
 // Inkling GGUF wrapper: honors STRATA_INK_KEEP_MAPPED_PAGES=1.

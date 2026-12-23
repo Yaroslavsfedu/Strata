@@ -16,11 +16,7 @@
 #include "ggml-common.h"
 
 #include <immintrin.h>
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <cpuid.h>
-#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -661,15 +657,9 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 
 static bool has_vpopcnt() {
     static const bool ok = [] {
-#if defined(_MSC_VER)
-        int r[4];
-        __cpuidex(r, 7, 0);
-        return ((r[2] >> 14) & 1) != 0;   // AVX512_VPOPCNTDQ
-#else
         unsigned a, b, c, d;
         __cpuid_count(7, 0, a, b, c, d);
         return ((c >> 14) & 1u) != 0;
-#endif
     }();
     return ok;
 }

@@ -419,13 +419,7 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
             const uint32_t m3k = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), va, _CMP_EQ_OQ));
             const uint32_t msk = m0k | (m1k << 8) | (m2k << 16) | (m3k << 24);
             if (msk) {
-#if defined(_MSC_VER)
-                unsigned long b = 0;
-                _BitScanForward(&b, msk);
-                mx = x[j + (int) b];
-#else
                 mx = x[j + __builtin_ctz(msk)];
-#endif
                 break;
             }
         }

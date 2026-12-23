@@ -4,9 +4,7 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
-#if !defined(STRATA_USE_HIP)
 #include <mma.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -36,13 +34,8 @@ static size_t moe_stage_bytes(int code) { return code == 2 ? Stage<2>::kBytes : 
 template <int TN>
 static size_t moe_smem_bytes(int code, int mode, bool one) { return (one ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4 + volta_extra_smem(); }   // + the per-warp accumulator tiles of the sm_70 WMMA step
 static int tn_for(int P, int n_exp) {
-#if defined(STRATA_USE_HIP)
-    (void)P; (void)n_exp;
-    return g_w2_etn >= 2 ? 32 : 16;
-#else
     const int avg = P / std::max(1, n_exp);
     return avg >= 24 ? 32 : 16;   // 64 is built but no faster than 32 once two 32-wide blocks share an SM
-#endif
 }
 
 // grouping of the P = tokens * top_k pairs by expert; tiles of up to kTn pairs of one expert
@@ -268,10 +261,6 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
 
 #endif   // !STRATA_USE_HIP
 
-#if defined(STRATA_USE_HIP)
-#define W2_SUNROLL 2
-#include "ling32_wmma2.inc"
-#endif
 
 }  // namespace
 
@@ -299,35 +288,6 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
 
 template <bool DN, int MODE>
 static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s, bool low_codes) {
-#if defined(STRATA_USE_HIP)
-    {
-        size_t dl, dm;
-        const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
-        const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
-#define L32_W2_LAUNCH(C, E) moe_w2_kernel<DN, MODE, C, E><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
-        if (g_w2_etn >= 2) {   // tiles of 32 pairs: an expert slab is decoded once per 32 pairs instead of once per 16
-            if (low_codes) {   // the MTP layer: its 2 / 3-bit experts (the blocks of the other codes leave at once)
-                L32_W2_LAUNCH(2, 2);
-                L32_W2_LAUNCH(3, 2);
-            }
-            L32_W2_LAUNCH(4, 2);
-            L32_W2_LAUNCH(5, 2);
-            L32_W2_LAUNCH(6, 2);
-            L32_W2_LAUNCH(8, 2);
-        } else {
-            if (low_codes) {
-                L32_W2_LAUNCH(2, 1);
-                L32_W2_LAUNCH(3, 1);
-            }
-            L32_W2_LAUNCH(4, 1);
-            L32_W2_LAUNCH(5, 1);
-            L32_W2_LAUNCH(6, 1);
-            L32_W2_LAUNCH(8, 1);
-        }
-#undef L32_W2_LAUNCH
-        return;
-    }
-#else
     static std::atomic<unsigned> attr_done[3][2] = {{{0}, {0}}, {{0}, {0}}, {{0}, {0}}};   // one bit per device, tile width and stage variant: the attribute is per device
     static std::atomic<int> pick[3][16] = {};   // per tile width and device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
     int dev = 0;
@@ -355,7 +315,6 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     if (tn == 64) go(moe_tc_kernel<DN, MODE, 64, false>, moe_tc_kernel<DN, MODE, 64, true>, [](int code, bool one) { return moe_smem_bytes<64>(code, MODE, one); });
     else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32, false>, moe_tc_kernel<DN, MODE, 32, true>, [](int code, bool one) { return moe_smem_bytes<32>(code, MODE, one); });
     else go(moe_tc_kernel<DN, MODE, 16, false>, moe_tc_kernel<DN, MODE, 16, true>, [](int code, bool one) { return moe_smem_bytes<16>(code, MODE, one); });
-#endif
 }
 
 template <bool DN>

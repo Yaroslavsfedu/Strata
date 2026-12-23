@@ -35,16 +35,6 @@ inline bool r9700_q4_draft_env(const char* name) { return halo_env_truthy(std::g
 
 inline bool r9700_q4_draft_requested() { return r9700_q4_request().mode != 0; }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-inline bool r9700_q4_draft_card(int dev) {
-    cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    const bool is_gfx1201 = p.gcnArchName[0] != '\0' && std::strstr(p.gcnArchName, "gfx1201") != nullptr;
-    const bool cu_ok = (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
-    const bool vram_ok = static_cast<uint64_t>(p.totalGlobalMem) >= (30ULL << 30);
-    return is_gfx1201 && cu_ok && vram_ok && (p.integrated == 0);
-}
-#endif
 
 /// True iff the R9700 path is requested on a validated R9700 (HIP), STRATA_KQP_R9700 / STRATA_KQP_STRIX is active on
 /// its validated AMD HIP card, OR STRATA_KQP_CUDA=1 is active on a wide (kWindowMaxT >= 16) discrete NVIDIA

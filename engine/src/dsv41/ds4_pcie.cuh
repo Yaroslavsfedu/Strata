@@ -8,9 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
-#if defined(STRATA_METAL)
-#include <vector_types.h>   // uint4
-#endif
 
 #include "ds4_launch.h"   // strata_ds4_launch
 

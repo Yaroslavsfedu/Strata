@@ -88,16 +88,6 @@ inline uint32_t f32_bits(float x) {
 }
 
 // Non-contracting FP32 multiply matching PTX __fmul_rn(a, b) cleanly across GCC, Clang, and MSVC.
-#if defined(_MSC_VER)
-__declspec(noinline) inline float mul_rn_f32(float a, float b) {
-    volatile float prod = a * b;
-    return prod;
-}
-__declspec(noinline) inline float add_rn_f32(float a, float b) {
-    volatile float sum = a + b;
-    return sum;
-}
-#else
 __attribute__((noinline)) inline float mul_rn_f32(float a, float b) {
     volatile float prod = a * b;
     return prod;
@@ -106,7 +96,6 @@ __attribute__((noinline)) inline float add_rn_f32(float a, float b) {
     volatile float sum = a + b;
     return sum;
 }
-#endif
 
 // Exact CPU mirror of gr_ssp4_locked in engine/src/kernels/cuda/fused_gr.cu.
 inline float ssp4_locked(float rx, float ry, float rz, float rw) {

@@ -30,11 +30,7 @@ class MockBackend final : public ink2::InkBackend {
         return true;
     }
     // what a real backend's teardown does to the stack below main (CUDA / driver calls, free lists): it reuses the frames the serve loop had
-#if defined(_MSC_VER)
-    __declspec(noinline)
-#else
     __attribute__((noinline))
-#endif
     static void scribble_stack(int depth) {
         volatile unsigned char buf[16384];
         for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0xA5;

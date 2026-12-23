@@ -194,7 +194,6 @@ inline int blocks_per_sm() {
         return e ? std::atoi(e) : 0;
     }();
     if (env > 0) return env;
-#if !defined(__HIPCC__)
     static int cache[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -212,9 +211,6 @@ inline int blocks_per_sm() {
         }
     }
     return cache[dev];
-#else
-    return 4;
-#endif
 }
 
 inline int sm_count() {
@@ -246,10 +242,8 @@ inline bool configure_smem(std::size_t smem) {
         return smem <= MAX_SMEM;
     }
     if (!carveout_done[dev]) {
-#if !defined(__HIPCC__)
         (void) cudaFuncSetAttribute(kernel<NCOLS, TPR>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
-#endif
         carveout_done[dev] = true;
     }
     if (smem > MAX_SMEM && smem > configured[dev]) {
@@ -273,10 +267,8 @@ inline bool configure_smem_exact(std::size_t smem) {
         return smem <= MAX_SMEM;
     }
     if (!carveout_done[dev]) {
-#if !defined(__HIPCC__)
         (void) cudaFuncSetAttribute(kernel_exact<NCOLS>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
-#endif
         carveout_done[dev] = true;
     }
     if (smem > MAX_SMEM && smem > configured[dev]) {

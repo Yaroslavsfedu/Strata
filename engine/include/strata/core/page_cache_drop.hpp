@@ -28,11 +28,9 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 
@@ -52,11 +50,7 @@ inline bool off_by_env() {
 
 /// Whether the engine gives the cache back: Linux, the device class set the flag, the switch is not set.
 inline bool enabled() {
-#if defined(__linux__)
     return arena_cache_drop_flag().load(std::memory_order_relaxed) && !off_by_env();
-#else
-    return false;
-#endif
 }
 
 /// Bytes the engine has asked the kernel to drop behind its reads so far (drop_range's successful calls).
@@ -68,35 +62,24 @@ inline std::atomic<uint64_t>& advised_bytes() {
 /// Advice for one range of an open file: its cached clean pages may go (pages that are mapped, dirty or in use stay).  False when the range
 /// is empty, the descriptor is not valid or the kernel refused; never an error for the caller.
 inline bool drop_range(int fd, uint64_t off, uint64_t len) {
-#if defined(__linux__)
     if (fd < 0 || len == 0) return false;
     if (::posix_fadvise(fd, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED) != 0) return false;
     advised_bytes().fetch_add(len, std::memory_order_relaxed);
     return true;
-#else
-    (void) fd; (void) off; (void) len;
-    return false;
-#endif
 }
 
 /// The same for a whole file by path (opened read-only for this call only).  False when it cannot be opened or the kernel refused.
 inline bool drop_file(const std::string& path) {
-#if defined(__linux__)
     if (path.empty()) return false;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const bool ok = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;   // length 0 = to the end of the file
     ::close(fd);
     return ok;
-#else
-    (void) path;
-    return false;
-#endif
 }
 
 /// One value of /proc/meminfo in bytes ("Cached", "MemFree" ...); 0 where it cannot be read.
 inline uint64_t meminfo_bytes(const char* key) {
-#if defined(__linux__)
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (f == nullptr) return 0;
     char line[256];
@@ -110,10 +93,6 @@ inline uint64_t meminfo_bytes(const char* key) {
     }
     std::fclose(f);
     return v;
-#else
-    (void) key;
-    return 0;
-#endif
 }
 
 struct Outcome {

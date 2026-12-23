@@ -138,28 +138,7 @@ int main(int argc, char** argv) {
         // (1) bits at every token count (arm64: every row goes through the one-row dot loop; on x86 the multi-token kernels sum differently and
         // have their own parity programs, so only the speed part runs there)
         int bad = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        for (const int nt : nts) {
-            cpu::native_gu_rows(f, one.data(), ap, nt, fp, 0, (int) n_ff);
-            cpu::native_down_rows(f, one.data(), hp, nt, op, 0, (int) n_embd);
-            for (int t = 0; t < nt; ++t) {
-                for (int64_t r = 0; r < n_ff; ++r) {
-                    const float g = ggml_dot(gt, (int) n_embd, one.data() + (size_t) r * f.gu_row, ap[t]);
-                    const float u = ggml_dot(gt, (int) n_embd, one.data() + f.up_off + (size_t) r * f.gu_row, ap[t]);
-                    const float want = (g / (1.f + std::exp(-g))) * u;
-                    if (std::memcmp(&want, &ff[t][(size_t) r], sizeof want) != 0) ++bad;
-                }
-                for (int64_t r = 0; r < n_embd; ++r) {
-                    const float want = ggml_dot(dt, (int) n_ff, one.data() + f.down_off + (size_t) r * f.d_row, hp[t]);
-                    if (std::memcmp(&want, &out[t][(size_t) r], sizeof want) != 0) ++bad;
-                }
-            }
-        }
-        std::printf("  %-16s bits vs ggml-cpu's one-row dot at %zu token counts: %s (%d rows differ)\n", pr.c_str(), nts.size(), bad ? "DIFFER" : "identical",
-                    bad);
-#else
         std::printf("  %-16s bits: not checked on this ISA (see native_arithmetic_parity)\n", pr.c_str());
-#endif
         failures += bad != 0;
         if (check_only) continue;
         // (2) speed

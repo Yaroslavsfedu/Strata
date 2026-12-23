@@ -18,10 +18,8 @@
 #include <fstream>
 #include <limits>
 #include <memory>
-#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
-#endif
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -32,16 +30,7 @@
 #if defined(__AVX__)   // the AVX path and bf16_dequant_row's AVX2 path both need <immintrin.h> (#10712)
 #include <immintrin.h>
 #endif
-#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
-#include <xmmintrin.h>
-#endif
 
-#if defined(_WIN32)
-// `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 namespace strata::kernels {
 
@@ -50,22 +39,11 @@ namespace {
 bool g_ple_prefetch = true;
 
 inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
-#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
-    _mm_prefetch((const char*) p, _MM_HINT_T0);
-    if (rb > 64) _mm_prefetch((const char*) (p + 64), _MM_HINT_T0);
-    if (rb > 128) _mm_prefetch((const char*) (p + 128), _MM_HINT_T0);
-    if (rb > 192) _mm_prefetch((const char*) (p + 192), _MM_HINT_T0);
-    if (rb > 256) _mm_prefetch((const char*) (p + 256), _MM_HINT_T0);
-#elif defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(p, 0, 1);
     if (rb > 64) __builtin_prefetch(p + 64, 0, 1);
     if (rb > 128) __builtin_prefetch(p + 128, 0, 1);
     if (rb > 192) __builtin_prefetch(p + 192, 0, 1);
     if (rb > 256) __builtin_prefetch(p + 256, 0, 1);
-#else
-    (void) p;
-    (void) rb;
-#endif
 }
 }  // namespace
 
@@ -601,15 +579,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         };
         std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(gguf_path.c_str(), "rb"), &std::fclose);
         if (!f) return fail("cannot open file");
-#if defined(_WIN32)
-        if (_fseeki64(f.get(), offset, SEEK_SET) != 0) return fail("cannot seek to table");
-        void* p = VirtualAlloc(nullptr, need, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!p) return fail("anonymous allocation failed");
-#else
         if (fseeko(f.get(), offset, SEEK_SET) != 0) return fail("cannot seek to table");
         void* p = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return fail("anonymous allocation failed");
-#endif
         impl_->anon = static_cast<uint8_t*>(p);
         constexpr size_t chunk = 4u << 20;
         for (uint64_t done = 0; done < need;) {
@@ -622,31 +594,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->faulted = true;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
-#if defined(_WIN32)
-        // Windows has no mlock: the platform helper raises the process's minimum working set and
-        // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
-        // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
-        // A table that is more than half of the RAM leaves the rest of the process little (the locked pages cannot be
-        // paged out): say so, and go on (recommend, never force).
-        MEMORYSTATUSEX ms;
-        ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
-            std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
-                         (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
-        const strata::platform::LockResult lr =
-            strata::platform::lock_resident((void*) impl_->data, need);
-        if (lr.ok && lr.locked_bytes >= need) {
-            impl_->locked = true;
-        } else {
-            // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
-            if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
-            std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
-                         lr.note.c_str());
-            volatile uint8_t sink = 0;
-            for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
-            (void) sink;
-        }
-#else
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
@@ -697,7 +644,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
                                      "but may be reclaimed\n", std::strerror(why));
         }
-#endif
         impl_->faulted = true;
     }
     impl_->mode = io.mode;
@@ -730,19 +676,6 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         }
         return;
     }
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
 }
 
 void PleTable::close() {
@@ -765,11 +698,7 @@ void PleTable::close() {
     impl_->file = nullptr;
     impl_->data = nullptr;
     if (impl_->anon) {
-#if defined(_WIN32)
-        VirtualFree(impl_->anon, 0, MEM_RELEASE);
-#else
         munmap(impl_->anon, table_bytes());
-#endif
         impl_->anon = nullptr;
     }
     impl_->n_rows = 0;
@@ -829,19 +758,6 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
     impl_->pending = true;
     return true;
 }
@@ -1009,24 +925,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         // Not `faulted`: the threaded path below sends a table that was touched at open but not locked here for its
         // hints (#7930), and the small-batch path for such a table returns before it.
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
         for (size_t i = a; i < b; ++i) {
             if (rows[i] >= impl_->n_rows) continue;
             const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
             const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
             (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
         }
-#endif
     };
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
@@ -1275,25 +1179,12 @@ void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32
 // Issue OS page read-ahead for a mapped table's raw rows before copying (#10560), matching issue_batch_raw().
 void prefetch_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
     if (n == 0) return;
-#if defined(_WIN32)
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-    ranges.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (rows[i] >= n_rows) continue;
-        WIN32_MEMORY_RANGE_ENTRY e;
-        e.VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
-        e.NumberOfBytes = rb;
-        ranges.push_back(e);
-    }
-    if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
-#else
     for (size_t i = 0; i < n; ++i) {
         if (rows[i] >= n_rows) continue;
         const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
         const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
         (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
     }
-#endif
 }
 }  // namespace
 
@@ -1363,20 +1254,6 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

@@ -122,14 +122,12 @@ void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, c
 void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                              const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
 // sp-pp-old (sm_70 / sm_75, NVIDIA): FP16 tensor-core prefill of the trunk (ncx_oldtc.cuh)
-#if !defined(STRATA_USE_HIP)
 void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
 void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            int N, int K, bool fwht, __half* out, cudaStream_t st);
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
 void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
-#endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
@@ -232,21 +230,13 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);
-#if defined(STRATA_USE_HIP)
-void set_gguf_iq_layer_codes(int c1, int c2);
-int hip_r4_code_for_iq(int code);
-int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
-#else
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
-#endif
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
-#if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
-#endif
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,

@@ -4,9 +4,7 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
-#if !defined(STRATA_USE_HIP)
 #include <mma.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -470,27 +468,9 @@ __global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict
     }
 }
 
-#if defined(STRATA_USE_HIP)
-#define W2_SUNROLL 4
-#include "ling32_wmma2.inc"
-#endif
 
 }  // namespace
 
-#if defined(STRATA_USE_HIP)
-const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
-    return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
-}
-void w2_reserve(cudaStream_t s) {
-    if (g_w2_pack > 0) (void)w2p_scratch(s);   // the repack scratch of the packed trunk GEMM, taken here with the other scratch (before the KV cache); nullptr = no room, the unpacked kernel is used
-    std::lock_guard<std::mutex> lk(w2_mu());
-    W2Scratch& sc = w2_map()[s];
-    if (!sc.p) {
-        sc.cap = static_cast<size_t>(1024) * 8192;
-        if (cudaMalloc(reinterpret_cast<void**>(&sc.p), w2_scratch_halves(sc.cap) * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
-    }
-}
-#endif
 
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
@@ -526,10 +506,6 @@ int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact f
 
 template <int CODE, int MODE>
 static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
-    return;
-#else
     const size_t vx = volta_extra_smem();   // sm_70: the per-warp accumulator tiles of the WMMA group step
     const size_t smem1 = 1 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx, smem2 = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
     static_assert(1 * Stage<CODE>::kBytes + kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area (and the weight tile behind it, free by then)");
@@ -548,7 +524,6 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
         if (!(attr2.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE, false>, smem2, 0, "gemm_sk_tc_kernel"); attr2.fetch_or(1u << dev); }
         gemm_sk_tc_kernel<CODE, MODE, false><<<grid, 128, smem2, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
     }
-#endif
 }
 
 template <int CODE>

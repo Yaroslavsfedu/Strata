@@ -106,11 +106,7 @@ inline bool rtx30_apply_lazy_module_loading() noexcept {
         return false;
     }
     if (!rtx30_nvml_may_have_sm86()) return false;
-#if defined(_WIN32)
-    _putenv_s("CUDA_MODULE_LOADING", "LAZY");
-#else
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-#endif
     return true;
 }
 

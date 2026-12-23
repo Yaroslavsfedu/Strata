@@ -17,7 +17,6 @@ static void expect(bool ok, const std::string& what) {
     }
 }
 
-#if defined(__linux__)
 static std::vector<int> mine() {
     std::vector<int> out;
     cpu_set_t m;
@@ -34,10 +33,8 @@ static void pin_one(int cpu) {
     CPU_SET(cpu, &m);
     (void) sched_setaffinity(0, sizeof m, &m);
 }
-#endif
 
 int main() {
-#if defined(__linux__)
     const std::vector<int> start = mine();
     if (start.size() < 2) {
         std::printf("home_cpus_test: skipped (this process may run on %zu CPU)\n", start.size());
@@ -80,11 +77,6 @@ int main() {
         expect(got2 == half, "home set: a wide thread ends on the home CPUs");
     }
     expect(mine() == start, "the calling thread is not moved by set_home_cpus");
-#else
-    strata::platform::set_home_cpus({0});
-    strata::platform::widen_to_home();
-    std::printf("home_cpus_test: not Linux, nothing to check\n");
-#endif
     if (g_fail != 0) {
         std::fprintf(stderr, "home_cpus_test: %d check(s) FAILED\n", g_fail);
         return 1;

@@ -474,9 +474,6 @@ __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
 struct TreeGdnQ81 { half2 ds; int8_t qs[32]; };
 
 __device__ __forceinline__ void tree_q8_1_store(TreeGdnQ81* xq, size_t idx, float xi) {
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -489,11 +486,6 @@ __device__ __forceinline__ void tree_q8_1_store(TreeGdnQ81* xq, size_t idx, floa
 }
 
 __device__ __forceinline__ float tree_gdn_sq_warp_sum(float oc) {
-#if defined(__HIPCC__)
-    // Prevent hipcc/LLVM from contracting `oc * oc + __shfl_xor_sync(..., 16)` into v_fma_f32
-    // so gdn_tree_out_norm_kernel matches gdn_step_norm_multi_kernel bit-for-bit (0 ULP).
-#pragma clang fp contract(off)
-#endif
     float sq = oc * oc;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -1036,7 +1028,6 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
     if (T < 1 || T > 32) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 32]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
-#if !defined(__HIPCC__)
     // Raise SMEM carveout to 65% (~64 KiB on sm_120) so 4 CTAs x 9.2 KiB <= 64 KiB fit in 1 wave across 170 SMs.
     static std::atomic<bool> carve_done[64] = {};
     int dev = 0;
@@ -1051,7 +1042,6 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         }
         carve_done[dev].store(true, std::memory_order_release);
     }
-#endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const dim3 dfs_grid((unsigned) h_v, (unsigned) (S / kTreeDfsCols));
     if (T <= kTreeMaxT) {

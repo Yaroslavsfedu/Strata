@@ -561,7 +561,6 @@ public:
         }
         if (!maxb) return;
         bool pinned_arena = false;
-#ifndef _WIN32
         const size_t arena_span = (size_t)(hi - lo);
         const char* b_env = getenv("HY4_PF_BOUNCE");
         const bool force_bounce = b_env && atoi(b_env) != 0;
@@ -574,15 +573,10 @@ public:
             if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) pinned_arena = true;
             else (void)hipGetLastError();
         }
-#endif
         pf_bounce = !pinned_arena;
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
-#ifdef _WIN32
-        const size_t margin = (size_t)(tot <= (10ull << 30) ? 512 : 832) << 20, tables_est = (size_t)41 * 16 * 8192;
-#else
         const size_t margin = (size_t)(tot <= (10ull << 30) ? 200 : 320) << 20, tables_est = (size_t)41 * 16 * 8192;
-#endif
         const size_t def_cap_mb = (tot >= (20ull << 30)) ? 384 : (tot >= (14ull << 30) ? 256 : (tot >= (9ull << 30) ? 160 : 96));
         const size_t cap_limit = getenv("HY4_PF_BUF_MB") ? ((size_t)std::max(64, atoi(getenv("HY4_PF_BUF_MB"))) << 20) : (def_cap_mb << 20);
         const size_t want_fr = margin + tables_est + 2 * cap_limit;

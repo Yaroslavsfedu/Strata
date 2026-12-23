@@ -13,13 +13,10 @@
 
 #include <vector>
 
-#if defined(__linux__)
 #include <sched.h>
-#endif
 
 namespace strata::platform {
 
-#if defined(__linux__)
 namespace home_cpus_detail {
 struct Home {
     bool set = false;
@@ -58,9 +55,5 @@ inline void widen_to_home() {
     const cpu_set_t m = home_mask();
     (void) sched_setaffinity(0, sizeof m, &m);
 }
-#else
-inline void set_home_cpus(const std::vector<int>&) {}
-inline void widen_to_home() {}
-#endif
 
 }  // namespace strata::platform

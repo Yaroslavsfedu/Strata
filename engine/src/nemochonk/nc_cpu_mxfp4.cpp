@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
 
@@ -14,26 +13,13 @@
 #include <cstdio>
 #include <set>
 #include <string>
-#endif
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <intrin.h>
-#endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
 
 namespace strata::nemochonk {
 
 static inline void cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#endif
 }
 
 bool nc_cpu_has_avx2() noexcept {
@@ -64,11 +50,7 @@ bool nc_cpu_has_avx2() noexcept {
 
 const char* active_mxfp4_cpu_isa() noexcept {
     if (nc_cpu_has_avx2()) return "avx2-fma";
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return "neon";
-#else
     return "scalar";
-#endif
 }
 
 static inline float e8m0_to_f32(uint8_t e) noexcept {
@@ -108,42 +90,6 @@ static constexpr float kE2M1Lut[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-static float mxfp4_dot_f32_neon(const uint8_t* packed_row, const uint8_t* scale_row,
-                                const float* x, int K) noexcept {
-    static constexpr int8_t kLut2x[16] = {
-        0, 1, 2, 3, 4, 6, 8, 12,
-        0, -1, -2, -3, -4, -6, -8, -12
-    };
-    const int8x16_t lut = vld1q_s8(kLut2x);
-    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
-    const int n_blocks = K >> 5;
-    for (int b = 0; b < n_blocks; ++b) {
-        const uint8_t e = scale_row[b];
-        if (e == 0) continue;
-        const float32x4_t vs = vdupq_n_f32(0.5f * e8m0_to_f32(e));
-        const uint8x16_t raw = vld1q_u8(packed_row + (b << 4));
-        const int8x16_t lo = vqtbl1q_s8(lut, vandq_u8(raw, mask_lo));
-        const int8x16_t hi = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
-        const int8x16x2_t zipped = vzipq_s8(lo, hi);
-        const float* xb = x + (b << 5);
-        auto accum16 = [&](int8x16_t q16, const float* xp) {
-            int16x8_t s0 = vmovl_s8(vget_low_s8(q16));
-            int16x8_t s1 = vmovl_s8(vget_high_s8(q16));
-            float32x4_t b0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))), vld1q_f32(xp + 0));
-            b0 = vmlaq_f32(b0, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vld1q_f32(xp + 4));
-            float32x4_t b1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))), vld1q_f32(xp + 8));
-            b1 = vmlaq_f32(b1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vld1q_f32(xp + 12));
-            acc0 = vmlaq_f32(acc0, b0, vs);
-            acc1 = vmlaq_f32(acc1, b1, vs);
-        };
-        accum16(zipped.val[0], xb + 0);
-        accum16(zipped.val[1], xb + 16);
-    }
-    return vaddvq_f32(vaddq_f32(acc0, acc1));
-}
-#endif
 
 static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scale_row,
                                   const float* x, int K) noexcept {
@@ -171,11 +117,7 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
     }
 #endif
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return mxfp4_dot_f32_neon(packed_row, scale_row, x, K);
-#else
     return mxfp4_dot_f32_scalar(packed_row, scale_row, x, K);
-#endif
 }
 
 static inline void mxfp4_gemv_4rows(
@@ -551,7 +493,6 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
     return out;
 }
 
-#if defined(__linux__)
 namespace {
 
 // The logical CPUs in this process's affinity mask, or an empty list if it cannot be read.
@@ -576,13 +517,10 @@ std::vector<int> affinity_cpus() {
 }
 
 }  // namespace
-#endif
 
 int nc_usable_cpu_count() {
-#if defined(__linux__)
     const std::vector<int> cpus = affinity_cpus();
     if (!cpus.empty()) return static_cast<int>(cpus.size());
-#endif
     return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 }
 
@@ -593,13 +531,11 @@ int nc_usable_cpu_count() {
 // hiding on multi-channel DDR4/DDR5 workstations (measured +10.5% to +13.6% faster prefill on 12c/24t Threadripper
 // vs capping to physical cores - 1).
 int nc_auto_cpu_threads() {
-#if defined(__linux__)
     const std::vector<int> cpus = affinity_cpus();
     if (!cpus.empty()) {
         const int n = static_cast<int>(cpus.size());
         return std::max(1, n - 3);
     }
-#endif
     const int hc = static_cast<int>(std::thread::hardware_concurrency());
     return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
 }

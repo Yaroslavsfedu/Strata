@@ -35,14 +35,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <intrin.h>
-#endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#define GLIMMER_VISION_NEON 1
-#endif
 
 namespace strata::glimmer {
 
@@ -51,31 +44,16 @@ namespace {
 using vision_cpu::SimdLevel;
 
 // ---- Runtime x86-64 CPUID + OS XGETBV detection (pure baseline, no wide instructions) ----
-#if defined(__x86_64__) || defined(_M_X64)
 inline void vision_cpuid(int leaf, int subleaf, uint32_t out[4]) noexcept {
-#if defined(_MSC_VER)
-    int regs[4] = {0, 0, 0, 0};
-    __cpuidex(regs, leaf, subleaf);
-    for (int i = 0; i < 4; ++i) out[i] = static_cast<uint32_t>(regs[i]);
-#elif defined(__GNUC__) || defined(__clang__)
     uint32_t a = 0, b = 0, c = 0, d = 0;
     __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(subleaf));
     out[0] = a; out[1] = b; out[2] = c; out[3] = d;
-#else
-    out[0] = out[1] = out[2] = out[3] = 0;
-#endif
 }
 
 inline uint64_t vision_xgetbv0() noexcept {
-#if defined(_MSC_VER)
-    return _xgetbv(0);
-#elif defined(__GNUC__) || defined(__clang__)
     uint32_t a = 0, d = 0;
     __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(a), "=d"(d) : "c"(0));
     return (static_cast<uint64_t>(d) << 32) | a;
-#else
-    return 0;
-#endif
 }
 
 SimdLevel detect_x86_simd() noexcept {
@@ -108,22 +86,15 @@ SimdLevel detect_x86_simd() noexcept {
     }
     return SimdLevel::Avx2;
 }
-#endif
 
 SimdLevel active_simd_level() noexcept {
     static const SimdLevel detected = []() {
-#if defined(__x86_64__) || defined(_M_X64)
         return detect_x86_simd();
-#else
-        return SimdLevel::Scalar;
-#endif
     }();
     if (const char* env = std::getenv("STRATA_VISION_SIMD"); env && *env) {
         if (std::strcmp(env, "scalar") == 0) return SimdLevel::Scalar;
-#if defined(__x86_64__) || defined(_M_X64)
         if (std::strcmp(env, "avx2") == 0 && detected >= SimdLevel::Avx2) return SimdLevel::Avx2;
         if (std::strcmp(env, "avx512") == 0 && detected >= SimdLevel::Avx512) return SimdLevel::Avx512;
-#endif
     }
     return detected;
 }

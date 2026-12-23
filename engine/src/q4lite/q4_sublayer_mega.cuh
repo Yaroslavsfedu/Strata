@@ -56,12 +56,6 @@ inline bool q4_sublayer_mega_exact() {
 }
 
 inline bool q4_sublayer_mega_device_ok(int dev, int* out_sm_count = nullptr, bool* out_pdl = nullptr) {
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    if (out_sm_count) *out_sm_count = 0;
-    if (out_pdl) *out_pdl = false;
-    return false;
-#else
     if (dev < 0) {
         if (cudaGetDevice(&dev) != cudaSuccess) return false;
     }
@@ -87,21 +81,15 @@ inline bool q4_sublayer_mega_device_ok(int dev, int* out_sm_count = nullptr, boo
     if (out_sm_count) *out_sm_count = cached_sm[dev];
     if (out_pdl) *out_pdl = cached_pdl[dev];
     return cached_ok[dev] == 1;
-#endif
 }
 
 inline bool q4_sublayer_mega_enabled(int dev = -1) {
-#if defined(STRATA_USE_HIP)
-    (void)dev;
-    return false;
-#else
     const char* v = std::getenv("STRATA_Q4_SUBLAYER_MEGA");
     bool req = false;
     if (v && v[0]) req = mega_env_truthy("STRATA_Q4_SUBLAYER_MEGA");
     else req = mega_env_truthy("STRATA_Q4_ARCH") || mega_env_truthy("STRATA_Q4_ARCH_EXACT");
     if (!req) return false;
     return q4_sublayer_mega_device_ok(dev);
-#endif
 }
 
 // ---- Low-level CUDA PTX primitives (guarded cleanly for non-sm89 / HIP) ----

@@ -5703,12 +5703,7 @@ k_kquant_moe_w2_grouped_tc(const uint8_t* __restrict__ inter_act_img, const GpuE
 }  // namespace
 
 bool nc_kquant_grouped_tc_supported(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim, int inter_dim) {
-#if defined(STRATA_USE_HIP)
-    (void)w1_qt; (void)w2_qt; (void)latent_dim; (void)inter_dim;
-    return false;
-#else
     return kq_tc_type(w1_qt) && kq_tc_type(w2_qt) && (latent_dim & 31) == 0 && (inter_dim & 31) == 0;
-#endif
 }
 
 #define NC_KQTC_SWITCH(QT_, KERNEL, GRID, STREAM, ...) \

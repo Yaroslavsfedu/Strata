@@ -59,32 +59,11 @@ inline bool card_ok(int dev) {
     static std::atomic<int> cache[64]{};   // 0 = unknown, 1 = ok, 2 = refused
     int st = cache[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    cudaDeviceProp p{};
-    const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
-    if (!got) (void)cudaGetLastError();
-    const bool ok = got && is_gfx1201(p.gcnArchName) && p.integrated == 0 &&
-                    static_cast<uint64_t>(p.totalGlobalMem) >= kMinVramBytes &&
-                    (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
-    int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok) {
-            std::fprintf(stderr,
-                         "strata-q4-lite: STRATA_R9700_Q4 refused on device %d (%s, %d CUs, %.1f GiB, %s): "
-                         "requires discrete Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB)\n",
-                         dev, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                         got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kGiB) : 0.0,
-                         got && p.integrated ? "integrated" : "discrete");
-        }
-    }
-    return ok;
-#else
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         std::fprintf(stderr, "strata-q4-lite: STRATA_R9700_Q4 refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;
-#endif
 }
 
 }  // namespace detail

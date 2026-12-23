@@ -16,18 +16,8 @@
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#endif
-#endif
 
 namespace hy4 {
 namespace {
@@ -220,121 +210,21 @@ void engram_hash_tree(const EngramMeta& m, int module, const int32_t* tok_prefix
 
 // ---------------------------------------------------------------- aligned alloc
 void* engram_aligned_alloc(size_t bytes) {
-#if defined(_WIN32)
-    return _aligned_malloc(bytes, 4096);
-#else
     void* p = nullptr;
     if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
     return p;
-#endif
 }
 void engram_aligned_free(void* p) {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
     free(p);
-#endif
 }
 
 // ---------------------------------------------------------------- PageFile
-#if defined(_WIN32)
-static std::wstring widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w((size_t)std::max(n, 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
-    w.resize(n > 0 ? (size_t)n - 1 : 0);
-    return w;
-}
-bool PageFile::open_impl(const std::string& path, std::string& err, bool direct) {
-    close();
-    HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                           (direct ? FILE_FLAG_NO_BUFFERING : 0) | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { err = "CreateFileW failed for " + path + " (error " + std::to_string(GetLastError()) + ")"; return false; }
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz)) { err = "GetFileSizeEx failed"; CloseHandle(h); return false; }
-    h_ = h;
-    size_ = (uint64_t)sz.QuadPart;
-    return true;
-}
-void PageFile::close() {
-    if (h_) { CloseHandle((HANDLE)h_); h_ = nullptr; }
-    size_ = 0;
-}
-bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int threads, int qd, std::string& err) {
-    if (!h_) { err = "PageFile not open"; return false; }
-    if (n == 0) return true;
-    threads = std::max(1, threads);
-    qd = std::max(1, qd);
-    const bool few_pages = n <= 512;  // a decode/verify fetch (~50..400 pages): spread over persistent helper threads (no thread creation per call)
-    if (few_pages) { qd = std::min(qd, 8); threads = std::min(threads, 8); }
-    std::atomic<size_t> next{0};
-    std::atomic<bool> bad{false};
-    std::mutex emu;
-    std::string first_err;
-    auto worker = [&]() {
-        std::vector<OVERLAPPED> ov((size_t)qd);
-        std::vector<HANDLE> ev((size_t)qd);
-        for (int j = 0; j < qd; ++j) ev[(size_t)j] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        for (;;) {
-            size_t b = next.fetch_add((size_t)qd);
-            if (b >= n || bad.load()) break;
-            size_t e = std::min(n, b + (size_t)qd);
-            size_t cnt = e - b;
-            size_t issued = 0;
-            for (size_t j = 0; j < cnt; ++j) {
-                uint64_t off = pages[b + j] * ENGRAM_PAGE;
-                std::memset(&ov[j], 0, sizeof(OVERLAPPED));
-                ov[j].Offset = (DWORD)(off & 0xFFFFFFFFu);
-                ov[j].OffsetHigh = (DWORD)(off >> 32);
-                ov[j].hEvent = ev[j];
-                ResetEvent(ev[j]);
-                BOOL ok = ReadFile((HANDLE)h_, dst + (b + j) * ENGRAM_PAGE, (DWORD)ENGRAM_PAGE, nullptr, &ov[j]);
-                if (!ok && GetLastError() != ERROR_IO_PENDING) {
-                    std::lock_guard<std::mutex> lk(emu);
-                    if (!bad.exchange(true)) first_err = "ReadFile failed at page " + std::to_string(pages[b + j]) + " error " + std::to_string(GetLastError());
-                    break;
-                }
-                ++issued;
-            }
-            for (size_t j = 0; j < issued; ++j) {
-                DWORD got = 0;
-                if (!GetOverlappedResult((HANDLE)h_, &ov[j], &got, TRUE) || got != ENGRAM_PAGE) {
-                    std::lock_guard<std::mutex> lk(emu);
-                    if (!bad.exchange(true)) first_err = "short/failed read at page " + std::to_string(pages[b + j]) + " got " + std::to_string(got) + " error " + std::to_string(GetLastError());
-                }
-            }
-        }
-        for (int j = 0; j < qd; ++j) CloseHandle(ev[(size_t)j]);
-    };
-    int nt = (int)std::min<size_t>((size_t)threads, (n + (size_t)qd - 1) / (size_t)qd);
-    if (few_pages) {
-        nt = (int)std::min<size_t>((size_t)threads, (n + 5) / 6);  // ~6 pages per thread
-        qd = (int)std::min<size_t>((size_t)qd, (n + (size_t)nt - 1) / (size_t)nt);
-        helper_pool().run(nt, std::function<void()>(worker));
-    } else {
-        std::vector<std::thread> th;
-        for (int t = 1; t < nt; ++t) th.emplace_back(worker);
-        worker();
-        for (auto& t : th) t.join();
-    }
-    if (bad.load()) { err = first_err; return false; }
-    return true;
-}
-#else
 static bool engram_in_cgroup_mem_limit() {
     return strata::platform::cgroup_mem::in_cgroup_memory_limit();
 }
 // Returns true when host RAM is tight enough that OS page cache bloat from the 67.6 GB Engram shard
 // would cause swapping or evict resident experts (< 128 GiB total or < 80 GiB currently available).
 static bool engram_ram_tight() {
-#if defined(__APPLE__)
-    uint64_t mem_bytes = 0;
-    size_t sz = sizeof(mem_bytes);
-    if (sysctlbyname("hw.memsize", &mem_bytes, &sz, nullptr, 0) == 0 && mem_bytes > 0) {
-        return mem_bytes < (128ull << 30);
-    }
-    return true;
-#else
     unsigned long long total_kb = 0, avail_kb = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char ln[256];
@@ -348,7 +238,6 @@ static bool engram_ram_tight() {
     if (total_kb > 0 && total_kb < (128ull << 20)) return true;
     if (avail_kb > 0 && avail_kb < (80ull << 20)) return true;
     return false;
-#endif
 }
 bool PageFile::open_impl(const std::string& path, std::string& err, bool direct) {
     close();
@@ -422,7 +311,6 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     if (bad.load()) { err = first_err; return false; }
     return true;
 }
-#endif
 
 // ---------------------------------------------------------------- EngramIO
 EngramIO::EngramIO() {}

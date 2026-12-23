@@ -48,7 +48,6 @@ __device__ float warp_sum(float x) {
         x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
 }
-#if !defined(__HIPCC__)
 struct E12QuantSmem {
     uint32_t amax_bits_w[4];
     int bad_w[4];
@@ -262,7 +261,6 @@ __device__ __forceinline__ void e12_apply_group_overrides(const GroupT& g, const
         (void) g; (void) gpos; (void) gstride;
     }
 }
-#endif  // !__HIPCC__
 
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
@@ -281,9 +279,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         const int32_t* __restrict__ page_table = nullptr) {
     __shared__ float values[D];
     __shared__ float partials[32];
-#if !defined(__HIPCC__)
     __shared__ E12QuantSmem e12_sm;
-#endif
     const int d = threadIdx.x;
     for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
         const int pos = pos_dev[(std::size_t) step_idx * pos_stride];
@@ -351,7 +347,6 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                     }
                     if (d == 0 && pos != 0) *block_pos = rope_pos;
                 }
-#if !defined(__HIPCC__)
                 if constexpr (E12_MODE != 0) {
                     if (pooled_q8 != nullptr && pooled_q8_meta != nullptr) {
                         const int b = pos / R;
@@ -362,9 +357,6 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         }
                     }
                 }
-#else
-                (void) y_out; (void) dead_val; (void) pooled_q8; (void) pooled_q8_meta;
-#endif
             }
         }
         if (n_steps > 1) __syncthreads();
@@ -433,7 +425,6 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
                      L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
                      ext_factor, mscale, mtab, rt);
 }
-#if !defined(__HIPCC__)
 template <bool TAB, int E12_MODE>
 __global__ void append_e12(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                            int pos_stride, int n_steps, int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -574,7 +565,6 @@ __global__ void append_layers_paged(const float* __restrict__ raw0, long long ra
                                    nullptr, nullptr, nullptr);
     }
 }
-#endif  // !__HIPCC__
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
 // the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
@@ -623,9 +613,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
-#if !defined(__HIPCC__)
     __shared__ E12QuantSmem e12_sm;
-#endif
     float mean = 0.0f;
     if (d < D) {
         const float incoming = __half2float(__float2half_rn(raw[d]));
@@ -650,14 +638,10 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
         }
         dead[d] = y_out;
     }
-#if !defined(__HIPCC__)
     if constexpr (E12_MODE != 0) {
         if (pooled_q8 != nullptr && pooled_q8_meta != nullptr)
             e12_quantize_dispatch_cta<E12_MODE>(y_out, d, pooled_q8, pooled_q8_meta, 0, e12_sm);
     }
-#else
-    (void) y_out; (void) pooled_q8; (void) pooled_q8_meta;
-#endif
 }
 template <bool TAB, int E12_MODE = 0, bool PAGED = false>
 __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
@@ -673,9 +657,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
-#if !defined(__HIPCC__)
     __shared__ E12QuantSmem e12_sm;
-#endif
     float mean = 0.0f;
     if (d < D) {
         auto key = [&](int j) -> float {
@@ -710,7 +692,6 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
             }
         }
     }
-#if !defined(__HIPCC__)
     if constexpr (E12_MODE != 0) {
         if (pooled_q8 != nullptr && pooled_q8_meta != nullptr) {
             e12_quantize_dispatch_cta<E12_MODE>(y_out, d, pooled_q8, pooled_q8_meta, std::size_t(b), e12_sm);
@@ -720,9 +701,6 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
             }
         }
     }
-#else
-    (void) y_out; (void) dead_val; (void) pooled_q8; (void) pooled_q8_meta;
-#endif
 }
 // the tail after the batch: slot s holds the key of the batch's last cell with cell % 4 == s (s < 3), if any
 __global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
@@ -744,9 +722,6 @@ bool overlaps(Span a, Span b) {
     return x < y + b.n && y < x + a.n;
 }
 __device__ __forceinline__ float tree_qsa_warp_sum_nc(float v) {
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
@@ -853,7 +828,6 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
-#if !defined(__HIPCC__)
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
     if (b.page_table != nullptr) {
@@ -887,7 +861,6 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                     k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
         }
     } else
-#endif
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
@@ -940,7 +913,6 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-#if !defined(__HIPCC__)
     bool any_e12 = false;
     E12GroupShadows gsh{};
     if (!any_paged && e12_decode::e12_decode_enabled()) {
@@ -978,9 +950,6 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
                     k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
         }
     } else
-#else
-    (void) any_paged;
-#endif
     if (rt.cos != nullptr)
         append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
@@ -1042,7 +1011,6 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-#if !defined(__HIPCC__)
     bool any_e12 = false;
     E12LayerShadows lsh{};
     if (!any_paged && e12_decode::e12_decode_enabled()) {
@@ -1086,9 +1054,6 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                     k.attn_factor, mrope_table(), rt);
         }
     } else
-#else
-    (void) any_paged;
-#endif
     if (rt.cos != nullptr)
         append_layers<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
             pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
@@ -1126,13 +1091,10 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int32_t* mtab = mrope_table();
     const RopeTab rt = rope_table_for(scaling);
-#if !defined(__HIPCC__)
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
     const bool use_e12 = e12_mode != e12_decode::kE12ModeOff && e12_decode_lookup_pooled(b.pooled, sh);
-#endif
     if (p0 == 0) {
-#if !defined(__HIPCC__)
         if (b.page_table != nullptr) {
             if (rt.cos != nullptr)
                 append_first<true, 0, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
@@ -1157,7 +1119,6 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                                                                          fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
             }
         } else
-#endif
         if (rt.cos != nullptr)
             append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                       fsf, cl, ch, ef, ms, mtab, rt);
@@ -1168,7 +1129,6 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
-#if !defined(__HIPCC__)
     if (hi >= first && b.page_table != nullptr) {
         if (rt.cos != nullptr)
             append_blocks<true, 0, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
@@ -1193,7 +1153,6 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
         }
     } else
-#endif
     if (hi >= first && rt.cos != nullptr)
         append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
             b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
@@ -1291,7 +1250,6 @@ bool e12_decode_lookup_pooled(const float* pooled, E12PooledShadow& out) {
 
 void e12_decode_quantize_pooled_rows(const float* pooled, int8_t* q8, uint32_t* meta,
                                      int64_t row_begin, int64_t row_count, void* stream) {
-#if !defined(__HIPCC__)
     if (pooled == nullptr || q8 == nullptr || meta == nullptr || row_begin < 0 || row_count <= 0) return;
     const unsigned grid = (unsigned) (row_count < 65535 ? row_count : 65535);
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
@@ -1304,13 +1262,9 @@ void e12_decode_quantize_pooled_rows(const float* pooled, int8_t* q8, uint32_t* 
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-#else
-    (void) pooled; (void) q8; (void) meta; (void) row_begin; (void) row_count; (void) stream;
-#endif
 }
 
 void e12_decode_zero_pooled(float* pooled, int8_t* q8, uint32_t* meta, int64_t rows, void* stream) {
-#if !defined(__HIPCC__)
     if (rows <= 0 || (pooled == nullptr && q8 == nullptr && meta == nullptr)) return;
     const int64_t blocks = (rows + 7) / 8;
     const unsigned grid = (unsigned) (blocks < 256 ? (blocks > 0 ? blocks : 1) : 256);
@@ -1322,8 +1276,5 @@ void e12_decode_zero_pooled(float* pooled, int8_t* q8, uint32_t* meta, int64_t r
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-#else
-    (void) pooled; (void) q8; (void) meta; (void) rows; (void) stream;
-#endif
 }
 } // namespace strata::kernels

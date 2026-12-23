@@ -273,7 +273,6 @@ __global__ void __launch_bounds__(128, 4) k_gdp_scan_prompt(
     head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
 }
 
-#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint32_t f32_to_tf32(float f) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t r;
@@ -922,7 +921,6 @@ __global__ void __launch_bounds__(128, 3) k_gdp_scan_tc(
     (void)fused; (void)A_log; (void)dt_bias; (void)ssm_state; (void)out; (void)T; (void)H; (void)decay_lower_bound;
 #endif
 }
-#endif  // !STRATA_USE_HIP
 
 // Direct zero-sync strided GDP scan: grid(H, 32) = 768 blocks x 32 threads (1 warp = 2 dv rows, 0 SMEM, 0 __syncthreads()).
 // Reads Q, K, V, Decay, Beta directly from strided d_gdp_fused[T, 18528].
@@ -1038,7 +1036,6 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, g_gdp_halo[dev]);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, g_gdp_halo[dev], T);
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
-#if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
     if (s_sm_major[dev] == 0) {
         int maj = 0;
@@ -1058,9 +1055,6 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_major[dev] >= 8) {
         k_gdp_scan_tc<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
-#else
-    (void)wy_ws; (void)wy_ws_bytes;
-#endif
     if (scan_mode == 1) {
         k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else {

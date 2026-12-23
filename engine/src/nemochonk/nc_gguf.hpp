@@ -15,10 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 namespace strata::nemochonk {
 
@@ -508,11 +506,9 @@ public:
     NcGgufDir& operator=(const NcGgufDir&) = delete;
 
     void close() {
-#ifndef _WIN32
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
         }
-#endif
         fds_.clear();
         shard_paths_.clear();
         shard_sizes_.clear();
@@ -613,7 +609,6 @@ public:
                 close();
                 return false;
             }
-#ifndef _WIN32
             int fd = ::open(shard_paths_[si].c_str(), O_RDONLY);
             if (fd < 0) {
                 err = "failed to open GGUF shard for pread: " + shard_paths_[si];
@@ -621,7 +616,6 @@ public:
                 return false;
             }
             fds_[si] = fd;
-#endif
         }
         return true;
     }
@@ -724,7 +718,6 @@ private:
             err = "GGUF read out of file bounds on shard " + shard_paths_[(size_t)shard_idx];
             return false;
         }
-#ifndef _WIN32
         int fd = fds_[(size_t)shard_idx];
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
@@ -737,14 +730,6 @@ private:
             done += (size_t)r;
         }
         return true;
-#else
-        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
-        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        ifs.seekg((std::streamoff)offset);
-        ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        return true;
-#endif
     }
 
     template <typename T>

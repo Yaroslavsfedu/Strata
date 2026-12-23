@@ -23,13 +23,8 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-static void set_env_var(const char* name, const char* val) { _putenv_s(name, val); }
-static void unset_env_var(const char* name) { _putenv_s(name, ""); }
-#else
 static void set_env_var(const char* name, const char* val) { setenv(name, val, 1); }
 static void unset_env_var(const char* name) { unsetenv(name); }
-#endif
 
 using strata::core::Dflash2Drafter;
 

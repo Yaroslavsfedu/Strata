@@ -10,10 +10,8 @@
 #include <mutex>
 #include <thread>
 #include <utility>
-#if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#endif
 
 namespace strata::core {
 
@@ -25,7 +23,6 @@ namespace strata::core {
 // STRATA_LAUNCH_CPUS ("8-15", "8", "9,11"): logical CPUs for the launch helper
 // on Linux. Unset inherits the creator's affinity (the host thread's pinned CPU).
 inline void host_graph_launch_pin() {
-#if defined(__linux__)
     static const cpu_set_t* set = [] () -> const cpu_set_t* {
         const char* e = std::getenv("STRATA_LAUNCH_CPUS");
         if (e == nullptr || *e == '\0') return nullptr;
@@ -45,7 +42,6 @@ inline void host_graph_launch_pin() {
         return n > 0 ? &s : nullptr;
     }();
     if (set != nullptr) (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), set);
-#endif
 }
 
 // STRATA_LAUNCH_PERSIST=1: one long-lived launch worker thread instead of a new
@@ -94,11 +90,7 @@ private:
                 while (queued_.load(std::memory_order_acquire) == taken) {
                     if (std::chrono::steady_clock::now() - last > std::chrono::microseconds(spin_us))
                         break;
-#if defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
-#else
-                    std::this_thread::yield();
-#endif
                 }
             }
             {

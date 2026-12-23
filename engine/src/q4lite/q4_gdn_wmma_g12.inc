@@ -8,9 +8,6 @@
 // next product's B operand (an FP16 conversion only: no permlane / byte permute as on gfx11), and the row of accumulator
 // element v is 8 * hi + v (gfx11: 2 * v + hi).  Everything else (chunk of 16, FP16 operands, FP32 accumulate and state, the
 // norm fused, T and P from a prep kernel) is the gfx11 design, so the numerics are the same class (FP16 operands).
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_GDN_WMMA12 1
-#endif
 __device__ __forceinline__ gw_f8 gw_mma12(gw_h8 a, gw_h8 b, gw_f8 c) {
 #if defined(STRATA_GDN_WMMA12)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);

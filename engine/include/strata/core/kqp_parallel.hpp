@@ -23,9 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#if defined(STRATA_USE_HIP)
-#include "strata/core/kqp_amd.hpp"
-#endif
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
     (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
@@ -211,11 +208,7 @@ inline int kqp_parallel_moe_tc_min() {
 }
 
 inline bool kqp_parallel_or_amd_batch() {
-#if defined(STRATA_USE_HIP)
-    return kqp_parallel_active() || kqp_amd_batch();
-#else
     return kqp_parallel_active();
-#endif
 }
 
 inline int kqp_parallel_df2_lease_count() {
@@ -247,11 +240,7 @@ inline bool kqp_parallel_coalesce_bgen_stacked() {
         if (v[0] == '2' || v[0] == 'f' || v[0] == 'F') return true;
         if (v[0] == 'e' || v[0] == 'E') return false;
     }
-#if defined(STRATA_USE_HIP)
-    return kqp_parallel_fast() || kqp_r9700_fast() || kqp_strix_fast();
-#else
     return kqp_parallel_fast();
-#endif
 }
 
 /// Power-of-two bucketed fixed graphs {8, 16, 32, 64, 128} under self-commit (default ON under STRATA_KQP_PARALLEL=1 or KQP AMD).

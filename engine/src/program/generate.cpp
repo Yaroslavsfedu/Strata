@@ -22,7 +22,6 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/platform/numa_balancing.hpp"
-#include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/async_promo.hpp"
@@ -37,9 +36,6 @@
 #include "strata/core/kpack_path.hpp"
 #include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-#include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
-#endif
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -213,12 +209,10 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/program/kve3_auto.hpp"
 #include "strata/program/kv_auto_spill.hpp"
 #include "strata/program/par_counters.hpp"
-#if defined(__linux__)
 #include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
-#endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -241,24 +235,11 @@ using DraftReady = DraftControl::Readiness;
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <psapi.h>
-#include <tlhelp32.h>
-#include <dbghelp.h>
-#include <io.h>
-
-#include "strata/platform/commit.hpp"
-#else
 #include <unistd.h>
 #include <cerrno>
 #include <sys/stat.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
-#endif
 #endif
 
 #include <cuda_runtime.h>
@@ -273,44 +254,6 @@ using DraftReady = DraftControl::Readiness;
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
 static bool g_nv8211_main = false;
-#if defined(STRATA_GPU_METAL)
-#include <functional>
-namespace strata::metal_engine {
-void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
-void set_expert_profile(const char* path);  // metal/src/engine/window.cpp: --expert-profile
-void set_expert_profile_save(const char* path);  // metal/src/engine/window.cpp: --expert-profile-save
-void save_expert_profile();                      // metal/src/engine/window.cpp: periodic/exit save
-void flush_stream_exit();                        // metal/src/engine/window.cpp: flush before _Exit(0)
-void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
-#if defined(STRATA_GPU_METAL)  // loop-metal
-void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
-void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
-void loop_pullback_set(const char* spec);             // metal/src/engine/loop.inc: --loop-pullback b2plus|c0,c1,c2,c3
-#endif
-// batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
-bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
-std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
-bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
-// between requests (window.cpp, STRATA_METAL_IDLE_RELEASE_MS / STRATA_METAL_PRESSURE_RELEASE_GB)
-bool idle_release();
-bool idle_refill();
-bool idle_pressure(uint64_t& wired_low);
-// the streamed arena follows memory (window.cpp, STRATA_METAL_ARENA_ELASTIC=1)
-bool arena_dynamic();
-uint64_t arena_shrink(uint64_t bytes);
-uint64_t arena_grow(uint64_t bytes);
-uint64_t arena_shed();
-int64_t mem_spare();
-bool arena_grow_start(uint64_t bytes);
-bool arena_growing();
-uint64_t arena_commit();
-void set_token_hook(std::function<void(bool)> hook);
-uint64_t arena_shed_prompt_band();
-uint64_t arena_prompt_band_back();
-void dense_offer();
-void dense_take_back();
-}
-#endif
 
 #include <array>
 #include <chrono>
@@ -526,12 +469,8 @@ namespace nib = strata::core::nibble;
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
 // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
 bool under_wddm() {
-#ifdef _WIN32
-    return true;
-#else
     static const bool dxg = std::filesystem::exists("/dev/dxg");
     return dxg;
-#endif
 }
 
 // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
@@ -548,53 +487,9 @@ static bool q4s_layout() {
 #endif
 }
 
-#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
-// AMD-ONE: the Q4S prompt experts run on the gfx11 / gfx12 WMMA tile (q4s_expert_hip_wmma.inc), whose sums are not bit-identical
-// to the CPU pool's exact Q4S rows.  The CPU prefill share hands the CPU a timing-dependent part of the experts, so with the
-// share on, the same prompt can give different answers from run to run (RX 7900 XT: 34 of 36 prompts repeated, 36 of 36 with
-// the share off); with the tile on, the share was also worth nothing (7900 / R9700 / Strix Halo: prompt x0.98-1.01, decode
-// x1.00-1.02 with it off).  So on that route the share's "auto" (the Control's value) means off; an explicit value, or the
-// tile turned off (STRATA_Q4S_WMMA=0, STRATA_Q4S_EXACT=1), keeps the share as before.
-static bool q4s_pack_has_sk(const std::string& pack) {
-    if (pack.empty()) return false;
-    std::ifstream in(std::filesystem::path(pack) / "native_experts.txt");
-    if (!in) return false;
-    std::string line;
-    while (std::getline(in, line))
-        if (line.size() >= 3 && line[0] == 's' && line[1] == 'k' && (line[2] == ' ' || line[2] == '\t')) return true;
-    return false;
-}
-static void q4s_wmma_share_auto_off(const std::string& pack) {
-    const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
-    if (sh == nullptr || std::strcmp(sh, "auto") != 0) return;
-    const char* wm = std::getenv("STRATA_Q4S_WMMA");
-    const char* ex = std::getenv("STRATA_Q4S_EXACT");
-    if ((wm != nullptr && wm[0] == '0') || (ex != nullptr && ex[0] != '\0' && ex[0] != '0')) return;
-    if (!q4s_pack_has_sk(pack)) return;
-    int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    bool wmma = false;
-    for (int d = 0; d < n && !wmma; ++d) {
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-        wmma = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-    }
-    if (!wmma) return;
-#if defined(_WIN32)
-    _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
-#else
-    setenv("STRATA_PREFILL_CPU_SHARE", "0", 1);
-#endif
-    std::fprintf(stderr, "strata: the Q4S prompt experts run on the WMMA tile: STRATA_PREFILL_CPU_SHARE=auto keeps the CPU prefill share "
-                         "off, so a prompt repeats its answer (an explicit value, or STRATA_Q4S_WMMA=0, keeps the share)\n");
-}
-#endif
 
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
-#if defined(STRATA_GPU_METAL)
-    return strata::spill_allowed(true, false);
-#else
     static const bool ok = [] {
         int d = 0;
         cudaDeviceProp pr{};
@@ -602,7 +497,6 @@ static bool spill_discrete_gpu() {
         return strata::spill_allowed(false, pr.integrated != 0);
     }();
     return ok;
-#endif
 }
 
 std::string vram_free_note() {
@@ -628,7 +522,6 @@ std::string vram_batch_hint(const std::string& err, int batch) {
     return buf;
 }
 
-#if defined(__linux__)
 // STRATA_CRASH_BT=1 (research): a fatal signal prints the call stack to stderr (the addresses go through addr2line -e <binary>)
 namespace {
 char g_crash_path[512] = "";
@@ -654,92 +547,7 @@ const bool crash_bt_installed = [] {
     return true;
 }();
 }  // namespace
-#endif
 
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-// EXIT (kfd_quiet.hpp), integrated gfx11 under Linux only: SIGTERM / SIGINT / SIGHUP no longer end the process with kernels in flight
-// and the arena registered (the kernel's exit then evicts busy queues: reset 45 on p2006).  The handler only writes the signal's
-// number into a pipe; a thread of its own stops the request, releases the verify windows' GPU waits, waits at most 3 s for the
-// device, drops the arena's registration only when the device finished, and then ends the process by the same signal (the same
-// wait status as before).  Installed only once the card is known to be of that class, only for a signal whose action is still the
-// default (nohup's ignored SIGHUP stays ignored); no signal mask is changed.  A second signal during the stop ends it at once.
-namespace kfdq_exit {
-std::atomic<std::atomic<bool>*> g_stop{nullptr};   // the serve loop's STOP flag while it exists
-int g_pipe[2] = {-1, -1};
-volatile sig_atomic_t g_count = 0;
-int g_dev = 0;
-
-void handler(int sig) {
-    if (strata::core::kfd_quiet::on_signal((int) g_count) == strata::core::kfd_quiet::OnSignal::DefaultAction) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        return;
-    }
-    g_count = g_count + 1;
-    const unsigned char b = (unsigned char) sig;
-    (void) !write(g_pipe[1], &b, 1);
-}
-
-[[noreturn]] void stop_and_end(int sig) {
-    using clk = std::chrono::steady_clock;
-    const clk::time_point base = clk::now();
-    auto now = [&] { return std::chrono::duration<double>(clk::now() - base).count(); };
-    auto stop = [] { if (std::atomic<bool>* f = g_stop.load()) f->store(true); };
-    auto release = [](int ms) { return strata::core::release_gpu_waits_within(ms); };
-    auto drain = [](int ms) {
-        struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
-        auto sh = std::make_shared<Shared>();
-        std::thread([sh] {   // may never return on a GPU that hangs: the wait below is bounded, the process ends anyway
-            (void) cudaSetDevice(g_dev);
-            const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-            std::lock_guard<std::mutex> lk(sh->mu);
-            sh->done = true;
-            sh->ok = ok;
-            sh->cv.notify_all();
-        }).detach();
-        std::unique_lock<std::mutex> lk(sh->mu);
-        sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
-        return sh->done && sh->ok;
-    };
-    int ranges = 0;
-    auto unreg = [&] { ranges = strata::core::unregister_arena_ranges(); };
-    const strata::core::kfd_quiet::TeardownResult r =
-        strata::core::kfd_quiet::teardown(stop, release, drain, unreg, now, strata::core::kfd_quiet::kExitBoundS);
-    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-        std::fprintf(stderr, "strata trace: kfd quiet: signal %d: waits released %s, device drained %s, %d arena ranges unregistered, %.0f ms\n",
-                     sig, r.released ? "yes" : "no", r.drained ? "yes" : "no", ranges, now() * 1000.0);
-    std::fflush(stdout);
-    std::fflush(stderr);
-    signal(sig, SIG_DFL);
-    raise(sig);
-    _exit(128 + sig);
-}
-
-void install(int dev) {
-    g_dev = dev;
-    if (pipe2(g_pipe, O_CLOEXEC) != 0) return;
-    std::thread([] {
-        strata::platform::name_this_thread("strata-stop");
-        unsigned char b = 0;
-        for (;;) {
-            const ssize_t n = read(g_pipe[0], &b, 1);
-            if (n == 1) stop_and_end((int) b);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return;
-        }
-    }).detach();
-    for (int sig : {SIGTERM, SIGINT, SIGHUP}) {
-        struct sigaction old{};
-        if (sigaction(sig, nullptr, &old) != 0 || (old.sa_flags & SA_SIGINFO) || old.sa_handler != SIG_DFL) continue;
-        struct sigaction sa{};
-        sa.sa_handler = handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        (void) sigaction(sig, &sa, nullptr);
-    }
-}
-}  // namespace kfdq_exit
-#endif
 
 
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
@@ -890,12 +698,7 @@ bool slot_copy_batchsync_env() {
 // Whether pin_blobs locks anything (AMD on Linux with STRATA_ARENA_MMAP=1): the callers only gather the swaps' spans
 // then - `blob()` is not free (it counts reads, and the file tier may assemble the blob), so the default runs skip it.
 bool pin_blobs_on() {
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    static const bool on = ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1';
-    return on;
-#else
     return false;
-#endif
 }
 // #884 (HIP, opt-in STRATA_HIP_ADAPT_KERNEL_COPY=1): an adaptive swap's host-to-device copy as a kernel on the refill stream
 // instead of a copy-engine (SDMA) memcpy.  2x RX 6900 XT hung after a long prompt only with the MMQ prompt path, adaptive swaps
@@ -903,48 +706,11 @@ bool pin_blobs_on() {
 // the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
 // be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
 cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
-    static const bool kernel = [] {
-        const char* e = ::strata::program::RuntimeConfig::value("STRATA_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
-    }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
-        void* dsrc = nullptr;
-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
-            return cudaGetLastError();
-        }
-        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
-    }
-#endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
 }
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    if (!pin_blobs_on() || r.empty()) return 0;
-    for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
-    std::sort(r.begin(), r.end());
-    size_t k = 0;
-    for (size_t i = 1; i < r.size(); ++i) {
-        if (r[i].first <= r[k].second) r[k].second = std::max(r[k].second, r[i].second);
-        else r[++k] = r[i];
-    }
-    r.resize(k + 1);
-    for (const auto& [a, e] : r) {
-        if (cudaHostRegister((void*) a, (size_t) (e - a), cudaHostRegisterReadOnly | cudaHostRegisterPortable) ==
-            cudaSuccess)
-            live.push_back((void*) a);
-        else {
-            (void) cudaGetLastError();
-            ++failed;
-        }
-    }
-#else
     (void) r; (void) live;
-#endif
     return failed;
 }
 void unpin_blobs(std::vector<void*>& v) {
@@ -1316,11 +1082,7 @@ struct Options {
     /// Plan v0.3 P6: speculative decoding with a verify window of this many tokens (the last accepted token and
     /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
     /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
-#if defined(STRATA_GPU_METAL)
-    int spec = 2;   // Metal: a window of 2 by default (measured best on the M5 Max; an explicit --spec wins)
-#else
     int spec = 0;
-#endif
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
@@ -2152,17 +1914,6 @@ struct MemSample {
 };
 MemSample mem_sample() {
     MemSample m;
-#if defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS pmc{};
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
-        m.faults = pmc.PageFaultCount;
-        m.rss_mib = pmc.WorkingSetSize >> 20;
-        m.commit_mib = pmc.PagefileUsage >> 20;
-    }
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (GlobalMemoryStatusEx(&ms)) m.avail_mib = ms.ullAvailPhys >> 20;
-#else
     if (std::FILE* f = std::fopen("/proc/self/stat", "r")) {
         char buf[4096];
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
@@ -2186,7 +1937,6 @@ MemSample mem_sample() {
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
-#endif
     return m;
 }
 
@@ -2195,7 +1945,6 @@ MemSample mem_sample() {
 // watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts are re-read from the
 // pack (low RAM, mmap experts) can take minutes while the heartbeat stands still. Zero where unavailable.
 static uint64_t file_tier_activity() {
-#if defined(__linux__)
     uint64_t total = 0;
     if (FILE* f = std::fopen("/proc/self/stat", "r")) {
         char buf[1024] = {};
@@ -2217,20 +1966,6 @@ static uint64_t file_tier_activity() {
         std::fclose(f);
     }
     return total;
-#elif defined(_WIN32)
-    // #1984 #1971: Windows had no measure here, so a prompt waiting on mapped-file page-ins never got the I/O allowance.
-    // Bytes read (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
-    uint64_t total = 0;
-    IO_COUNTERS io{};
-    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += io.ReadTransferCount >> 20;
-    PROCESS_MEMORY_COUNTERS pmc{};
-    // >> 3, not >> 6: a host that pages hard reads from the pagefile at ~200 faults a second (#2049: 190/s, one
-    // thread waiting on one page at a time), which at >> 6 is 3 a second and never counted as busy
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) total += pmc.PageFaultCount >> 3;
-    return total;
-#else
-    return 0;
-#endif
 }
 
 std::string stage_text() {
@@ -2240,7 +1975,6 @@ std::string stage_text() {
     return s;
 }
 
-#if !defined(_WIN32)
 // #605: whether `path` is on a rotational disk (1), not (0) or unknown (-1), from sysfs; `dev` is the disk's name
 int on_rotational_disk(const std::string& path, std::string& dev) {
     struct stat st{};
@@ -2287,7 +2021,6 @@ void disk_wait_threads(std::FILE* f) {
                  waiting > 0 ? " - the engine is waiting for the drive: a rotational or failing disk with --ple-io "
                                "direct (#605: --ple-io ram), or a drive too slow for the reads asked of it" : "");
 }
-#endif
 
 // #2824: what the drive under `path` reads at, GB/s, for the prompt planner (it prices the file set a chunk re-reads).  Linux:
 // rotational disk 0.15, NVMe 2.5, other 0.45 (SATA); elsewhere 1.5.  STRATA_SSD_GBPS overrides.  `why` says where it came from.
@@ -2296,13 +2029,11 @@ double drive_read_gbps(const std::string& path, std::string& why) {
         why = "STRATA_SSD_GBPS";
         return std::atof(e);
     }
-#if !defined(_WIN32)
     std::string dev;
     const int rot = on_rotational_disk(path, dev);
     if (rot == 1) { why = dev + " is a rotational disk"; return 0.15; }
     if (rot == 0 && dev.rfind("nvme", 0) == 0) { why = dev + " is NVMe"; return 2.5; }
     if (rot == 0) { why = dev + " is a SATA-class SSD (assumed)"; return 0.45; }
-#endif
     why = "assumed";
     return 1.5;
 }
@@ -2336,12 +2067,8 @@ void pl_diag_print(std::FILE* f) {
 // raises once cudaGraphLaunch has returned, and a blocking launch returns only when the graph has finished, so the
 // first window never ends (the batched prompt path has no such wait and runs).  HIP's own switches are not checked.
 bool launch_blocking() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    return false;
-#else
     const char* v = ::strata::program::RuntimeConfig::value("CUDA_LAUNCH_BLOCKING");
     return v != nullptr && std::atoi(v) != 0;
-#endif
 }
 
 /// #2065: the VRAM free when the current request began (-1 before the first); the stall report prints it, because a
@@ -2357,21 +2084,13 @@ std::atomic<int64_t> g_cache_free_after_write_mib{-1}, g_cache_priced_bound_mib{
 /// -1 before the first request, when not available, and in every other build.  Read once per request, never per step.
 std::atomic<int64_t> g_req_gpu_pause_ms{-1};
 static int64_t gpu_pause_now() {
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-    return strata::core::gpu_pause_ms_self();
-#else
     return -1;
-#endif
 }
 /// The same counter when the engine last went idle (READY, then the end of every request): the next request's begin reports a pause that
 /// happened in between.  Only the request loop's thread touches it.
 static strata::core::GpuPauseIdle g_gpu_pause_idle;
 constexpr int64_t kVramSafeMib =
-#ifdef _WIN32
-    1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
-#else
     512;
-#endif
 
 /// Round 0216 (STRIX-NEXT): true on an integrated GPU (a Strix Halo) whose expert complement is page-locked in RAM.  There the free figure the
 /// serve checks read counts that pinned memory about twice (the figure is the driver's hipMemGetInfo, src/core/device.cu only lowers it by the DXGI
@@ -2379,125 +2098,8 @@ constexpr int64_t kVramSafeMib =
 /// that works and a larger --vram-reserve-mib only moves experts from the cache into the complement.  The checks say so instead of advising a reserve.
 std::atomic<bool> g_uma_pinned_complement{false};
 
-#if defined(_WIN32)
-// STRATA_STALL_STACKS=1: the call stack of every other thread, in the stall report.  The other threads are suspended while
-// their stacks are unwound with the unwind tables (RtlLookupFunctionEntry / RtlVirtualUnwind: no heap, no loader lock, no
-// stdio), into static storage; the threads run again before anything is looked up or printed.  Frames in strata.exe are then
-// named from its PDB (dbghelp, when the PDB is beside the exe); other modules are printed as module+offset.
-namespace stall_stacks {
-constexpr int kMaxThreads = 256, kMaxFrames = 32, kMaxMods = 128;
-struct Mod { uint64_t base; uint64_t size; char name[64]; };
-struct Stack { DWORD tid; int n; uint64_t pc[kMaxFrames]; };
-static Mod g_mods[kMaxMods];
-static Stack g_stacks[kMaxThreads];
-static int g_nmods = 0, g_nstacks = 0;
-
-static void collect() {
-    g_nmods = g_nstacks = 0;
-    HMODULE hm[kMaxMods];
-    DWORD need = 0;
-    if (K32EnumProcessModules(GetCurrentProcess(), hm, sizeof hm, &need)) {
-        const int n = std::min<int>(kMaxMods, (int) (need / sizeof(HMODULE)));
-        for (int i = 0; i < n; ++i) {
-            MODULEINFO mi{};
-            char path[MAX_PATH] = {};
-            if (!K32GetModuleInformation(GetCurrentProcess(), hm[i], &mi, sizeof mi)) continue;
-            K32GetModuleFileNameExA(GetCurrentProcess(), hm[i], path, MAX_PATH);
-            const char* base = path;
-            for (const char* p = path; *p; ++p) if (*p == '\\' || *p == '/') base = p + 1;
-            Mod& m = g_mods[g_nmods++];
-            m.base = (uint64_t) (uintptr_t) mi.lpBaseOfDll;
-            m.size = mi.SizeOfImage;
-            std::snprintf(m.name, sizeof m.name, "%s", base);
-        }
-    }
-    const DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof te;
-    static DWORD tids[kMaxThreads];
-    int nt = 0;
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID == pid && te.th32ThreadID != me && nt < kMaxThreads) tids[nt++] = te.th32ThreadID;
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
-    for (int i = 0; i < nt; ++i) {
-        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tids[i]);
-        if (th == nullptr) continue;
-        if (SuspendThread(th) == (DWORD) -1) { CloseHandle(th); continue; }
-        Stack& s = g_stacks[g_nstacks];
-        s.tid = tids[i];
-        s.n = 0;
-        alignas(16) CONTEXT ctx;
-        std::memset(&ctx, 0, sizeof ctx);
-        ctx.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(th, &ctx)) {
-            for (int k = 0; k < kMaxFrames && ctx.Rip != 0; ++k) {
-                s.pc[s.n++] = ctx.Rip;
-                DWORD64 base = 0;
-                RUNTIME_FUNCTION* fe = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
-                if (fe == nullptr) {                       // a leaf: the return address is at the stack pointer
-                    if (ctx.Rsp == 0) break;
-                    ctx.Rip = *(const DWORD64*) ctx.Rsp;
-                    ctx.Rsp += 8;
-                } else {
-                    PVOID hd = nullptr;
-                    DWORD64 est = 0;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fe, &ctx, &hd, &est, nullptr);
-                }
-            }
-            ++g_nstacks;
-        }
-        ResumeThread(th);
-        CloseHandle(th);
-    }
-}
-
-static void print(std::FILE* f) {
-    using SymInitializeFn = BOOL(WINAPI*)(HANDLE, const char*, BOOL);
-    using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, DWORD64*, SYMBOL_INFO*);
-    using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
-    SymFromAddrFn sym_from = nullptr;
-    if (HMODULE dbg = LoadLibraryA("dbghelp.dll")) {
-        auto init = (SymInitializeFn) GetProcAddress(dbg, "SymInitialize");
-        auto setopt = (SymSetOptionsFn) GetProcAddress(dbg, "SymSetOptions");
-        sym_from = (SymFromAddrFn) GetProcAddress(dbg, "SymFromAddr");
-        if (setopt) setopt(0x2 /*SYMOPT_UNDNAME*/ | 0x10 /*SYMOPT_DEFERRED_LOADS*/ | 0x20000 /*SYMOPT_NO_PROMPTS*/);
-        if (init == nullptr || !init(GetCurrentProcess(), nullptr, TRUE)) sym_from = nullptr;
-    }
-    std::fprintf(f, "  thread stacks (STRATA_STALL_STACKS=1; innermost first; strata.exe frames named from its PDB when it is beside the exe):\n");
-    for (int i = 0; i < g_nstacks; ++i) {
-        const Stack& s = g_stacks[i];
-        std::fprintf(f, "  thread %lu:\n", (unsigned long) s.tid);
-        for (int k = 0; k < s.n; ++k) {
-            const uint64_t pc = s.pc[k];
-            const Mod* m = nullptr;
-            for (int j = 0; j < g_nmods; ++j) if (pc >= g_mods[j].base && pc < g_mods[j].base + g_mods[j].size) { m = &g_mods[j]; break; }
-            char nm[200] = {};
-            if (m != nullptr && sym_from != nullptr && std::strcmp(m->name, "strata.exe") == 0) {
-                alignas(8) char buf[sizeof(SYMBOL_INFO) + 160] = {};
-                SYMBOL_INFO* si = (SYMBOL_INFO*) buf;
-                si->SizeOfStruct = sizeof(SYMBOL_INFO);
-                si->MaxNameLen = 160;
-                DWORD64 disp = 0;
-                if (sym_from(GetCurrentProcess(), pc, &disp, si)) std::snprintf(nm, sizeof nm, " %s+0x%llx", si->Name, (unsigned long long) disp);
-            }
-            if (m != nullptr) std::fprintf(f, "    %s+0x%llx%s\n", m->name, (unsigned long long) (pc - m->base), nm);
-            else std::fprintf(f, "    0x%llx\n", (unsigned long long) pc);
-        }
-    }
-}
-}  // namespace stall_stacks
-#endif
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
-#if defined(_WIN32)
-    const bool want_stacks = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_STALL_STACKS"); return e != nullptr && e[0] == '1'; }();
-    if (want_stacks) stall_stacks::collect();   // first: the stacks as they were when the stall was noticed
-#endif
     strata::core::Progress& p = strata::core::progress();
     std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n", STRATA_VERSION, stage_text().c_str(),
@@ -2510,9 +2112,6 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
                      "smaller --max-context, or 'Prefer No Sysmem Fallback' for the engine in the NVIDIA control panel "
                      "(docs/DETAILS.md) leaves room");
     }
-#if defined(_WIN32)
-    if (want_stacks) stall_stacks::print(f);
-#endif
     int64_t pause_before = -1;   // the GPU pause counter at the first pass, for the change over the 2 s
     for (int pass = 0; pass < 2; ++pass) {
         if (pass == 1) {
@@ -2533,17 +2132,11 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         if (auto fn = strata::core::diag_pool_fn().load()) fn(f);
         if (auto fn = strata::core::diag_verify_fn().load()) fn(f);
         if (auto fn = strata::core::diag_pipeline_fn().load()) fn(f);
-#if !defined(_WIN32)
         disk_wait_threads(f);
-#endif
         const MemSample m = mem_sample();
         std::fprintf(f, "  memory: %llu MiB resident, %llu MiB %s, %llu MiB RAM available; %llu %s\n", m.rss_mib,
                      m.commit_mib,
-#if defined(_WIN32)
-                     "committed", m.avail_mib, m.faults, "page faults so far"
-#else
                      "in swap", m.avail_mib, m.faults, "major page faults so far"
-#endif
         );
         // AMD on Linux: how long the driver kept the GPU work paused (no line where the counter cannot be read)
         const int64_t pause_now = gpu_pause_now();
@@ -2553,46 +2146,10 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         pause_before = pause_now;
         std::fflush(f);
     }
-#if defined(_WIN32)
-    // every thread's stack, to read against this build's PDB: a few MB beside the engine's working directory
-    if (HMODULE dbg = LoadLibraryA("dbghelp.dll")) {
-        using Fn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
-        if (auto write = (Fn) GetProcAddress(dbg, "MiniDumpWriteDump")) {
-            char path[64];
-            std::snprintf(path, sizeof path, "strata-stall-%lu.dmp", (unsigned long) GetCurrentProcessId());
-            HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                const int kThreadInfo = 0x1000 | 0x100 | 0x4 | 0x800 | 0x40;   // ThreadInfo, ProcessThreadData, HandleData, FullMemoryInfo, IndirectlyReferencedMemory; MiniDumpNormal = 0
-                const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), h, kThreadInfo, nullptr, nullptr, nullptr);
-                CloseHandle(h);
-                char full[MAX_PATH];
-                if (!GetFullPathNameA(path, MAX_PATH, full, nullptr)) std::snprintf(full, sizeof full, "%s", path);
-                std::fprintf(f, "  %s the thread stacks to %s (attach it to the issue)\n", ok ? "wrote" : "could not write",
-                             full);
-            }
-        }
-    }
-#endif
 }
 
 /// One more launch with the prompt path's buffers in place: a 64 MiB allocation, a stream, a fill and a wait.  On an integrated GPU whose pool is full the driver cannot
 /// build the command buffer ("PAL failed to submit CMD") and every later launch fails with "unspecified launch failure"; this finds it before the prompt is read.
-#if defined(STRATA_USE_HIP)
-static bool uma_launch_probe(std::string& why) {
-    (void) cudaGetLastError();
-    void* p = nullptr;
-    if (cudaMalloc(&p, 64ull << 20) != cudaSuccess) { why = "a 64 MiB allocation failed"; (void) cudaGetLastError(); return false; }
-    cudaStream_t st = nullptr;
-    bool ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
-    if (!ok) why = "a stream could not be created";
-    if (ok) ok = cudaMemsetAsync(p, 0, 64ull << 20, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
-    if (!ok && why.empty()) why = "a launch failed";
-    if (st != nullptr) cudaStreamDestroy(st);
-    cudaFree(p);
-    if (!ok) (void) cudaGetLastError();
-    return ok;
-}
-#endif
 
 /// Integrated GPU (Strix Halo), the prompt path's own buffers, a chunk above the 16384 default that the person or the environment named: the unified pool reads 0 MiB free
 /// on a start that works, so how much room is left cannot be read, and 32768 on a UD-Q4_K_XL cache that fills the pool takes the last of it (the driver then cannot create a
@@ -2600,22 +2157,8 @@ static bool uma_launch_probe(std::string& why) {
 /// tried; if they fail the engine says so in one line and ends, before any prompt is read, instead of dying after the prefill.  It cannot step down in the same process (the
 /// failed context aborts on the first call that touches it).  Never for the 16384 default, a chunk that borrows cache slots, or a discrete GPU.  STRATA_PF_OWN_PROBE_OFF=1 skips it.
 static void uma_refuse_chunk_if_full(int64_t chunk, bool borrows, double cache_gib) {
-#if !defined(STRATA_USE_HIP)
     (void) chunk; (void) borrows; (void) cache_gib;   // observed on the Strix Halo (HIP) only: CUDA and Metal builds are untouched
     return;
-#else
-    if (borrows || chunk <= 16384 || spill_discrete_gpu() || ::strata::program::RuntimeConfig::value("STRATA_PF_OWN_PROBE_OFF") != nullptr) return;
-    std::string why;
-    if (uma_launch_probe(why)) {
-        if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: the launch probe passed with a %lld-token chunk\n", (long long) chunk);
-        return;
-    }
-    const int64_t next = strata::core::gfx12_chunk_step_down(chunk);
-    std::fprintf(stderr, "strata generate: a %lld-token prompt chunk does not fit beside the %.1f GiB expert cache on this GPU (%s): use --prefill auto:%lld, or a smaller --expert-cache\n",
-                 (long long) chunk, cache_gib, why.c_str(), (long long) next);
-    std::fflush(stderr);
-    std::_Exit(2);
-#endif
 }
 
 /// STRATA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
@@ -2659,16 +2202,6 @@ int adapt_lag() {
 /// plan back until that layer's copies have landed (AdaptGate in strata/core/verify.hpp).  The ~10 ms a 96-swap round
 /// took at the next window's start (PCIe 3.0 x16, Q2_0) is then hidden behind the window.  Opt-in on every backend
 /// (=1 turns it on); the startup log names the state, and why when it cannot run.
-#if defined(_WIN32)
-constexpr bool kWinHip = true;    // (win_hip_risky.hpp: --adapt-async 1 and STRATA_ADAPT_OVERLAP=1 are refused on Windows HIP)
-#else
-constexpr bool kWinHip = false;
-#endif
-#if defined(STRATA_USE_HIP)
-constexpr bool kHipBuild = true;
-#else
-constexpr bool kHipBuild = false;
-#endif
 bool adapt_overlap() {
     static const bool v = [] {
         const char* e = ::strata::program::RuntimeConfig::value("STRATA_ADAPT_OVERLAP");
@@ -2678,14 +2211,6 @@ bool adapt_overlap() {
         // --expert-cache-per-layer) decoded 21% slower with it: 84.6 vs 106.6 tok/s medians of 5 generations of 256
         // tokens from one build, the slowest of the fast run above the fastest of the slow one.
         const bool asked = e && e[0] == '1';
-        // Windows with an AMD card: refused unless STRATA_WIN_HIP_RISKY=1 (a gfx1030 card ended its first request with a GPU fault and a display-driver
-        // timeout; only checked on CUDA).  include/strata/core/win_hip_risky.hpp
-        const auto verdict = strata::core::win_hip_risky_decide(asked, kWinHip, kHipBuild, ::strata::program::RuntimeConfig::value("STRATA_WIN_HIP_RISKY"));
-        if (verdict == strata::core::WinHipRisky::Refuse) {
-            std::fprintf(stderr, "%s\n", strata::core::win_hip_refused_line("STRATA_ADAPT_OVERLAP=1").c_str());
-            return false;
-        }
-        if (verdict == strata::core::WinHipRisky::AllowWithWarning) std::fprintf(stderr, "%s\n", strata::core::win_hip_warning_line("STRATA_ADAPT_OVERLAP=1").c_str());
         return asked;
     }();
     return v;
@@ -2697,13 +2222,7 @@ bool adapt_overlap() {
 /// not), without the table's own flags.  Any change re-learns the table once; nothing in it changes from start to start.
 std::string draft_costs_key(int argc, char** argv, const std::string& extra, bool spec_cost) {
     std::string k = "engine " STRATA_VERSION;
-#if defined(STRATA_GPU_METAL)
-    k += "|metal";
-#elif defined(STRATA_USE_HIP)
-    k += "|hip";
-#else
     k += "|cuda";
-#endif
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) { n = 0; (void) cudaGetLastError(); }
     k += "|cards " + std::to_string(n);
@@ -2713,12 +2232,10 @@ std::string draft_costs_key(int argc, char** argv, const std::string& extra, boo
         k += std::string("|") + prop.name + " cc " + std::to_string(prop.major) + "." + std::to_string(prop.minor) + " " +
              std::to_string((unsigned long long) (prop.totalGlobalMem >> 20)) + " MiB";
     }
-#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     int drv = 0, rt = 0;
     if (cudaDriverGetVersion(&drv) != cudaSuccess) { drv = 0; (void) cudaGetLastError(); }
     if (cudaRuntimeGetVersion(&rt) != cudaSuccess) { rt = 0; (void) cudaGetLastError(); }
     k += "|driver " + std::to_string(drv) + " runtime " + std::to_string(rt);
-#endif
     k += std::string("|nowait ") + (adapt_nowait() ? "1" : "0") + " lag " + std::to_string(adapt_lag()) + " spec_cost " + (spec_cost ? "1" : "0");
     k += "|args";
     for (int i = 1; i < argc; ++i) {
@@ -2810,21 +2327,15 @@ static void print_startup_gpu_report(const std::vector<int>& devices) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) c.name = prop.name;
         else (void) cudaGetLastError();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         char bus[64] = {};
         if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) == cudaSuccess) c.processes_known = gr::query_other_processes(bus, c.processes);
         else (void) cudaGetLastError();
-#endif
         cards.push_back(std::move(c));
     }
     if (prev >= 0 && prev < count) (void) cudaSetDevice(prev);
     (void) cudaGetLastError();
     if (cards.empty()) return;
-#if defined(_WIN32)
-    const uint32_t self = (uint32_t) GetCurrentProcessId();
-#else
     const uint32_t self = (uint32_t) getpid();
-#endif
     std::fprintf(stderr, "strata generate: GPU memory right now (best effort):\n%s\n",
                  gr::format_gpu_memory_report(cards, self).c_str());
 }
@@ -2888,27 +2399,7 @@ private:
     // The second logical processor of the last physical core that has two: an SMT sibling no pool worker or host loop
     // is pinned to (the pool takes the first of every core but the first, the host the first core), or -1.
     static int smt_spare_cpu() {
-#if defined(_WIN32)
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-        if (len == 0) return -1;
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
-                                              &len))
-            return -1;
-        int best = -1, core = 0;
-        for (const char* p = buf.data(); p < buf.data() + len;
-             p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size, ++core) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            const GROUP_AFFINITY& ga = e->Processor.GroupMask[0];
-            int seen = 0;
-            for (int bit = 0; bit < 64; ++bit)
-                if ((ga.Mask & (1ull << bit)) && ++seen == 2 && core > 0) best = ga.Group * 64 + bit;
-        }
-        return best;
-#else
         return -1;
-#endif
     }
     void loop() {
         // the job's memcpys stay off the host's core and the pool's: by default the spare SMT sibling of the last
@@ -3111,13 +2602,11 @@ public:
         job_ = nullptr;
     }
     static void spread_current_thread() {
-#if defined(__linux__)
         // wide first: the mask the aux placement keeps as this thread's own is the one restore() puts back (a request
         // with aux_cpus=0), and the host's one CPU must not be it; wide = the process's CPU set from the start-up
         // (strata/platform/home_cpus.hpp)
         strata::platform::widen_to_home();               // the kernel keeps the CPUs the cgroup allows
         strata::aux_cpus::pin_current_thread();          // (a no-op while the feature is off)
-#endif
     }
 private:
     void loop(size_t k) {
@@ -3244,11 +2733,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 /// (strata/core/pcie_share_rule.hpp), STRATA_PCIE_AUTO_SPLIT=0 restores the fixed probe share; HIP stays opt-in (=1), as does an integrated GPU.
 static bool pcie_auto_split_ok() {
     static const bool on = [] {
-#if defined(STRATA_USE_HIP)
-        const bool hip = true;
-#else
         const bool hip = false;
-#endif
         return strata::pcie_auto_split_default(hip, spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
     }();
     return on;
@@ -3257,24 +2742,13 @@ static bool pcie_auto_split_ok() {
 // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
 // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
 [[maybe_unused]] static bool decode_defaults_arch_ok() {
-#if defined(STRATA_USE_HIP)
-    int dev = 0;
-    cudaDeviceProp p{};
-    return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-           strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-#else
     return true;
-#endif
 }
 
 /// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
 /// only).  STRATA_MTP_STAGE0=0 / 1 decides either way.
 [[maybe_unused]] static bool mtp_first_default_on() {
-#if defined(STRATA_USE_HIP)
-    return decode_defaults_arch_ok();
-#else
     return false;
-#endif
 }
 
 /// 0.2.7: gfx12 native packs start their decode miss split at 0.15 instead of the x16 share 0.55.  Measured on an R9700
@@ -3286,40 +2760,13 @@ static bool pcie_auto_split_ok() {
 /// STRATA_PCIE_FRAC_DEFAULT=old restores the old share; the HIP-only gate keeps every CUDA build on its own measured
 /// values.
 [[maybe_unused]] static bool pcie_share_gfx12_default() {
-#if defined(STRATA_USE_HIP)
-    if (decode_defaults_arch_ok()) return true;
-    int dev = 0;
-    cudaDeviceProp p{};
-    const bool ok11 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                      !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName) &&
-                      !strata::core::gfx11_defaults_disabled(false);
-    (void) cudaGetLastError();
-    return ok11;
-#else
     return false;
-#endif
 }
 
 // HIP outside gfx12: the same refinement, opt-in with STRATA_PCIE_FRAC_DEFAULT=auto (#2224), and on by default on discrete
 // gfx103x (#4007) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102; STRATA_GFX11_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old turns it off).
 [[maybe_unused]] static bool pcie_auto_fork_arch_ok() {
-#if defined(STRATA_USE_HIP)
-    static const bool on = [] {
-        int dev = 0;
-        cudaDeviceProp p{};
-        const char* arch = nullptr;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) arch = p.gcnArchName;
-        else (void) cudaGetLastError();
-        const char* pfd = ::strata::program::RuntimeConfig::value("STRATA_PCIE_FRAC_DEFAULT");
-        if ((pfd == nullptr || pfd[0] == '\0') && strata::kernels::gfx_arch_is_discrete_rdna3(arch) &&
-            strata::core::gfx11_defaults_disabled(false))
-            return false;
-        return strata::pcie_auto_hip_default(arch, spill_discrete_gpu(), strata::qwen_defaults_026(), pfd);
-    }();
-    return on;
-#else
     return false;
-#endif
 }
 
 // The effective host->device bandwidth of the PCIe link: copies from pinned host memory, as the expert arena's
@@ -3348,22 +2795,6 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);   // warmup: context up, copy engine primed
     float ms[kBursts] = {};
     int ran = 0;
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-    // Windows HIP: the events do not bracket the copies there, so time each burst on the host between two syncs.
-    bool ok = cudaDeviceSynchronize() == cudaSuccess;
-    double bw_best = -1.0;
-    for (int b = 0; b < kBursts && ok; ++b) {
-        const Clock::time_point t0 = Clock::now();
-        cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-        ok = cudaDeviceSynchronize() == cudaSuccess;
-        ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        ++ran;
-        const double cur = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
-        if (cur > bw_best) bw_best = cur;
-        if (b >= 1 && bw_best >= 10.0) break;
-        if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-#else
     // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards) with ASPM Gen1 wake-up retry.
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     bool ok = cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess;
@@ -3383,7 +2814,6 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     }
     if (ev0 != nullptr) cudaEventDestroy(ev0);
     if (ev1 != nullptr) cudaEventDestroy(ev1);
-#endif
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < ran && ok; ++b) {
@@ -3904,70 +3334,6 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     return el > 0 ? (double) done / el : -1.0;
 }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-// The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
-// lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
-// card's compute pipes when the queue first gets work.  The loader threads reach their streams in a different order
-// every start, so in about half of the starts the prompt path's two busy queues (the compute stream and the expert
-// staging stream) landed on the SAME pipe: every one of the ~30,000 hand-offs of a prompt then waits for the pipe to
-// switch queues, and a 4K prompt reads 13% slower (p620, 1,980 vs 2,290 tok/s).  Opening the queues here, one after
-// the other on the main thread and before any other thread exists, makes the placement the same in every start (and
-// it is the fast one).  Streams are destroyed again; the runtime keeps the queues.
-//   Two queues are enough (R9700, "nn": 0 slow of 32 fresh starts, unprimed 10 of 32); five (nnnnh) fixed the starts too but cost
-//   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
-//   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
-//   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
-static void prime_hw_queues() {
-    const char* env = ::strata::program::RuntimeConfig::value("STRATA_HIP_QUEUE_PRIME");
-    if (env != nullptr && std::strcmp(env, "0") == 0) return;
-    const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
-    const int dev = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || dev >= n_dev) { (void) cudaGetLastError(); return; }
-    const char* spec = env != nullptr && env[0] != 0 ? env : nullptr;
-    if (spec == nullptr) {
-#if defined(_WIN32)
-        return;
-#else
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
-            (void) cudaGetLastError();
-            return;
-        }
-        // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
-        // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
-        // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
-        // STRATA_HIP_QUEUE_PRIME still is.
-        const char* cap = ::strata::program::RuntimeConfig::value("GPU_MAX_HW_QUEUES");
-        if (cap != nullptr && std::atoi(cap) >= 1 && std::atoi(cap) <= 2) {
-            std::fprintf(stderr, "strata generate: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
-                                 "(STRATA_HIP_QUEUE_PRIME=nn primes them anyway)\n", cap);
-            return;
-        }
-        spec = "nn";
-#endif
-    }
-    if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    void* buf = nullptr;
-    if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    int lo = 0, hi = 0;
-    const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
-    std::vector<cudaStream_t> ss;
-    for (const char* c = spec; *c != 0; ++c) {
-        cudaStream_t s = nullptr;
-        const bool ok = (*c == 'h' && have_prio) ? hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) == hipSuccess
-                                                 : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
-        if (!ok) continue;
-        cudaMemsetAsync(buf, 0, 256, s);
-        cudaStreamSynchronize(s);
-        ss.push_back(s);
-    }
-    for (cudaStream_t s : ss) cudaStreamDestroy(s);
-    cudaFree(buf);
-    (void) cudaGetLastError();
-    std::fprintf(stderr, "strata generate: opened %zu GPU queues in a fixed order (STRATA_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
-}
-#endif
 
 // STRATA_SPEC_PROB=1 with the default (pick) gate: a draft that fails the confidence gate is still a proposal attempt, and the
 // verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
@@ -3976,9 +3342,6 @@ static void prime_hw_queues() {
 static bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool pcie_share, bool own_window_rule,
                                   int window, double min_p) {
     const char* why = nullptr;
-#if defined(STRATA_GPU_METAL)
-    why = "the Metal engine has no gated verifier";
-#endif
     if (why == nullptr && !serial_single_device) why = "it needs serial decode on one device";
     if (why == nullptr && (lookup_chain != 0 || adapt_swaps != 0 || pcie_share))
         why = "it needs --lookup-chain 0, --adapt-swaps 0 and --pcie-frac 0";
@@ -4111,12 +3474,10 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
     if (!peer.valid() || !peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = ::strata::program::RuntimeConfig::value(name); return e != nullptr && std::atoi(e) != 0; };
     bool sm120 = false;
-#if !defined(STRATA_USE_HIP)
     {
         int dev = 0, major = 0;
         sm120 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12;
     }
-#endif
     const bool overlap = adapt_overlap();
     const bool force = env_on("STRATA_PEER_AUTONOMOUS_FORCE");
     const bool lossy = env_on("STRATA_PEER_AUTONOMOUS_LOSSY");
@@ -4181,11 +3542,7 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
-#else
 int main(int argc, char** argv) {
-#endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -4193,37 +3550,9 @@ int main(int argc, char** argv) {
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
-#if defined(_WIN32)
-        _putenv_s("STRATA_BATCH_SELF_COMMIT", "0");
-#else
         setenv("STRATA_BATCH_SELF_COMMIT", "0", 0);
-#endif
     }
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-    // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated
-    // (include/strata/platform/numa_balancing.hpp: it evicted the GPU queues for minutes per start on a two-socket host).  AMD only:
-    // the userptr / SVM registration of hipHostRegister is what the scanner's invalidations evict the queues for.
-    if (const std::string numa = strata::platform::numa_balancing::keep_scanner_off(); !numa.empty())
-        std::fprintf(stderr, "%s\n", numa.c_str());
-#endif
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-    {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
-        // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
-        // package folder works.  The HIP runtime and the C++ runtime sit beside the exe and are found without it.
-        wchar_t exe[MAX_PATH * 2] = {};
-        const DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD) (sizeof(exe) / sizeof(exe[0])));
-        if (n > 0 && n < sizeof(exe) / sizeof(exe[0])) {
-            std::wstring dir(exe, n);
-            const size_t cut = dir.find_last_of(L"\\/");
-            if (cut != std::wstring::npos) {
-                dir.resize(cut);
-                dir += L"\\rocm\\bin";
-                if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) SetDllDirectoryW(dir.c_str());
-            }
-        }
-    }
-#endif
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
@@ -4271,54 +3600,6 @@ int main(int argc, char** argv) {
             return ok ? 0 : 3;
         }
     }
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
-    // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped
-    // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
-    // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
-    // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    //
-    // Weight-load wedge (2026-12-10, 4x AMD Instinct MI50, gfx906): the pin-in-place path is also the multi-GPU
-    // weight-load killer. The startup expert-profile fill copies ~1.38 MB experts from the mapped pack - i.e. ONE
-    // GPU userptr registration of the source pages PER COPY, thousands of times per stage, on a host with 15 GiB of
-    // RAM and XNACK on (amdgpu.noretry=0). Every run died with a compute-queue fence timeout ("qcm fence wait loop
-    // timeout expired" -> queue preemption fails -> BACO reset, "GPU reset begin! Source: 4") at a random pair in a
-    // random stage: 8/8 attempts on a 28 h-clean boot, never on the primary device's own fill, never in
-    // pinned-source reproducers, and never in the decode-time refill path. With the threshold raised so the copies
-    // stage instead of pin: 5/5 clean full 4-stage loads, zero resets, and the fill measured FASTER (372 MB/s vs
-    // 60-250 MB/s - staging beats page-locking). Weight loads are the common case this protects; the arena case
-    // above is one instance of it.
-    //
-    // Default on for every AMD/Linux run. STRATA_PIN_XFER=1 restores pin-in-place; an explicit
-    // GPU_PINNED_MIN_XFER_SIZE always wins (setenv overwrite=0).
-    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER"))
-        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
-    else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
-        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-#endif
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-    // XFER (kfd_quiet.hpp): on an integrated gfx11 (every GPU node of the KFD topology a gfx1103 / gfx1150 / gfx1151: the class is
-    // read from the topology files, since the device properties need HIP up) and on a discrete RDNA2 card (#9873: every GPU node a
-    // gfx1030 / gfx1031 / gfx1032) the same setting by default, so that no pageable source of a copy (the check's vectors at load,
-    // the lent refill's blobs without a registered arena) becomes a userptr the kernel can move under a running dispatch, and on
-    // RDNA2 so that tens of GB of expert complement do not exhaust the IOMMU through KFD SVM DMA mappings in Translated mode.
-    // A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
-    {
-        const auto nodes = strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes");
-        const bool cls = strata::core::kfd_quiet::nodes_in_class(nodes) || strata::core::kfd_quiet::nodes_in_rdna2_class(nodes);
-        if (const char* v = strata::core::kfd_quiet::xfer_value(cls, ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_XFER"),
-                                                               ::strata::program::RuntimeConfig::value("GPU_PINNED_MIN_XFER_SIZE"))) {
-            setenv("GPU_PINNED_MIN_XFER_SIZE", v, 0);
-            if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                std::fprintf(stderr, "strata trace: kfd quiet: GPU_PINNED_MIN_XFER_SIZE=%s (pageable copies staged by the runtime)\n", v);
-        }
-    }
-    {   // #5060: a package built against a kpack ROCm carries rocBLAS's device code in <exe folder>/kpack; point the kpack loader at it
-        // (kpack_path.hpp).  No such folder (every release package) = nothing set; a value the caller set wins.
-        const std::string kp = strata::core::kpack_path::apply(strata::core::kpack_path::exe_dir());
-        if (!kp.empty() && ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
-    }
-#endif
 #ifdef STRATA_RTX30_CUDA
     // Opt-in sm_86 PR 2 (STRATA_RTX30_Q4=1 / _EXACT=1, off by default): use CUDA_MODULE_LOADING=LAZY before context
     // creation to reclaim ~259-307 MiB of unused kernel VRAM (+127-151 resident experts on UD-Q4_K_XL).
@@ -4346,19 +3627,11 @@ int main(int argc, char** argv) {
         // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
         // would otherwise silently lose to the flag).
         const char* envname = "CUDA_VISIBLE_DEVICES";
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
-#endif
         const char* prev = ::strata::program::RuntimeConfig::value(envname);
         if (prev && prev[0] && std::string(prev) != argv[i + 1])
             std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-#if defined(_WIN32)
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-        _putenv_s(envname, argv[i + 1]);
-#else
         setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
         setenv(envname, argv[i + 1], 1);
-#endif
         break;
     }
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
@@ -4369,11 +3642,7 @@ int main(int argc, char** argv) {
             std::string set_note;
             for (const auto& kv : keep) {
                 if (std::getenv(kv[0]) != nullptr) continue;   // a value you set is kept
-#if defined(_WIN32)
-                _putenv_s(kv[0], kv[1]);
-#else
                 setenv(kv[0], kv[1], 0);
-#endif
                 set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
             }
             std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
@@ -4391,11 +3660,7 @@ int main(int argc, char** argv) {
             const char* sh = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
             std::string share_note;
             if (sh == nullptr) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
-#else
                 setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);
-#endif
                 share_note = "the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0)";
             } else {
                 share_note = std::string("STRATA_PREFILL_CPU_SHARE=") + sh + " is kept, so the prompt may not repeat exactly";
@@ -4403,11 +3668,7 @@ int main(int argc, char** argv) {
             // the draft policy picks each verify window's size from live round times, and a different window is a different batch for the verifier, so two runs
             // can print different tokens: STRATA_SPEC_FIXED=1 is its fixed cost table (draft_policy.hpp), the same words it uses for --draft-costs
             if (::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED") == nullptr) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_SPEC_FIXED", "1");
-#else
                 setenv("STRATA_SPEC_FIXED", "1", 0);
-#endif
                 share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
             }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
@@ -4443,23 +3704,6 @@ int main(int argc, char** argv) {
 #endif
         break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
     }
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // #5162 / #5649 / #5718 / #6127: ROCm/TheRock dynamic queue assignment can colocate prompt H2D copy streams
-    // onto the compute queue after a decode request (dropping prompt speed 10-25%, copy/kernel overlap -> 0.00 s)
-    // and can stall blocked queues (ROCm/rocm-systems#9249). Must be set before the first HIP API call.
-    // STRATA_HIP_DYNAMIC_QUEUES=1 or an explicit DEBUG_HIP_DYNAMIC_QUEUES keeps the runtime default.
-    if (::strata::program::RuntimeConfig::value("DEBUG_HIP_DYNAMIC_QUEUES") == nullptr) {
-        const char* dyn = ::strata::program::RuntimeConfig::value("STRATA_HIP_DYNAMIC_QUEUES");
-        if (!(dyn != nullptr && dyn[0] == '1')) {
-#if defined(_WIN32)
-            _putenv_s("DEBUG_HIP_DYNAMIC_QUEUES", "0");
-#else
-            setenv("DEBUG_HIP_DYNAMIC_QUEUES", "0", 0);
-#endif
-        }
-    }
-    prime_hw_queues();
-#endif
     Options o;
     bool have_tokens = false;
     bool have_logits_stride = false;
@@ -4636,11 +3880,7 @@ int main(int argc, char** argv) {
             o.configured_chunk = o.prefill_auto ? 0 : o.prefill_chunk;
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-                constexpr bool win_hip = true;
-#else
                 constexpr bool win_hip = false;
-#endif
                 const bool bare_auto = v == "auto" && !(o.prefill_auto && env_max != nullptr);
                 o.prefill_auto_bare = bare_auto && o.prefill_auto;
                 o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(win_hip, bare_auto && o.prefill_auto);
@@ -4996,131 +4236,7 @@ int main(int argc, char** argv) {
         rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
     }
     (void) rdna23_user_env;
-#if defined(STRATA_USE_HIP)
-    {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
-        // any engine code reads its switches (they are read at first use), and the user's own settings are kept
-        cudaDeviceProp ad{};
-        if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) {
-            // an integrated Radeon (UMA / APU: the device property, not the name): the matrix-core prompt set is on by
-            // default.  Only when EVERY visible GPU is integrated and of the same architecture, so a box that also holds a
-            // discrete card (whichever the engine ends up using) keeps the old defaults.
-            bool all_igpu = ad.integrated != 0;
-            int ndev = 0;
-            if (all_igpu && cudaGetDeviceCount(&ndev) == cudaSuccess) {
-                for (int d = 1; d < ndev && d < 64; ++d) {
-                    cudaDeviceProp od{};
-                    if (cudaGetDeviceProperties(&od, d) != cudaSuccess || od.integrated == 0 ||
-                        std::strncmp(od.gcnArchName, ad.gcnArchName, 7) != 0) { all_igpu = false; (void) cudaGetLastError(); break; }
-                }
-            }
-            {   // Linux, every visible card gfx12: the chunked GDN scan from the first chunk (owner yes 2026-11-07; was the launcher's GDN_STACK_GFX12).
-                // Before apply_arch_defaults, so its "30,000+ tokens" line is not printed when the variable is set.
-                bool all_gfx12 = true;
-                int nd12 = 0;
-                if (cudaGetDeviceCount(&nd12) != cudaSuccess || nd12 < 1) all_gfx12 = false;
-                for (int d = 0; all_gfx12 && d < nd12 && d < 64; ++d) {
-                    cudaDeviceProp od{};
-                    if (cudaGetDeviceProperties(&od, d) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(od.gcnArchName)) all_gfx12 = false;
-                }
-                (void) cudaGetLastError();
-#if defined(_WIN32)
-                strata::core::apply_gdn_chunked_default(false, all_gfx12);
-#else
-                strata::core::apply_gdn_chunked_default(true, all_gfx12);
-#endif
-            }
-            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
-#if defined(_WIN32)
-            const bool win_host = true;
-#else
-            const bool win_host = false;
-#endif
-            // UMA mode (021-minipc): the Radeon 780M's firmware (gc 11.0.1 MES) resets the GPU when the kernel evicts the queues of a
-            // process that has a dispatch in a barrier loop, and a registered host arena is what gets it evicted (notes-021-minipc.md).
-            // So its expert arena stays unregistered.  STRATA_UMA_REGISTER=1 (or STRATA_ARENA_PIN_GIB=0) registers it as before.
-            if (strata::core::igpu_uma_arena_default(ad.gcnArchName, all_igpu, win_host))
-                strata::core::arena_uma_no_register_flag().store(true);
-            // and on Linux the arena asks for no transparent huge pages there (arch_defaults.hpp, igpu_arena_no_thp_default)
-            if (strata::core::igpu_arena_no_thp_default(ad.gcnArchName, all_igpu, win_host))
-                strata::core::arena_no_thp_flag().store(true);
-            // and before READY it waits until its own KFD eviction counter has been quiet for 2 s (kfd_settle.hpp)
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host))
-                strata::core::kfd_settle_flag().store(true);
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-            // and the KFD is not provoked while our queues are busy (kfd_quiet.hpp): the same device class, HIP under Linux only
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host)) {
-                strata::core::kfd_quiet::class_flag().store(true);
-                // NOREG: the expert arena takes the unregistered path above (UMA mode) by default on the Radeon 780M class only (every
-                // GPU node gfx1103, kfd_quiet.hpp nodes_in_noreg_class), without mlock: with the arena registered, the first request reset
-                // the 780M on its first start (p2006, 11-15, three fixes in); unregistered, 12 of 12 starts ran clean.  gfx1150 and gfx1151
-                // keep the registered arena.  STRATA_ARENA_PIN_GIB set by the user (or STRATA_UMA_REGISTER=1) wins; STRATA_KFD_QUIET_NOREG=0
-                // registers.
-                const bool noreg_cls =
-                    strata::core::kfd_quiet::nodes_in_noreg_class(strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes"));
-                if (strata::core::kfd_quiet::noreg_default(noreg_cls, ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_NOREG"),
-                                                           ::strata::program::RuntimeConfig::value("STRATA_UMA_REGISTER"))) {
-                    strata::core::arena_uma_no_register_flag().store(true);
-                    strata::core::kfd_quiet::noreg_flag().store(true);
-                    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                        std::fprintf(stderr, "strata trace: kfd quiet: expert arena not registered with the driver, no mlock (%s)\n",
-                                     strata::core::arena_no_register() ? "in effect" : "STRATA_ARENA_PIN_GIB set: registered as it says");
-                }
-                if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr && strata::core::kfd_quiet::on(strata::core::kfd_quiet::Fix::Load))
-                    std::fprintf(stderr, "strata trace: kfd quiet: load order active (check first, settle after the expert cache, first prompt's buffers at init)\n");
-                if (strata::core::kfd_quiet::on(strata::core::kfd_quiet::Fix::Exit)) {
-                    int cur = 0;
-                    if (cudaGetDevice(&cur) != cudaSuccess) { cur = 0; (void) cudaGetLastError(); }
-                    kfdq_exit::install(cur);
-                    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                        std::fprintf(stderr, "strata trace: kfd quiet: stop on SIGTERM / SIGINT / SIGHUP drains the GPU first (at most 3 s)\n");
-                }
-            }
-#endif
-            // and the file cache of the model files is given back while the expert arena is read and after it (page_cache_drop.hpp):
-            // the little free memory left beside the arena, the GPU's buffers and that cache is what makes the kernel's proactive compaction run
-            if (strata::core::igpu_cache_drop_default(ad.gcnArchName, all_igpu, win_host))
-                strata::core::arena_cache_drop_flag().store(true);
-            // gfx1151 on Windows (#1630 capped a bare `--prefill auto` at 6144 for a 7900 XTX's commit charge): the Strix Halo has its
-            // 8192 chunk back.  IQ3_S, 8K prompt: 691 -> 787 tok/s (one chunk streams 1,785 experts instead of 2,782), 64K 713 -> 748;
-            // 4K is one chunk already.  STRATA_GFX1151_CHUNK=0 (or STRATA_GFX1151_DEFAULTS=0) keeps 6144.
-            if (win_host && all_igpu && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {   // #1630 was a discrete RX 7900 XTX: no warning about a named chunk here
-                const char* c1w = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_CHUNK");
-                const char* d1w = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
-                if (!(c1w != nullptr && c1w[0] == '0') && !(d1w != nullptr && d1w[0] == '0')) o.prefill_cap_warn_skip = true;
-            }
-            if ((win_host || strata::core::halo_q4_active()) && all_igpu && o.prefill_auto_bare && o.prefill_auto_cap > 0 && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
-                const char* c1 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_CHUNK");
-                const char* d1 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
-                if (!(c1 != nullptr && c1[0] == '0') && !(d1 != nullptr && d1[0] == '0')) {
-                    o.prefill_auto_cap = 0;
-                    // 0.2.8: 16,384 rather than 8,192.  The prompt reads every expert once per chunk, so a bigger chunk
-                    // reads them fewer times: measured on strix (engine 0.1.52, own prompt buffers, IQ3_S) 32K 1,260.0 ->
-                    // 1,307.9 tok/s and 64K 1,191.0 -> 1,238.2 (+3.8% / +4.0%); at 4K and 8K the chunk is the prompt, so
-                    // nothing changes there.  The buffers' reserve grows to ~10.9 GiB and the cache keeps all 24,576 slots
-                    // (the box reports 84.7 GiB free at a 64K context).  STRATA_GFX1151_CHUNK=0 keeps 6,144.
-                    o.prefill_chunk = std::max<int64_t>(o.prefill_chunk, 16384);
-                }
-            }
-            // 0.2.8: the Strix Halo prompt path keeps its own buffers instead of lending cache slots.  A lent slot's expert
-            // is re-read from the host arena during every chunk, and on this box that copy runs at ~0.5 GB/s (the arena is
-            // unregistered in UMA mode): measured on strix, engine 0.1.52, IQ3_S, 2026-10-27 - 823 slots = 2.75 s of a
-            // 3.3 s 4K prompt, 1,408 slots = 5.5 s of a 6.1 s 8K prompt.  Without lending every expert stays in the cache
-            // (24,576 slots) and the prompt reads VRAM only; the buffers' VRAM is reserved up front instead (the cache
-            // still fits: 46.84 GiB of experts against a 63.6 GB carve-out).  STRATA_PREFILL_BORROW=1 keeps 0.2.7's
-            // lending, STRATA_GFX1151_DEFAULTS=0 turns the whole gfx1151 block off.
-            if ((win_host || strata::core::halo_q4_active()) && all_igpu && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
-                const char* pb = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW");
-                const char* pd = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
-                if (!(pb != nullptr && pb[0] == '1') && !(pd != nullptr && pd[0] == '0')) {
-                    o.no_prefill_borrow = true;
-                    o.prefill_own_keep_chunk = true;
-                }
-            }
-        } else (void) cudaGetLastError();
-    }
-#endif
     bool self_commit_held_back = false;   // #6160: STRATA_BATCH_SELF_COMMIT left out of the stack for STRATA_PIPED_MTP (decided below)
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     // With STRATA_PIPED_MTP asked, STRATA_BATCH_SELF_COMMIT is left out for now: it turns PIPED_MTP off (#6160).  It goes back
@@ -5133,15 +4249,11 @@ int main(int argc, char** argv) {
                                 std::getenv("STRATA_BATCH_SELF_COMMIT") == nullptr;
     }
     strata::core::apply_gdn_defaults_cuda(true);   // STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2 (owner yes 2026-11-07; was the launcher's GDN_STACK_CUDA)
-#endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
-#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
-    q4s_wmma_share_auto_off(o.pack);          // AMD-ONE: before the prefill reads STRATA_PREFILL_CPU_SHARE
-#endif
 #if defined(STRATA_GPU_METAL)
     {
         const char* ms = ::strata::program::RuntimeConfig::value("STRATA_METAL_SUFFIX");
@@ -5164,7 +4276,6 @@ int main(int argc, char** argv) {
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
     bool auto_device_hits_env = false;
     (void) auto_device_hits_env;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
     bool kq_line_pending = false, kq_line_fused = false;
@@ -5203,11 +4314,9 @@ int main(int argc, char** argv) {
                         main_vram = (uint64_t) mp.totalGlobalMem;
                         main_sms = mp.multiProcessorCount;
                         main_sm75_tc = strata::core::sm75_tensor_core_card(mp.name);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                         // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
                         strata::core::nv8211_main_card_flag() =
                             strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
-#endif
                     } else {
                         (void) cudaGetLastError();
                         main_sm75_tc = false;
@@ -5245,15 +4354,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (has_sm120 && ::strata::program::RuntimeConfig::value("STRATA_SM120_PERF") == nullptr) {
-#if defined(_WIN32)
-                    _putenv_s("STRATA_SM120_PERF", "0");
-#else
                     setenv("STRATA_SM120_PERF", "0", 0);
-#endif
                     std::fprintf(stderr, "strata: mixed-arch multi-GPU with sm_120: STRATA_SM120_PERF=0 (set STRATA_SM120_PERF=1 to override)\n");
                 }
             }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
             // reads the device properties for the first time inside a graph capture
             for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
@@ -5270,7 +4374,6 @@ int main(int argc, char** argv) {
                 strata::spec::SuffixDrafter::set_v2_default(g_nv8211_main);
                 strata::spec::SuffixDrafter::set_v3_default(g_nv8211_main);
             }
-#endif
             {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
                 int lo_m = m0, lo_n = n0;
                 for (int d = 1; d < nd; ++d) {
@@ -5292,8 +4395,6 @@ int main(int argc, char** argv) {
         }
         (void) cudaGetLastError();
     }
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // NVIDIA, compute capability 8.0 and up, and 7.0 (Volta, lane 10, one V100: 20K +134%, 32K +111%, see nv_chunk.hpp); Turing and Pascal keep 8192
         // (round 0212, owner 11-03 "after the full test suite passes on it"): a bare `--prefill auto` may reach
@@ -5343,97 +4444,7 @@ int main(int argc, char** argv) {
         }
         (void) cudaGetLastError();
     }
-#endif
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
-    if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
-        // gfx1200 / gfx1201 (RDNA4, Linux): a bare `--prefill auto` may reach 16384 instead of 8192 (R9700, IQ3_S / Q2_0, 16K / 32K /
-        // 64K prompts: +0.5 .. +5.8%, residuals identical to 8192).  The fit scan still picks a smaller chunk when the expert cache cannot lend
-        // the buffers.  An explicit --prefill N, auto:N or STRATA_PREFILL_AUTO_MAX is never touched (prefill_auto_bare is false then).
-        // STRATA_GFX12_DEFAULTS=0 or STRATA_GFX12_CHUNK=0 keeps 8192.
-        // 0.2.10.1 (owner 11-03, "do all 5"): the ceiling is 32768, not 16384.  A 16384 chunk leaves a 20K prompt as 16384 + a 3.6K tail, and every
-        // chunk of 1,024 tokens or more streams all the experts the card does not hold.  R9700 (p620, IQ3_S, 3 rounds interleaved): 20K +12.1%, 32K +1.3%,
-        // 64K +2.6%, 8K +0.9%; UD-Q4_K_XL 20K +26%; first-token KL against 16384 at most 5e-5 (3 of 6 prompts bitwise).  The loan is only taken for
-        // what a prompt needs, and the RAM guard below steps 32768 -> 16384 -> 8192.  STRATA_GFX12_CHUNK=16 keeps 16384.
-        const char* c0 = ::strata::program::RuntimeConfig::value("STRATA_GFX12_CHUNK");
-        const char* d0 = ::strata::program::RuntimeConfig::value("STRATA_GFX12_DEFAULTS");
-        const char* c11 = ::strata::program::RuntimeConfig::value("STRATA_GFX11_CHUNK");
-        cudaDeviceProp cp{};
-        if (cudaGetDeviceProperties(&cp, 0) == cudaSuccess) {
-            if (strata::core::gfx12_chunk_ceiling(c0) > 0 && !(d0 != nullptr && d0[0] == '0') &&
-                strata::kernels::gfx_arch_is_gfx12(cp.gcnArchName)) {
-                const int64_t top = strata::core::gfx12_chunk_ceiling(c0);
-                o.prefill_auto_max = top;
-                o.prefill_chunk = top;
-                o.prefill_gfx12_16k = true;
-                o.prefill_raise_who = "gfx12";
-                std::fprintf(stderr, "strata generate: gfx12: --prefill auto may take chunks up to %lld (STRATA_GFX12_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
-            } else if (!cp.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(cp.gcnArchName) &&
-                       !strata::core::gfx11_defaults_disabled(strata::qwen_defaults_026()) &&
-                       strata::core::gfx11_chunk_ceiling(c11, strata::qwen_defaults_026()) > 0) {
-                const int64_t top = strata::core::gfx11_chunk_ceiling(c11, strata::qwen_defaults_026());
-                o.prefill_auto_max = top;
-                o.prefill_chunk = top;
-                o.prefill_gfx12_16k = true;
-                o.prefill_raise_who = "gfx11";
-                std::fprintf(stderr, "strata generate: gfx11: --prefill auto may take chunks up to %lld (STRATA_GFX11_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
-            }
-        }
-        (void) cudaGetLastError();
-    }
-#elif defined(STRATA_USE_HIP) && defined(_WIN32)
-    // Windows discrete RDNA3 keeps #1630's 6144 bare-auto cap by default to avoid Windows HIP pagefile commit spikes on tight systems,
-    // while allowing explicit STRATA_GFX11_CHUNK=16 or 32 on high-RAM hosts (still guarded by #2090 RAM step-down below).
-    if (o.prefill_auto_bare) {
-        const char* c11w = ::strata::program::RuntimeConfig::value("STRATA_GFX11_CHUNK");
-        cudaDeviceProp cpw{};
-        if (c11w != nullptr && c11w[0] != '\0' && c11w[0] != '0' &&
-            !strata::core::gfx11_defaults_disabled(strata::qwen_defaults_026()) &&
-            cudaGetDeviceProperties(&cpw, 0) == cudaSuccess &&
-            !cpw.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(cpw.gcnArchName)) {
-            const int64_t top = strata::core::gfx11_chunk_ceiling(c11w, false);
-            if (top > 0) {
-                o.prefill_auto_cap = 0;
-                o.prefill_cap_warn_skip = true;
-                o.prefill_auto_max = top;
-                o.prefill_chunk = top;
-                o.prefill_gfx12_16k = true;
-                o.prefill_raise_who = "gfx11";
-                std::fprintf(stderr, "strata generate: gfx11 (Windows): STRATA_GFX11_CHUNK raised --prefill auto up to %lld\n", (long long) top);
-            }
-        }
-        (void) cudaGetLastError();
-    }
-#endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // KQP parallel serving (--batch >= 4): cap bare `--prefill auto` so prefill scratch never starves
-    // parallel slot admission (e.g. R9700 32 GiB needs <=4096 to keep all 10,240 experts + 64 slots resident;
-    // Windows Strix Halo keeps <=2048 to stay safely under the 2s WDDM TDR limit).
-    if (strata::core::kqp_amd_batch() && o.batch >= 4 && o.prefill_auto_bare) {
-        const int64_t cap = strata::core::kqp_strix_active() ? 2048 : 4096;
-        if (o.prefill_auto_cap <= 0 || o.prefill_auto_cap > cap) o.prefill_auto_cap = cap;
-        if (o.prefill_auto_max > cap) o.prefill_auto_max = cap;
-        if (o.prefill_chunk > cap) o.prefill_chunk = cap;
-    }
-#endif
-#if defined(STRATA_HIP_GFX906)
-    {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
-        // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
-        int n_dev = 0;
-        if (cudaGetDeviceCount(&n_dev) == cudaSuccess) {
-            for (int d = 0; d < n_dev; ++d) {
-                cudaDeviceProp wp{};
-                if (cudaGetDeviceProperties(&wp, d) == cudaSuccess && wp.warpSize != 64) {
-                    std::fprintf(stderr, "strata generate: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
-                                         "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
-                                         "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
-                    return 2;
-                }
-            }
-        } else (void) cudaGetLastError();
-    }
-#endif
     strata::core::set_coupled_draft(o.coupled_draft);
-#if defined(__linux__) && !defined(STRATA_GPU_METAL)
     {   // THE CARD'S NUMA NODE (strata/kernels/cpu/card_node.hpp): on a machine with two or more memory nodes the process
         // restricts itself to the CPUs of the card's node, here, before the pool, the host thread and the stagers exist
         // and before the first large allocation, so every thread and the pinned memory they touch first follow.  One node,
@@ -5513,7 +4524,6 @@ int main(int argc, char** argv) {
                          cd.on ? "restricted to CPUs " : "left as is: ", cd.on ? cpus.c_str() : cd.why.c_str(), moved, refused);
         }
     }
-#endif
     {   // --host-core / STRATA_HOST_CORE, before the pool and the session pin any thread
         std::string hc = o.host_core;
         if (hc.empty())
@@ -5593,151 +4603,9 @@ int main(int argc, char** argv) {
     }();
     strata::core::set_primary_device(primary_device);
     if (strata::core::rdna23_enabled()) {
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        const strata::core::Rdna23Card card = strata::core::rdna23_device_card(primary_device);
-        if (card == strata::core::Rdna23Card::None) {
-            strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
-        } else {
-            auto set_default_env = [](const char* name, const char* val) {
-                if (::strata::program::RuntimeConfig::value(name) != nullptr) return;
-#if defined(_WIN32)
-                _putenv_s(name, val);
-#else
-                setenv(name, val, 0);
-#endif
-            };
-            auto set_rdna23_env = [](const char* name, const char* val, bool user_was_set) {
-                if (user_was_set) return;
-#if defined(_WIN32)
-                _putenv_s(name, val);
-#else
-                setenv(name, val, 1);
-#endif
-            };
-            // Give back model file page cache during/after arena fill (page_cache_drop.hpp; Linux only, honors STRATA_NO_ARENA_CACHE_DROP=1).
-            strata::core::arena_cache_drop_flag().store(true, std::memory_order_relaxed);
-            // Bitwise-exact decode/prefill/verify defaults for the RX 7900 XT (gfx1100) and the Navi 22 cards (gfx1031: RX 6700 XT, RX 6750 XT, RX 6700).
-            set_rdna23_env("STRATA_ATTN_LANECELL", "0", rdna23_user_env.attn_lanecell);
-            set_rdna23_env("STRATA_VERIFY_DEVICE_PLAN", "0", rdna23_user_env.verify_device_plan);
-            set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
-            set_rdna23_env("STRATA_B6_MMVQ_ROWS", "1", rdna23_user_env.b6_mmvq_rows);
-            set_rdna23_env("STRATA_MTP_HIP_PRIO", "1", rdna23_user_env.mtp_hip_prio);
-            // #10746: STRATA_FUSE_WAIT=1 regresses decode ~15% on gfx1100 (RX 7900 XT/GRE); keep it off on Navi 31.
-            if (strata::core::rdna23_is_navi22(card))
-                set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
-            set_rdna23_env("STRATA_FUSE_HITS", "1", rdna23_user_env.fuse_hits);
-            set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
-            set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
-            set_rdna23_env("STRATA_GU_NT512", "1", rdna23_user_env.gu_nt512);
-            set_default_env("STRATA_I8_DEFER", "1");
-            set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
-            // STRATA_ADAPT_OVERLAP places experts by wall-clock timing (which ones run on the CPU in Q8_K and which on the GPU in Q8_1): not under
-            // STRATA_RDNA23_EXACT, whose placement follows the switch-off path's.
-            if (!strata::core::rdna23_exact()) {
-#if !defined(_WIN32)
-                set_default_env("STRATA_ADAPT_OVERLAP", "1");
-#endif
-                set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
-            }
-            set_default_env("STRATA_PF_SHARE_OWN", "1");
-            set_default_env("STRATA_Q80_ROWS1", "1");
-            // Navi 22 (RX 6700 XT, RX 6750 XT, RX 6700: one die) and RX 6800 XT (mapped to Rx6700Xt)
-            if (strata::core::rdna23_is_navi22(card)) {
-                const bool gdn_split_unset = ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT") == nullptr;
-                static const char* const kRx6700XtExact[][2] = {
-                    {"STRATA_HC_SPLIT", "1"},
-                    {"STRATA_ATTN_MERGE_V2", "1"},
-                    {"STRATA_EXPERT_V2", "1"},
-                    {"STRATA_LFUSE", "1"},
-                    {"STRATA_GDN_SPLIT", "1"},
-                    {"STRATA_QFUSE", "1"},
-                    {"STRATA_SMALL_UNR", "3"},
-                    {"STRATA_GR_Q32_G", "2"},
-                    {"STRATA_GR_Q8_PFS", "1"},
-                    {"STRATA_GDN_HEAD", "1"},
-                    {"STRATA_GDN_PP", "2"},
-                    {"STRATA_GDN_CONVL2", "1"},
-                    {"STRATA_GDN_NOY", "1"},
-                    {"STRATA_CVEC_FUSE", "1"},
-                    {"STRATA_PF_PAD", "1"},
-                };
-                for (const auto& kv : kRx6700XtExact) set_default_env(kv[0], kv[1]);
-                if (gdn_split_unset && ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT") != nullptr)
-                    strata::core::gdn_split_default_flag() = true;
-                if (!strata::core::rdna23_exact()) {
-                    set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
-                    set_default_env("STRATA_PLE_BATCH", "1");
-                    set_default_env("STRATA_MMVF_ROWS", "1");
-                    set_default_env("STRATA_HEAD_MIX_MULTI", "1");
-                    set_default_env("STRATA_TSUM", "1");
-                    set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
-                    set_rdna23_env("STRATA_RDNA2_SGEMM", "1", rdna23_user_env.rdna2_sgemm);
-                    set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
-                    set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
-                }
-            } else if (strata::core::rdna23_is_navi31(card)) {
-                set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
-                if (!strata::core::rdna23_exact()) {
-                    set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
-                    set_rdna23_env("STRATA_GR_FUSED", "1", rdna23_user_env.gr_fused);
-                    set_rdna23_env("STRATA_GDN_CHUNKED", "1", rdna23_user_env.gdn_chunked);
-                }
-            }
-        }
-#else
         strata::core::rdna23_warn_non_amd(primary_device);
         strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
-#endif
     }
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // STRATA_RDNA2_PERF (#9688) on a discrete RDNA2 card (gfx103x).  Unset: the preset without STRATA_GR_RDNA is the default there, measured
-    // on an RX 6700 XT (gfx1031, Qwen4-35B-A3B GSQ-RCO-IQ2_S): each of its 9 settings alone and all 9 together give the same greedy tokens
-    // as without them.  =1: the whole preset, STRATA_GR_RDNA=1 included (it changes the answer: opt-in).  =0 (or STRATA_DEFAULTS=026): none.
-    // A setting already in the environment is left as it is.
-    const char* rdna2_perf = ::strata::program::RuntimeConfig::value("STRATA_RDNA2_PERF");
-    const bool rdna2_full = rdna2_perf != nullptr && rdna2_perf[0] != '\0' && std::atoi(rdna2_perf) != 0;
-    const bool rdna2_default = (rdna2_perf == nullptr || rdna2_perf[0] == '\0') && !strata::qwen_defaults_026();
-    if (rdna2_full || rdna2_default) {
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
-            !p.integrated && p.warpSize == 32 &&
-            strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName)) {
-            auto set_rdna2_default = [](const char* name, const char* val) {
-                if (::strata::program::RuntimeConfig::value(name) != nullptr) return;
-#if defined(_WIN32)
-                _putenv_s(name, val);
-#else
-                setenv(name, val, 0);
-#endif
-            };
-            static const char* const kRdna2Perf[][2] = {
-                {"STRATA_HIP_EXP8", "1"},
-                {"STRATA_GR_RDNA", "1"},
-                {"STRATA_ADAPT_OVERLAP", "1"},
-                {"STRATA_SH_STREAM", "1"},
-                {"STRATA_SIDE_MIXER", "2"},
-                {"STRATA_ROUTE_WIN", "1"},
-                {"STRATA_B6_MMVQ_ROWS", "1"},
-                {"STRATA_Q80_ROWS1", "1"},
-                {"STRATA_FUSE_WAIT", "1"},
-                {"STRATA_FUSE_HITS", "1"},
-            };
-            for (const auto& kv : kRdna2Perf)
-                if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
-#if defined(STRATA_Q4_OPT)
-            // FX-AMD-PERF (#10214, #10187): the cost-aware MTP window in the HIP Qwen4 (q4_lite) build, as on discrete RDNA3 (gfx11_extra.hpp): it only changes
-            // which drafts are tried, every draft is verified.  RX 6700 XT, Compact, same prompts, decode 64 / 4K / 16K: 41.1 / 42.3 / 39.6 -> 44.1 / 47.0 / 44.5 tok/s,
-            // the same text in 10 of 10 runs.  STRATA_SPEC_COST=0 or STRATA_RDNA2_PERF=0 turns it off.
-            set_rdna2_default("STRATA_SPEC_COST", "1");
-#endif
-            if (rdna2_full)
-                std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
-            else
-                std::fprintf(stderr, "strata: RDNA2 perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
-                                     "STRATA_GR_RDNA)\n", p.gcnArchName);
-        }
-    }
-#endif
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -5760,12 +4628,6 @@ int main(int argc, char** argv) {
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
         else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
     }
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::rdna23_active_for(primary_device) && !strata::core::rdna23_exact() &&
-        o.pcie_frac < 0.0 && !g_deterministic && ::strata::program::RuntimeConfig::value("STRATA_RDNA23_KEEP_PCIE") == nullptr) {
-        o.pcie_frac = 0.0;
-    }
-#endif
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -5959,22 +4821,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
-#if defined(STRATA_USE_HIP)
-    {
-        // every GPU this run uses must be an architecture the binary has code for (a gfx1100 build on a gfx1201
-        // card would otherwise fail later with "invalid device function")
-        std::vector<int> used{primary_device};   // STRATA_PRIMARY_DEVICE: the primary is not always 0
-        if (multi_gpu) used.insert(used.end(), split_devs.begin(), split_devs.end());
-        for (int r = 0; r < 3; ++r)
-            if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
-        for (const int d : used) {
-            if (const std::string why = strata::core::gpu_arch_problem(d); !why.empty()) {
-                std::fprintf(stderr, "strata generate: %s\n", why.c_str());
-                return 1;
-            }
-        }
-    }
-#endif
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
@@ -6036,24 +4882,9 @@ int main(int argc, char** argv) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::rdna23_active_for(primary_device) && !o.mtp.empty()) {
-        if (const char* sp = ::strata::program::RuntimeConfig::value("STRATA_RDNA23_SPEC"); sp != nullptr && sp[0] != '\0') {
-            const int sv = std::atoi(sp);
-            const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
-            if (sv >= 2) {
-                o.spec = std::min<int>(sv, cap8);
-                o.spec_min_p = std::min<double>(o.spec_min_p, 0.20);
-            }
-        }
-    }
-#endif
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
-#if defined(STRATA_GPU_METAL)
-                           || strata::core::kqp_metal_enabled()
-#endif
                           ) ? (int) strata::kernels::kVerifyLongT : 8;
         o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
     }
@@ -6078,9 +4909,6 @@ int main(int argc, char** argv) {
         ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
         ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
-#if defined(STRATA_GPU_METAL)
-        ld.metal_build = !strata::core::kqp_metal_enabled();
-#endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
@@ -6091,11 +4919,7 @@ int main(int argc, char** argv) {
         const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && std::atoi(gs) > 0, strata::core::gdn_split_is_default(),
                                                            o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         if (fix.drop_default_split) {
-#if defined(_WIN32)
-            _putenv_s("STRATA_GDN_SPLIT", "");
-#else
             unsetenv("STRATA_GDN_SPLIT");
-#endif
             strata::core::gdn_split_default_flag() = false;
             std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 (the sm_70 default) is dropped: a --lookup-max-t %d window is wider than this build's %d rows "
                                  "and needs the batched GDN commit (STRATA_GDN_SPLIT=1 with --lookup-max-t %d, or a -DSTRATA_WINDOW_MAX_T=16 build, keeps the switch)\n",
@@ -6107,17 +4931,10 @@ int main(int argc, char** argv) {
         }
     }
     {
-#if defined(STRATA_GPU_METAL)
-        const int df2_max_row = strata::core::Dflash2Drafter::kRows;
-        const int capped = strata::core::kqp_metal_enabled()
-            ? o.lookup_max_t
-            : strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
-#else
         const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
                                     ? (int) strata::kernels::kVerifyLongT
                                     : strata::core::Dflash2Drafter::kRows;
         const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
-#endif
         if (capped != o.lookup_max_t) {
             std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d\n",
                          df2_max_row, o.lookup_max_t, capped);
@@ -6150,9 +4967,6 @@ int main(int argc, char** argv) {
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
     const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active() ||
                           (o.draft == "dflash2" && strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
-#if defined(STRATA_GPU_METAL)
-                          || strata::core::kqp_metal_enabled()
-#endif
                          ) ? (int) strata::kernels::kVerifyLongT : (int) strata::kernels::kVerifyNarrowT;
     if (o.spec > spec_cap) {
         std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
@@ -6250,12 +5064,10 @@ int main(int argc, char** argv) {
             if (!ple_only && !ple_present)
                 o.native_dense_gguf.push_back(o.ple_gguf);
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
         // 2026-11-07; was setup's unsloth_default_env, "closer to the file and faster").  The GSQ-RCO packs keep them BF16 and stay as they were.
         // STRATA_HC_Q8=0 turns it off; a value the user set is kept.  Before the first read of the switch (the dense load below).
         strata::core::NativeDense::apply_hc_q8_default(o.native_dense_gguf);
-#endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
@@ -6389,7 +5201,6 @@ int main(int argc, char** argv) {
     // compiled `/arch:AVX512`, so on a CPU without those features it does not fail - it executes an illegal
     // instruction at some unpredictable token.  Refusing at second zero is the whole point of P2.S3's check.
     strata::kernels::cpu::expert_set_oracle_q8_0(o.cpu_oracle_q8_0);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(STRATA_GPU_METAL)
     // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
     // chosen above it), and so is ggml-cpu in the release build, which the native pack's layout load initializes
     // next.  Refused here, by name, rather than an illegal instruction in the first expert.
@@ -6450,13 +5261,6 @@ int main(int argc, char** argv) {
                                  "and the normal build is faster on it\n", isa_floor);
     }
 
-#else
-    if (o.cpu_oracle_q8_0) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
-                             "scalar quantizer\n");
-        return 2;
-    }
-#endif
 
     std::string err;
     if (!o.native_head_gguf.empty() && !o.stream_token) {
@@ -6493,7 +5297,6 @@ int main(int argc, char** argv) {
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (kq_line_pending && lay.native) {
             std::vector<std::pair<int, int>> kq_types;
             kq_types.reserve(lay.fmt.size());
@@ -6501,7 +5304,6 @@ int main(int argc, char** argv) {
             if (strata::core::nv_kq_line_wanted(kq_types))
                 std::fprintf(stderr, "%s\n", strata::core::nv_kq_default_line(kq_line_fused, kMmqBuilt).c_str());
         }
-#endif
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
         // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151 and gfx1201 (R9700: Gyro-S speed gate and
@@ -6511,19 +5313,6 @@ int main(int argc, char** argv) {
         if (strata::kernels::cpu::hadamard_spec().any()) {
             std::fprintf(stderr, "strata generate: APR pack: Hadamard-folded experts (block %d)\n",
                          strata::kernels::cpu::hadamard_spec().block);
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-            int dev = 0;
-            cudaDeviceProp p{};
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
-                std::string arch(p.gcnArchName);
-                if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
-                if (arch != "gfx1151" && arch != "gfx1201")
-                    std::fprintf(stderr, "strata generate: warning: Hadamard-folded experts are validated end to end "
-                                         "on gfx1151 and gfx1201 among AMD GPUs, not yet on %s\n", arch.c_str());
-            } else {
-                (void) cudaGetLastError();
-            }
-#endif
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
@@ -6587,28 +5376,6 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    else {
-        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
-        // --gpu / HIP_VISIBLE_DEVICES index or unsupported Windows/Linux AMD driver fails with a
-        // clear diagnostic instead of "cannot pin 333 MiB: no ROCm-capable device is detected".
-        int n_vis = 0;
-        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
-        if (hip_rc != cudaSuccess || n_vis < 1) {
-            (void) cudaGetLastError();
-            const char* hvd = ::strata::program::RuntimeConfig::value("HIP_VISIBLE_DEVICES");
-            std::fprintf(stderr,
-                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
-                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
-                         "does not select a disabled or removed GPU index (#10603).\n",
-                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
-                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
-                         (hvd && hvd[0]) ? hvd : "");
-            return 2;
-        }
-    }
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     // Opt-in STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
     // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
     if (const char* stk_env = ::strata::program::RuntimeConfig::value("STRATA_CUDA_STACK_BYTES"); stk_env != nullptr && stk_env[0] != '\0') {
@@ -6640,7 +5407,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-#endif
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
     // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
@@ -6717,15 +5483,7 @@ int main(int argc, char** argv) {
         // STRATA_PCIE_FRAC_DEFAULT=old keep the x16 share measured for them.
         const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
         std::string bursts;
-#if !defined(STRATA_USE_HIP) && defined(_WIN32)
-        // Windows: opt-in (STRATA_PCIE_AUTO_CANON=1); an RTX 5070 decoded a short Q2_0 answer 3% slower with it, code 2.5% faster
-        const char* pac = ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_CANON");
-        const bool pf_old_canon = pf_old || !(pac != nullptr && pac[0] == '1');
-#elif !defined(STRATA_USE_HIP)
         const bool pf_old_canon = pf_old;
-#else
-        const bool pf_old_canon = true;   // the canonical pack's PcieAuto is CUDA only
-#endif
         // the canonical pack keeps its 0.2 as the START value, but is probed too (CUDA, unless
         // STRATA_PCIE_FRAC_DEFAULT=old) so that PcieAuto can refine the share from the CPU pool's speed
         const double bw = (native_pack || !pf_old_canon) ? probe_pcie_h2d_gbps(&bursts) : -1.0;
@@ -6735,10 +5493,8 @@ int main(int argc, char** argv) {
             o.pcie_frac = base;
             std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
                                  "starts at pcie_frac %.2f and refines it from the CPU pool's speed\n", bw, bursts.c_str(), base);
-#if !defined(STRATA_USE_HIP)
             o.pcie_frac_auto = o.layer_split.empty();
             o.pcie_probe_gbps = bw;
-#endif
         } else if (bw > 0.0) {
             const bool fast_link = o.layer_split.empty() && pcie_fast_link_enabled() && bw >= strata::kPcieFastLinkMinGbps;
             o.pcie_frac = strata::pcie_start_frac_fast(bw, base, fast_link);
@@ -6797,22 +5553,12 @@ int main(int argc, char** argv) {
         }
         strata::kernels::cpu::cpu_require_expert_support();
     } else if (!strata::kernels::cpu::cpu_vnni_ok())
-#if defined(__aarch64__)
-        // arm64: every x86 test above is false, so say which expert pool this build links
-        std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
-#if defined(STRATA_OWN_CPU_QUANT)
-                     "the Strata quant layer (NEON)");
-#else
-                     "ggml-cpu (NEON)");
-#endif
-#else
         std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
                      !strata::kernels::cpu::cpu_avx2_ok()
                          ? (strata::kernels::cpu::cpu_avx1_ok() && ::strata::program::RuntimeConfig::value("STRATA_NO_IQ128") == nullptr
                             ? "AVX1 (older-CPU build)"
                             : "ggml-cpu (older-CPU build)")
                      : ::strata::program::RuntimeConfig::value("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
-#endif
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
@@ -6962,13 +5708,7 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
-#if defined(STRATA_GPU_METAL)
-    const char* const keep_metal_host_weights = std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS");
-    const bool metal_window_slim = !multi_gpu && !o.native_shards.empty() &&
-                                   !(keep_metal_host_weights != nullptr && std::string(keep_metal_host_weights) == "1");
-#else
     constexpr bool metal_window_slim = false;
-#endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -6977,14 +5717,6 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-#if defined(STRATA_GPU_METAL)
-        if (metal_window_slim) {
-            // The Metal prompt and decode windows gather token_embd.weight from their GGUF mapping.
-            // The CUDA-shaped embed_row/MTP readers are not used, so avoid a second host copy.
-            strata::core::set_native_embed(nullptr);
-            std::fprintf(stderr, "strata generate: native pack: Metal reads the token embedding from the GGUF window\n");
-        } else
-#endif
         {
             const auto embed_t0 = std::chrono::steady_clock::now();
             if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
@@ -7216,12 +5948,7 @@ int main(int argc, char** argv) {
     // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
     // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
-#if defined(STRATA_GPU_METAL)
-    const bool hc_req8_env = !metal_window_slim && ::strata::program::RuntimeConfig::value("STRATA_HC_REQ8") != nullptr &&
-                             std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_REQ8")) != 0;
-#else
     const bool hc_req8_env = ::strata::program::RuntimeConfig::value("STRATA_HC_REQ8") != nullptr && std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_REQ8")) != 0;
-#endif
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
@@ -7246,22 +5973,6 @@ int main(int argc, char** argv) {
             // #486: the arena is the first large allocation and its size does not depend on the context, so what is
             // missing is held by something else: say how much was free
             cudaGetLastError();
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-            // HIP sees no GPU at all and /dev/kfd exists but this user cannot open it: the missing render / video group,
-            // not another program holding the memory (0 MiB of 0 MiB would blame the wrong thing)
-            {
-                int n_hip = 0;
-                if ((cudaGetDeviceCount(&n_hip) != cudaSuccess || n_hip < 1) && ::access("/dev/kfd", F_OK) == 0 &&
-                    ::access("/dev/kfd", R_OK | W_OK) != 0) {
-                    cudaGetLastError();
-                    std::fprintf(stderr, "strata generate: no GPU is visible (%s) and this user cannot open /dev/kfd "
-                                         "(permission denied): it is not another program holding the GPU. Add your user to "
-                                         "the render and video groups - sudo usermod -aG render,video $USER - then log out "
-                                         "and in again\n", cudaGetErrorString(ce));
-                    return 1;
-                }
-            }
-#endif
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
@@ -7447,9 +6158,7 @@ int main(int argc, char** argv) {
             const int dev = device;
             th = std::thread([this, dev] {
                 if (dev != 0) (void) cudaSetDevice(dev);
-#if !defined(_WIN32)
                 if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
-#endif
                 for (;;) {
                     std::function<void()> job;
                     {
@@ -7685,16 +6394,6 @@ int main(int argc, char** argv) {
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (strata::core::rdna23_active_for(primary_device)) {
-            if (const char* qd = ::strata::program::RuntimeConfig::value("STRATA_RDNA23_PLE_QD"); qd != nullptr && qd[0] != '\0') {
-                const int v = std::atoi(qd);
-                if (v >= 1 && v <= 1024) pio.max_inflight = (uint32_t) v;
-            } else if (!o.ple_inflight_explicit && pio.max_inflight <= 16) {
-                pio.max_inflight = 256;
-            }
-        }
-#endif
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
@@ -7728,14 +6427,6 @@ int main(int argc, char** argv) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = ::strata::program::RuntimeConfig::value("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
-#if defined(__APPLE__)
-            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
-            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
-            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
-            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
-            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
-            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
-#endif
             const uint64_t need = ple_table.table_bytes();
             const auto available = strata::core::available_host_bytes();
             uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
@@ -7778,27 +6469,8 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-            const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
-            // STRATA_HALO_Q4=1: on Strix Halo when all experts fit in the GPU carve-out/UMA without a duplicate host arena,
-            // do not charge `experts_ram` against PLE admission (otherwise PLE falls back to random 4 KiB direct SSD reads).
-            // On tight Windows RAM (< 48 GiB, e.g. 96/32 BIOS split), use unlocked mmap instead of VirtualLocking 11-22 GiB.
-            bool halo_ple_unlocked_mmap = false;
-            if (strata::core::halo_q4_active()) {
-                const uint64_t gpu_free_ple = strata::core::device_free_bytes();
-                const bool experts_in_carveout = o.mmap_experts ||
-                    (!multi_gpu && o.no_prefill_borrow && o.shared_expert_arena.empty() &&
-                     experts_ram > 0 && experts_ram + (16ull << 30) <= gpu_free_ple);
-                if (experts_in_carveout) experts_ram = 0;
-#if defined(_WIN32)
-                const uint64_t host_tot_ple = strata::platform::total_physical_memory();
-                if (host_tot_ple > 0 && host_tot_ple < (48ull << 30)) halo_ple_unlocked_mmap = true;
-#endif
-            }
-#else
             constexpr bool rdna23_ram_guard = false;
             const bool halo_ple_unlocked_mmap = false;
-#endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
                 need + experts_ram + (20ull << 30) > *available) {
                 if (need + experts_ram + (14ull << 30) > *available) {
@@ -7892,7 +6564,6 @@ int main(int argc, char** argv) {
                 }
             }
         }
-#if !defined(_WIN32)
         if (pio.mode == strata::kernels::PleIo::Direct) {
             // #605: --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk
             // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
@@ -7903,7 +6574,6 @@ int main(int argc, char** argv) {
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended\n", o.ple_gguf.c_str(), dev.c_str());
         }
-#endif
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
         if (pio.lock)
@@ -7917,35 +6587,6 @@ int main(int argc, char** argv) {
                                  "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
         else if (pio.mode == strata::kernels::PleIo::Direct)
             std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
-#if defined(STRATA_GPU_METAL)
-        if (metal_window_slim) {
-            // The Metal window reads these six weights from the model GGUF itself.  Keep the
-            // shared PLE readiness contract, but never hand its CUDA-shaped path fake weights.
-            try {
-                const strata::GgufModel model(o.native_shards);
-                for (const char* name : {"blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
-                                         "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"}) {
-                    size_t shard = 0;
-                    if (model.find(name, &shard) == nullptr || shard != 0) {
-                        err = std::string("Metal PLE requires ") + name + " in the first --native GGUF shard";
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                }
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: reading Metal PLE tensors: %s\n", e.what());
-                return 1;
-            }
-            const uint16_t* u16 = reinterpret_cast<const uint16_t*>(metal_ple_marker);
-            const float* f32 = reinterpret_cast<const float*>(metal_ple_marker);
-            ss.ple.w.key_bf16 = u16;
-            ss.ple.w.value_bf16 = u16;
-            ss.ple.w.norm_key = f32;
-            ss.ple.w.norm_query = f32;
-            ss.ple.w.norm_conv = f32;
-            ss.ple.w.conv1d_f16 = u16;
-        } else
-#endif
         if (!wire_ple(wt)) return 1;
         ss.ple.consts = ple_consts_run;
         for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
@@ -7962,14 +6603,6 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-#if defined(STRATA_GPU_METAL)
-        if (metal_window_slim) {
-            // PleRun::ready is also the Metal window's PLE enable switch; its row and scratch
-            // buffers are in Window, so retain only non-dereferenced readiness markers here.
-            ss.ple.emb_dev = reinterpret_cast<float*>(metal_ple_marker);
-            ss.ple.scratch = reinterpret_cast<float*>(metal_ple_marker);
-        } else
-#endif
         {
             if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
                 cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
@@ -8071,10 +6704,6 @@ int main(int argc, char** argv) {
             // Metal alone has a packaged default subset to fall back to (the Mac's MTP folder is empty by design); everywhere else a missing file is the error.
             std::string packaged;
             bool whole_head_ok = false;
-#if defined(STRATA_GPU_METAL)
-            packaged = strata::metal_engine::draft_vocab_default();
-            whole_head_ok = strata::metal_engine::draft_vocab_whole_head();
-#endif
             const strata::spec::Df2Vocab dv = strata::spec::df2_vocab_resolve(o.mtp, o.mtp_draft_vocab, packaged, whole_head_ok, [](const std::string& p) {
                 std::error_code vec;
                 return std::filesystem::exists(p, vec);
@@ -8125,11 +6754,7 @@ int main(int argc, char** argv) {
         const size_t min_st = am != nullptr ? (size_t) std::max(2, std::atoi(am))
                                             : (mtp_first_ok && mtp_first_default_on() ? 2 : 3);
         bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
-#if defined(STRATA_USE_HIP)
-        on = on && decode_defaults_arch_ok();
-#else
         on = false;
-#endif
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (on && o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp")
             std::fprintf(stderr, "strata generate: --pipeline-windows is off by default here: DFlash2 drafts from the finished window's taps on "
@@ -8318,11 +6943,9 @@ int main(int argc, char** argv) {
     bool kqp_spill_calibrated_strp = false;
     {
         uint64_t kqp_vram_b = 0;
-#if !defined(STRATA_GPU_METAL)
         cudaDeviceProp kqp_dp{};
         if (cudaGetDeviceProperties(&kqp_dp, primary_device) == cudaSuccess)
             kqp_vram_b = (uint64_t) kqp_dp.totalGlobalMem;
-#endif
         if (strata::core::kqp_spill_enabled()) {
             if (strata::core::kqp_spill_device_ok(spill_discrete_gpu(), kqp_vram_b)) {
                 kqp_spill_on = true;
@@ -9416,14 +8039,10 @@ int main(int argc, char** argv) {
         for (const int rc : o.expert_cache_remote) any_remote = any_remote || rc > 0;
 
         bool is_uma_or_metal = false;
-#if defined(STRATA_GPU_METAL)
-        is_uma_or_metal = true;
-#else
         cudaDeviceProp kas_prop{};
         const bool have_kas_prop = (cudaGetDeviceProperties(&kas_prop, primary_device) == cudaSuccess);
         if (!have_kas_prop) (void) cudaGetLastError();
         if (have_kas_prop && kas_prop.integrated != 0) is_uma_or_metal = true;
-#endif
         const bool kv_grow_eff = kv_grow_want && !multi_gpu && o.kv_resident <= 0 &&
                                  !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
                                  !any_remote && strata::core::vmm_available() &&
@@ -9435,11 +8054,6 @@ int main(int argc, char** argv) {
         const char* skv_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SHARED_KV_POOL");
         const char* ske_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
         const char* kpk_env_pre = ::strata::program::RuntimeConfig::value("STRATA_KQP_PARALLEL_KV");
-#if defined(STRATA_GPU_METAL)
-        (void) ske_env_pre;
-        (void) kpk_env_pre;
-        const bool kqp_cuda_24gb_skv_pre = false;
-#else
         const bool kqp_cuda_24gb_skv_pre =
             strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8 &&
             have_kas_prop && (uint64_t) kas_prop.totalGlobalMem > 0 &&
@@ -9447,7 +8061,6 @@ int main(int argc, char** argv) {
             (skv_env_pre == nullptr || skv_env_pre[0] == '\0') &&
             (ske_env_pre == nullptr || ske_env_pre[0] == '\0') &&
             (kpk_env_pre == nullptr || kpk_env_pre[0] == '\0' || kpk_env_pre[0] != '0');
-#endif
         const bool kqp_skv_pre =
             (strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
              !(skv_env_pre != nullptr && skv_env_pre[0] == '0')) ||
@@ -9466,16 +8079,11 @@ int main(int argc, char** argv) {
         ki.shared_kv_pool_active = skv_pool_active;
         ki.slot_kv_elastic_active = slot_kv_explicit && !kve3_explicit;
         ki.vram_elastic = o.vram_elastic;
-#if defined(__linux__)
         {
             const char* le = ::strata::program::RuntimeConfig::value("STRATA_KV_HOST_LAZY");
             ki.lazy_host_supported = !(le != nullptr && le[0] == '0');
             ki.lazy_host_explicit_on = (le != nullptr && le[0] == '1');
         }
-#else
-        ki.lazy_host_supported = false;
-        ki.lazy_host_explicit_on = false;
-#endif
         ki.batch = o.serve ? o.batch : 0;
         ki.n_kv_sessions = 1 + (std::max)(0, ki.batch);
         ki.batch_mtp = bmtp_want;
@@ -9571,26 +8179,6 @@ int main(int argc, char** argv) {
                 later += (uint64_t) o.conversation_cache_mib << 20;
             ki.host_ceiling.later_host_bytes = later;
         }
-#if defined(_WIN32)
-        ki.host_ceiling.is_windows = true;
-#if !defined(STRATA_GPU_METAL)
-        if (have_kas_prop) {
-            uint64_t w_bud = 0, w_use = 0;
-            std::string w_err;
-            if (strata::platform::gpu_shared_memory_budget(kas_prop.luid, w_bud, w_use, w_err)) {
-                ki.host_ceiling.wddm_shared_budget = w_bud;
-                ki.host_ceiling.wddm_shared_usage = w_use;
-            }
-        }
-#endif
-#elif defined(__linux__) && defined(STRATA_USE_HIP)
-        if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-            unsigned long long ttm_p = 0;
-            if (std::fscanf(tf, "%llu", &ttm_p) == 1 && ttm_p > 0)
-                ki.host_ceiling.ttm_pages_limit = (uint64_t) ttm_p;
-            std::fclose(tf);
-        }
-#endif
         const char* re_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_RAM_RESERVE_GIB");
         if (re_env != nullptr && re_env[0] != '\0')
             ki.host_ceiling.os_reserve_bytes = (uint64_t) ((std::max)(0.0, std::atof(re_env)) * 1073741824.0);
@@ -9677,9 +8265,6 @@ int main(int argc, char** argv) {
         cfg.env_on = strata::program::batch_direct_slot::env_enabled(::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
         cfg.serve = o.serve;
         cfg.batch = o.batch;
-#if defined(STRATA_GPU_METAL)
-        cfg.metal = true;
-#endif
         cfg.split_same = split_same;
         cfg.pipeline_windows = o.pipeline_windows;
         {
@@ -9869,7 +8454,6 @@ int main(int argc, char** argv) {
             strata::core::ExpertCache::set_vmm(on);
         }
         kqp_dev0_vram_bytes = 0;   // KQP-TAKE: the outer one, not a shadow: the <= 26 GiB spec-batch rules (window packing, burst admission) read it
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8) {
             cudaDeviceProp kp{};
             if (cudaGetDeviceProperties(&kp, 0) == cudaSuccess)
@@ -9877,7 +8461,6 @@ int main(int argc, char** argv) {
             else
                 (void) cudaGetLastError();
         }
-#endif
         const auto pre_bds = eval_batch_direct_slot(false, false);
         if (pre_bds.active) {
             batch_direct_slot = true;
@@ -9934,12 +8517,10 @@ int main(int argc, char** argv) {
         bin.batch_mtp = mtp_on;
         bin.adapt_async = o.adapt_async != 0;
         { const char* ms = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP_SERIAL"); bin.mtp_serial = ms != nullptr && ms[0] != '\0' && ms[0] != '0'; }
-#if !defined(STRATA_USE_HIP)
         // NVIDIA, 2 cards: the pipelined groups by default (0.2.7); one serial group, the 0.2.1-0.2.6 default, with
         // STRATA_BATCH_GROUPS_NV_SERIAL=1 or STRATA_DEFAULTS=026 (batch_groups.hpp nv_serial_wanted)
         bin.nv_serial_faster = strata::program::batch_groups::nv_serial_wanted(::strata::program::RuntimeConfig::value("STRATA_BATCH_GROUPS_NV_SERIAL"),
                                                                               strata::qwen_defaults_026());
-#endif
         { const char* mp = ::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"); bin.mtp_piped = mp != nullptr && mp[0] != '\0' && mp[0] != '0'; }
         return strata::program::batch_groups::resolve(bin);
     };
@@ -9953,9 +8534,6 @@ int main(int argc, char** argv) {
         const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2");
         const bool off = e != nullptr && e[0] == '0';
         const bool forced = e != nullptr && e[0] != '0' && e[0] != '\0';
-#if defined(STRATA_GPU_METAL)
-        return false;   // (no per-slot drafters on Metal: one card, and the Metal drafter has no clones)
-#endif
         if (off || !(o.draft == "dflash2" && !o.draft_auto && o.batch >= 2 && o.serve && !split_same)) return false;
         if (forced || strata::comm::split_dflash2::enabled()) return true;
         // an explicit --draft dflash2 with --batch N turns the slots' drafts on (the launcher sends that pair only when the user picks DFlash2; --draft auto and the MTP
@@ -9980,14 +8558,6 @@ int main(int argc, char** argv) {
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
-#if defined(STRATA_GPU_METAL)
-        // #5674: a --batch-mtp window carries a slot's token AND its proposal, two rows of one slot; the Metal window runs one
-        // row per slot (each row advances that slot's running state) and refused such a window, which ended the engine at the
-        // first two requests that arrived together.  Plain batching runs; the drafts are left off until the Metal window can
-        // verify draft rows.
-        if (why == nullptr)
-            why = "the Mac (Metal) engine's batch windows take one row per request, so the slots run without draft rows (#5674)";
-#endif
         // the groups it would run with (the default gives way to it: one group; a number or auto given pipelines;
         // STRATA_PIPED_MTP with one slot per group: the pipelined groups draft)
         if (why == nullptr && !stages.empty() && batch_groups_for(true).groups > 1 && !batch_groups_for(true).mtp_piped)
@@ -10093,20 +8663,7 @@ int main(int argc, char** argv) {
     // the stock HIP path keeps the 16-row batch windows every other HIP build has: a 64-slot window with the switch off
     // stalled on an R9700 (p620 gate, --batch 64, no progress for 60 s), and 16 is what int-0232b runs there.
     const int batch_win_cap = [] {
-#if defined(STRATA_USE_HIP)
-        if (strata::core::kqp_amd_batch()) {
-            const int ov = strata::core::kqp_amd_win_cap();
-            if (ov > 0) return std::min(ov, (int) strata::kernels::kVerifyMaxT);
-            return (int) strata::kernels::kVerifyMaxT;
-        }
-        if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
-#endif
-#if defined(STRATA_GPU_METAL)
-        if ((int) strata::kernels::kVerifyMaxT > 8 && !strata::core::kqp_metal_enabled()) return 8;
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if ((int) strata::kernels::kVerifyMaxT > 64 && !strata::core::kqp_parallel_active()) return 16;
-#endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
     auto slots_in_windows = [&](int n) {
@@ -10185,19 +8742,9 @@ int main(int argc, char** argv) {
         // static slot sessions reserve the whole --max-context for every slot (1.55 GiB a slot at 128K), which on a 24 GB card at 3-4 slots takes the
         // expert cache from 10240 to 8138 slots and decode falls from 83 to 17 tok/s a chat (RTX 4090, v3 Compact).  STRATA_SLOT_KV_ELASTIC=0 keeps the
         // static sessions; the switch is quiet about a start that cannot use it (the rule below), as an unset one always was.
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_OPT) && defined(_WIN32)
-        // The HIP Qwen4-35B-A3B (q4_lite) build on Windows: the slots' K/V on demand as on NVIDIA (the HIP virtual memory works there: the solo elastic K/V grew and gave back in
-        // every start on a Windows R9700 and a Radeon 890M).  R9700 (Windows), Ultra, --batch 4: 8642 expert slots instead of 5194, aggregate 104-108 tok/s against
-        // 66-67; RX 7900 XT (Linux), Compact, --batch 4 (STRATA_SLOT_KV_ELASTIC=1): 10240 slots instead of 5386, x1.31 / x1.18 at 1K / 8K (LITE-OUT, KQP-AMD,
-        // R9700-DEC, 2026-12-17).  Linux keeps the static slots: the solo elastic K/V still faulted in 5 of 30 starts on the 7900 with 0.1.83.
-        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
-#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-        const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
-#else
         const bool kqp_kv_elastic = strata::core::kqp_parallel_active() &&
             ([] { const char* k = std::getenv("STRATA_KQP_PARALLEL_KV"); return k == nullptr || k[0] == '\0' || std::strcmp(k, "elastic") == 0; }());
         const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && (q4s_layout() || kqp_kv_elastic);
-#endif
         if (slot_kv_default) asked = true;
         if (asked && !shared_kv_arenas.empty()) {
             if (!slot_kv_default) std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");
@@ -10207,7 +8754,6 @@ int main(int argc, char** argv) {
             if (asked && !slot_kv_elastic && !slot_kv_default)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (requires one GPU, resident KV, VMM, no --vram-elastic/--peer-device)\n");
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         {
             const char* slot_gdn_env = std::getenv("STRATA_SLOT_GDN_ELASTIC");
             bool gdn_explicit = false;
@@ -10218,7 +8764,6 @@ int main(int argc, char** argv) {
             if (gdn_req && !slot_gdn_elastic && gdn_explicit)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_GDN_ELASTIC is off (requires single-GPU CUDA with VMM and no --vram-elastic/--peer-device)\n");
         }
-#endif
         if (slot_kv_elastic || slot_gdn_elastic) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
@@ -10316,14 +8861,9 @@ int main(int argc, char** argv) {
                                ((slim_env == nullptr || slim_env[0] == '\0') && !batch_direct_slot && o.batch >= 2);
         // STRATA_KQP_PARALLEL=1 (CUDA single-GPU): enable zero-copy D2D slot transfers + checkpoint pooling by default
         // (respecting explicit user overrides) so C8..C64 slot admissions never round-trip through host RAM.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (strata::core::kqp_parallel_active() && stages.empty() && !multi_gpu) {
             auto set_kqp_dflt = [](const char* k, const char* v) {
-#if defined(_WIN32)
-                if (std::getenv(k) == nullptr) _putenv_s(k, v);
-#else
                 setenv(k, v, 0);
-#endif
                 ::strata::program::RuntimeConfig::set_default(k, v);
             };
             set_kqp_dflt("STRATA_SLOT_COPY_DIRECT", "1");
@@ -10332,26 +8872,8 @@ int main(int argc, char** argv) {
             set_kqp_dflt("STRATA_CKPT_POOL_READY", "4");
             set_kqp_dflt("STRATA_SLOT_CKPT_MOVE", "1");
         }
-#endif
         // R9700 (STRATA_R9700_Q4=1): enable zero-copy D2D slot transfers + checkpoint pooling by default (respecting explicit user overrides)
         // and enforce context-aware VRAM slot admission so 100% of experts (10,240 / 10,240) remain VRAM-resident with zero eviction!
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if ((strata::core::r9700_q4_active() || strata::core::kqp_amd_batch()) && stages.empty() && !multi_gpu) {
-            auto set_r97_dflt = [](const char* k, const char* v) {
-#if defined(_WIN32)
-                if (std::getenv(k) == nullptr) _putenv_s(k, v);
-#else
-                setenv(k, v, 0);
-#endif
-                ::strata::program::RuntimeConfig::set_default(k, v);
-            };
-            set_r97_dflt("STRATA_SLOT_COPY_DIRECT", "1");
-            set_r97_dflt("STRATA_SLOT_COPY_BATCHSYNC", "1");
-            set_r97_dflt("STRATA_CKPT_POOL", "1");
-            set_r97_dflt("STRATA_CKPT_POOL_READY", "4");
-            set_r97_dflt("STRATA_SLOT_CKPT_MOVE", "1");
-        }
-#endif
         uint64_t bytes0 = 0;
         struct SlotKvVmmScope {
             bool on = false;
@@ -10423,56 +8945,6 @@ int main(int argc, char** argv) {
                     size_t total = 0;
                     return cudaMemGetInfo(&available, &total) == cudaSuccess;
                 };
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (strata::core::r9700_q4_active() && stages.empty() && !multi_gpu &&
-                    strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_BATCH_PRESERVE_EXPERTS", true)) {
-                    size_t fb_pre = 0;
-                    if (free_for_slots(fb_pre)) {
-                        const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
-                        uint64_t exp_bytes = 0;
-#if defined(STRATA_HAVE_Q4S)
-                        if (xl.sk && !xl.ebytes.empty()) {
-                            for (uint64_t eb : xl.ebytes) exp_bytes += eb;
-                        } else
-#endif
-                        {
-                            for (int64_t l = 0; l < g.n_layers; ++l)
-                                exp_bytes += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
-                        }
-                        exp_bytes += (exp_bytes >> 6);   // +1.5% guard/alignment
-#if defined(STRATA_HAVE_Q4S)
-                        // Q4S (.strata) packs have a pinned PCIe tier for cold experts; allow up to 15% cold spill
-                        // under high concurrency (C32/C64) rather than collapsing --batch N down to 2 slots.
-                        const uint64_t exp_keep = xl.sk ? (exp_bytes * 85ULL / 100ULL) : exp_bytes;
-#else
-                        const uint64_t exp_keep = exp_bytes;
-#endif
-                        const uint64_t pf_own = o.prefill_chunk > 0
-                            ? strata::prefill::Prefill::bytes_needed_owned(g, *sizing, o.prefill_chunk, true) : 0;
-                        const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 512) << 20;
-                        const uint64_t head_b = batch_df2_wanted ? (3328ULL << 20) : (1280ULL << 20);
-                        const uint64_t keep_free = exp_keep + pf_own + res_b + head_b;
-                        const uint64_t per_slot = bytes + (batch_df2_wanted ? (144ULL << 20) : 0ULL);
-                        if (per_slot > 0 && fb_pre > keep_free) {
-                            const int max_resident = std::max(2, (int) ((fb_pre - keep_free) / per_slot));
-                            if (max_resident < fit) {
-                                std::fprintf(stderr,
-                                    "strata generate: R9700 batch VRAM admission: capping resident slots %d -> %d "
-                                    "(%.2f GiB/slot, ctx=%lld) to preserve 100%% VRAM-resident experts (%.2f GiB) + %.2f GiB headroom\n",
-                                    fit, max_resident, (double) per_slot / 1073741824.0, (long long) o.max_context,
-                                    (double) exp_bytes / 1073741824.0, (double) (pf_own + res_b + head_b) / 1073741824.0);
-                                fit = max_resident;
-                            }
-                        } else if (per_slot > 0 && fb_pre <= keep_free && fit > 2) {
-                            std::fprintf(stderr,
-                                "strata generate: R9700 batch VRAM admission: tight VRAM (%.2f GiB free vs %.2f GiB expert+headroom); "
-                                "capping resident slots %d -> 2\n",
-                                (double) fb_pre / 1073741824.0, (double) keep_free / 1073741824.0, fit);
-                            fit = 2;
-                        }
-                    }
-                }
-#endif
                 // --batch with per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) on one card (owner, 2026-12-16: "Keep both chats
                 // running"): when the slots and their per-chat drafters do not both fit next to the solo drafter, head, prompt path,
                 // the person's reserve and a minimal expert cache, the per-chat drafters give way; the slots are never fewer
@@ -11169,15 +9641,8 @@ int main(int argc, char** argv) {
     // arena registers tens of GiB of host pages, like the drafter above - WDDM then refused the head's cudaMalloc on
     // a 16 GB card with the desktop on the iGPU ("native head upload: out of memory" with GiBs free).
     const strata::core::WeightRef* wo = wt.find("output.weight");
-#if defined(STRATA_GPU_METAL)
-    // The Metal window owns the output projection and vocabulary geometry; loading the CUDA-shaped Q6_K
-    // head here creates a second 417 MiB copy that no Metal path reads.
-    const int64_t n_vocab = g.n_vocab;
-    if (n_vocab <= 0) { std::fprintf(stderr, "strata generate: model vocabulary size is invalid\n"); return 1; }
-#else
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
-#endif
     strata::core::NativeHead native_head;
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -11319,65 +9784,6 @@ int main(int argc, char** argv) {
         const bool named = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
-#if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
-#if defined(__linux__)
-        // integrated gfx11 (kfd_quiet.hpp, LOAD): the hyper-connection check now, before the expert arena exists and before the warm
-        // thread starts, instead of in Verifier::init after the 7.7 GiB expert cache was allocated (it then finds it done).  Its
-        // result depends on the card and STRATA_HC_SPLIT only (random weights, compared bit for bit), so it is the same here.
-        if (named && strata::core::kfd_quiet::load_moves().hc_check_early) strata::kernels::fused_gr_check();
-#endif
-        // the first prompt's one-time hipBLAS library loads (about 2.5 s).
-        // #6254: on Windows HIP (observed on RX 9060 XT gfx1200 cold boots), running rocBLAS's first-ever
-        // code-object load on a background thread concurrently with main-thread HIP runtime calls (hipHostRegister /
-        // hipMalloc / hipMemGetInfo) causes 0xC0000005 in amdhip64_7.dll / rocblas.dll. Run synchronously on Windows
-        // HIP before arena/file-tier registration; keep async overlap on Linux HIP.
-#if defined(_WIN32)
-        if (named) strata::prefill::warm_gemm_libraries(dev);
-#else
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
-#endif
-        // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
-        // STRATA_HIP_WMMA=0 turns it off.)
-#if defined(_WIN32)
-        // #468 #461: which HIP runtime was loaded - the bundled one beside the exe, or an AMD driver's System32 copy
-        if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
-            char path[MAX_PATH] = {};
-            if (GetModuleFileNameA(h, path, MAX_PATH) > 0) {
-                std::fprintf(stderr, "strata generate: HIP runtime %s\n", path);
-                // #1261: the bundled runtime sits beside the exe, but Windows bound the import to another copy (the AMD
-                // driver's, in System32, was seen with a different build): kernels of this engine can then fail
-                // (hipErrorInvalidDeviceFunction in the prompt GEMMs).  Said, not changed - the import is bound before main.
-                char exe[MAX_PATH] = {};
-                if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
-                    std::string beside(exe);
-                    const size_t cut = beside.find_last_of("\\/");
-                    beside = (cut == std::string::npos ? std::string() : beside.substr(0, cut + 1)) + "amdhip64_7.dll";
-                    if (GetFileAttributesA(beside.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                        _stricmp(beside.c_str(), path) != 0) {
-                        std::fprintf(stderr, "strata generate: WARNING: the HIP runtime in use is not the bundled one beside "
-                                             "the engine (%s): if prompts fail with hipErrorInvalidDeviceFunction, tell the "
-                                             "maintainers with this log (#1261)\n",
-                                     beside.c_str());
-                        // #461: why the bundled one lost.  Its imports (rocm_kpack.dll and the C++ runtime) must be beside the
-                        // exe too; LoadLibraryEx on it with the search limited to its own folder says what is missing (126 =
-                        // a dependency).  A diagnostic only: the copy it loads is released at once and nothing is forced.
-                        SetLastError(0);
-                        HMODULE probe = LoadLibraryExA(beside.c_str(), nullptr,
-                                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                        const DWORD le = probe != nullptr ? 0 : GetLastError();
-                        if (probe != nullptr) FreeLibrary(probe);
-                        std::fprintf(stderr, "strata generate: the bundled runtime beside the engine %s (GetLastError %lu)%s\n",
-                                     probe != nullptr ? "loads on its own" : "does NOT load", (unsigned long) le,
-                                     le == 126 ? ": a DLL it imports is missing from the engine's folder (rocm_kpack.dll, "
-                                                 "msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll); run START-HERE.bat "
-                                                 "again (0.1.40.3 and later copy them)" : "");
-                    }
-                }
-            }
-        }
-#endif
-#else
         const int cc = strata::cc_of(p.major, p.minor);
         const bool vf_remap = !strata::emulated_cc() && strata::volta_forever_active() && p.major == 7 && p.minor == 5;
         std::fprintf(stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s%s\n", dev, name,
@@ -11411,7 +9817,6 @@ int main(int argc, char** argv) {
         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif  // STRATA_RTX30_CUDA
 #endif
-#endif
         const std::string e = strata::core::device_code_error();
         if (!e.empty()) {
             std::fprintf(stderr, "strata generate: this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
@@ -11435,63 +9840,13 @@ int main(int argc, char** argv) {
     const bool ram_fallback_resident_off = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ARENA_FALLBACK_RESIDENT"); return v != nullptr && v[0] == '0'; }();
     // The RAM-copy fallback leaves max(--ram-keep-gib, the safety headroom: 8 GiB on Windows, where the page trim of the copy needs the
     // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  ple_residency.hpp.
-#if defined(_WIN32)
-    constexpr bool kWindowsHost = true;
-#else
     constexpr bool kWindowsHost = false;
-#endif
     const uint64_t ram_fallback_headroom = [&] {
         std::optional<uint64_t> env_headroom;
         if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
-        (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
-        (int64_t) profile.size() >= g.n_layers * g.n_expert) {
-        const uint64_t host_tot = strata::platform::total_physical_memory();
-        const uint64_t gpu_free = strata::core::device_free_bytes();
-        const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
-        bool skip_dup_arena = false;
-        const char* skip_tag = "";
-#if defined(_WIN32)
-        const char* d1 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
-        cudaDeviceProp cv_prop{};
-        int cv_dev = 0;
-        const bool win_igpu_1151 = !(d1 != nullptr && d1[0] == '0') &&
-                                   cudaGetDevice(&cv_dev) == cudaSuccess &&
-                                   cudaGetDeviceProperties(&cv_prop, cv_dev) == cudaSuccess &&
-                                   cv_prop.integrated != 0 &&
-                                   strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
-        if (!win_igpu_1151) (void) cudaGetLastError();
-        if (strata::core::uma_carveout_all_vram_default(win_igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
-                                                        host_tot, gpu_free, exp_tot)) {
-            skip_dup_arena = true;
-            skip_tag = "gfx1151 carve-out mode";
-        }
-#endif
-        if (!skip_dup_arena && strata::core::halo_q4_active() && o.no_prefill_borrow && o.shared_expert_arena.empty() &&
-            exp_tot > 0 && exp_tot + (16ull << 30) <= gpu_free) {
-            bool ram_ok = true;
-#if !defined(_WIN32)
-            if (const auto avail = strata::core::available_host_bytes(); avail && exp_tot + (16ull << 30) > *avail)
-                ram_ok = false;
-#endif
-            if (ram_ok) {
-                skip_dup_arena = true;
-                skip_tag = "STRATA_HALO_Q4=1 zero-duplication UMA mode";
-            }
-        }
-        if (skip_dup_arena) {
-            std::fprintf(stderr, "strata generate: %s (%.1f GiB GPU free, %.1f GiB host RAM): "
-                                 "%.2f GiB of experts fit in GPU UMA; skipping duplicate host RAM arena\n",
-                         skip_tag, (double) gpu_free / 1073741824.0, (double) host_tot / 1073741824.0,
-                         (double) exp_tot / 1073741824.0);
-            o.mmap_experts = true;
-        }
-    }
-#endif
     for (bool again = true; again;) {
     again = false;
 #if defined(STRATA_HAVE_Q4S)
@@ -11557,35 +9912,11 @@ int main(int argc, char** argv) {
             const bool ub = src.set_unbuffered(o.ssd_experts ? 0 : o.resident_budget, why, o.ssd_experts);
             std::fprintf(stderr, "strata generate: the file tier reads %s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", why.c_str());
-#if defined(_WIN32)
-            // Unmap GGUF / experts.bin immediately so GPU xcache fill and 47+ GiB pin_cache_complement stream at full
-            // unmapped NVMe queue depth (10.4 GB/s vs 3.4 GB/s when NTFS serializes unbuffered reads on mapped files).
-            // If recheck_unbuffered later switches back to OS file cache, map_view() remaps the shards automatically.
-            if (ub && ::strata::program::RuntimeConfig::value("STRATA_KEEP_MAPPING") == nullptr) {
-                std::string dwhy;
-                const bool dropped = src.drop_mapping_verified(dwhy);
-                std::fprintf(stderr, "strata generate: the mapped view of the experts %s before startup load (%s)\n",
-                             dropped ? "is closed" : "stays open", dwhy.c_str());
-            }
-#endif
         } else if (const char* env = ::strata::program::RuntimeConfig::value("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0' &&
                    env[0] != '0') {
             std::fprintf(stderr, "strata generate: the file tier reads through the file cache (STRATA_UNBUFFERED_LOAD=%s "
                                  "ignored: without --resident-budget-gib the file cache holds the experts)\n", env);
         }
-#if defined(_WIN32)
-        // the GPU cache's fill and the RAM copy read unbuffered even so: through the mapping their pages sat in the
-        // working set beside the copy (end_startup_unbuffered below, once the copy is built).  Windows, experts.bin
-        if (o.resident_cpu_experts && !src.unbuffered()) {
-            std::string why;
-            if (src.begin_startup_unbuffered(why))
-                std::fprintf(stderr, "strata generate: the GPU cache's fill and the RAM copy read unbuffered (%s)\n",
-                             why.c_str());
-            else if (why.find("STRATA_STARTUP_UNBUFFERED") == std::string::npos)
-                std::fprintf(stderr, "strata generate: the GPU cache's fill and the RAM copy read through the mapping "
-                                     "(%s)\n", why.c_str());
-        }
-#endif
         // Linux I/O path: whole-blob preads instead of page faults, and the predicted experts of the next layers read
         // ahead on I/O threads while the current layer computes (see FileExpertSource::set_io_prefetch).  0.2.0: on by
         // default on Linux, with the decode gate (STRATA_IO_PF_GATE) and zero-copy page-cached experts
@@ -11593,12 +9924,10 @@ int main(int argc, char** argv) {
         // io prefetch + the gate: the GGUF read in place and (0.2.1) an experts.bin pack; zero-copy only for the GGUF in place
         const char* io_pf_env = ::strata::program::RuntimeConfig::value("STRATA_IO_PREFETCH");
         const bool io_pf_default = (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
-#if defined(__linux__)
         if ((io_pf_env == nullptr || io_pf_env[0] == '\0') && !io_pf_default && !src.linux_file_defaults() && !src.unbuffered())
             std::fprintf(stderr, "strata generate: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
                                  "for %.0f%% of the experts (it helps from 55%%: 32 GB-class RAM, decode +20..34%% measured); "
                                  "STRATA_IO_PREFETCH=1 turns it on anyway\n", src.cache_room_ratio() * 100.0);
-#endif
         if (io_pf_default || (io_pf_env != nullptr && std::atoi(io_pf_env) != 0)) {
             const char* th = ::strata::program::RuntimeConfig::value("STRATA_IO_PF_THREADS");
             src.set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
@@ -11628,17 +9957,6 @@ int main(int argc, char** argv) {
                 if (st != nullptr && std::atoi(st) != 0)
                     std::fprintf(stderr, "strata generate: note: STRATA_IO_PF_STAGE=1 (staging) measured faster only on a 32 GB-class "
                                          "box (+25%% on an RTX 3060, 32 GB); it was slower at 16 GB and on an iGPU (docs/DETAILS.md, file tier I/O)\n");
-#if defined(STRATA_USE_HIP)
-                int igpu_dev = 0;
-                cudaDeviceProp igpu_p{};
-                if (cudaGetDevice(&igpu_dev) == cudaSuccess && cudaGetDeviceProperties(&igpu_p, igpu_dev) == cudaSuccess &&
-                    igpu_p.integrated != 0 && o.adapt_every > 0 && o.adapt_swaps > 0)
-                    std::fprintf(stderr, "strata generate: WARNING: STRATA_IO_PREFETCH=1 with the adaptive tier on an AMD iGPU (%s): "
-                                         "GPU resets were seen with this combination under memory pressure (Radeon 780M); "
-                                         "--adapt-every 100000 avoided them. Continuing as asked.\n", igpu_p.gcnArchName);
-                else
-                    (void) cudaGetLastError();
-#endif
             }
         } else if (const char* sv = ::strata::program::RuntimeConfig::value("STRATA_IO_STATS"); sv != nullptr && std::atoi(sv) != 0) {
             src.set_io_stats(true);
@@ -11673,15 +9991,7 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pin_cand;   // the non-resident estimate, by decreasing rank, then the resident one
         size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
         const char* pn_env = ::strata::program::RuntimeConfig::value("STRATA_PIN_BY_NEED");
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
-        // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
-        const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
-                                         !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && !peer_on(o) &&
-                                         !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
-#else
         const bool pn_wddm_hip_default = false;
-#endif
         if ((pn_env != nullptr && pn_env[0] != '\0' && pn_env[0] != '0') || pn_wddm_hip_default) {
             const char* off_why = profile.empty() ? "it needs --expert-profile (the ranking)"
                                 : multi_gpu || peer_on(o) ? "not with a layer split or a peer GPU"
@@ -11842,7 +10152,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
-#if defined(__linux__)
         // integrated gfx11 under Linux: the experts are in the arena now; the model files' cached pages are a second copy.  The reads of
         // experts.bin gave theirs back as they went (drop behind); this is the call after it, for every file the start read: the arena's expert files,
         // the pack's dense.bin and embd.bin, the GGUF shards of --native (not the PLE table's: its rows are read directly).  The weights, the native
@@ -11858,7 +10167,6 @@ int main(int argc, char** argv) {
             const std::string line = strata::core::page_cache_drop::draft_line(outcome);
             if (!line.empty()) std::fprintf(stderr, "strata generate: %s\n", line.c_str());
         }
-#endif
         // A rate under ~0.2 GiB/s is not the hardware.  Task Scheduler / service contexts throttle this
         // read+fill about 24x (measured 0.05 vs 1.42 GiB/s for the same binary, args and cache state; the
         // scheduler's defaults - Below normal priority and a least-privilege token - were the only
@@ -11888,7 +10196,6 @@ int main(int argc, char** argv) {
             o.vram_reserve_mib = keep;
         }
     }
-#if defined(__linux__)
     // 0.1.43.1: on by default (STRATA_ADAPT_CALLBACK_WARMUP=0 turns it off).  Linux threads inherit the creator's CPU mask, and
     // the host pins itself to one CPU later; a callback thread the driver creates lazily after that would run on the
     // host's CPU and fight the host's spin-wait (985 us instead of 4 us per callback, #1964 #1975).  Windows CPU Sets are
@@ -11903,7 +10210,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: GPU host-callback thread started before host-core pinning\n");
         }
     }
-#endif
     const strata::core::CpuExpertsConfig cpu_exp_cfg = strata::core::parse_cpu_experts_env(
         !o.cpu_experts.empty() ? o.cpu_experts.c_str() : ::strata::program::RuntimeConfig::value("STRATA_CPU_EXPERTS"));
     if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed && cpu_exp_cfg.forced_threads > 0 && o.pool_workers <= 0) {
@@ -11962,15 +10268,6 @@ int main(int argc, char** argv) {
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session and the drafter");
-#if defined(STRATA_GPU_METAL)
-    // The Metal decode window owns the expert arena.  The shared ExpertCache is only for CUDA-shaped
-    // kernels; leave it empty unless the host-weight A/B explicitly restores the old allocations.
-    if (metal_window_slim) {
-        if (o.expert_cache != 0)
-            std::fprintf(stderr, "strata generate: shared --expert-cache is unused by the Metal window; no duplicate expert slots are allocated\n");
-        o.expert_cache = 0;
-    }
-#endif
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
@@ -12015,63 +10312,6 @@ int main(int argc, char** argv) {
             (void) cudaGetLastError();
             free_b = strata::core::device_free_bytes();
         }
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
-        {
-            cudaDeviceProp wp{};
-            int wd = 0;
-            size_t fb_w = 0, tb_w = 0;
-            if (cudaGetDevice(&wd) == cudaSuccess && cudaGetDeviceProperties(&wp, wd) == cudaSuccess &&
-                cudaMemGetInfo(&fb_w, &tb_w) == cudaSuccess) {
-#if !defined(STRATA_USE_HIP)
-                const bool tcc = wp.tccDriver != 0;
-#else
-                const bool tcc = false;
-#endif
-                wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
-                if (wddm_discrete && tb_w > 0) {
-                    const int w_res = strata::core::wddm_effective_reserve_mib(
-                        true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
-                        ::strata::program::RuntimeConfig::value("STRATA_WDDM_VRAM_FLOOR"));
-                    if (w_res > o.vram_reserve_mib) {
-                        std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
-                                             "so the driver does not page GPU memory to host RAM (#6128/#5915; "
-                                             "STRATA_WDDM_VRAM_FLOOR=0 or explicit --vram-reserve-mib N overrides)\n",
-                                     (double) tb_w / 1073741824.0, w_res, o.vram_reserve_mib);
-                        o.vram_reserve_mib = w_res;
-                    }
-                }
-            } else {
-                (void) cudaGetLastError();
-            }
-        }
-#endif
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
-        {   // An integrated GPU's "free VRAM" is system RAM (the BIOS carve-out plus the GTT pool, nearly all of the RAM when the kernel was told
-            // ttm.pages_limit), and the cache copies experts into that same RAM on top of the arena: sized from the pool alone it can ask for
-            // more than the OS has left, and the OOM killer takes the engine or the desktop.  So the AUTO size counts that RAM once: the
-            // cache gets at most what the OS reports available less a reserve for the desktop (include/strata/core/uma_cache.hpp).
-            // A recommendation: --expert-cache N is kept as asked, STRATA_UMA_RESERVE_GIB=0 gives the old sizing.
-            cudaDeviceProp up{};
-            int ud = 0;
-            strata::core::detail::HostMemory uh{};
-            if (cudaGetDevice(&ud) == cudaSuccess && cudaGetDeviceProperties(&up, ud) == cudaSuccess && up.integrated &&
-                strata::core::detail::host_available_memory(uh)) {
-                const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
-                const uint64_t room = strata::core::uma_cache_room_bytes((uint64_t) uh.available, reserve);
-                if (reserve > 0 && room < (uint64_t) free_b) {
-                    std::fprintf(stderr, "strata generate: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
-                                         "%.2f GiB available; %.2f GiB stay for the desktop, so the cache is sized from %.2f GiB "
-                                         "(STRATA_UMA_RESERVE_GIB changes the reserve, --expert-cache N sets the cache)\n",
-                                 (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
-                                 (double) reserve / 1073741824.0, (double) room / 1073741824.0);
-                    free_b = (size_t) room;
-                    uma_clamped = true;
-                }
-            } else {
-                (void) cudaGetLastError();
-            }
-        }
-#endif
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is
@@ -12087,34 +10327,6 @@ int main(int argc, char** argv) {
         // fit); and this is said, never silent.  The cache size changes no output bit.
         constexpr int kWddmAutoReserveMib = 2560;
         if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-            size_t fb_now = 0, tb_now = 0;
-            // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
-            // G16: and for a DISCRETE card only.  An integrated GPU (the device property, as the UMA sizing above reads it) shares the RAM with the budget's
-            // page-locked complement, which takes the freed room straight back: on a Strix Halo the floor left UD-Q4_K_XL no room for the prompt path (wddm_auto_reserve_mib)
-            cudaDeviceProp fl_prop{};
-            int fl_dev = 0;
-            const bool fl_integrated = cudaGetDevice(&fl_dev) == cudaSuccess && cudaGetDeviceProperties(&fl_prop, fl_dev) == cudaSuccess && fl_prop.integrated != 0;
-#if defined(STRATA_Q4_OPT)
-            // The Qwen4-35B-A3B (q4_lite) build on a discrete card of 28 GiB or more (Radeon AI PRO R9700): the WDDM floor above (1280 MiB) stays, the
-            // 2560 MiB on top of it goes.  Measured on a Windows R9700 driving a 4K desktop (1.1 GB of the card), Ultra, the elastic K/V: 9011 slots and
-            // 2634 MiB idle with the 2560 floor, 9580 / 1610 MiB with 1536, 9854 / 1098 MiB with 1024 (start-of-chat decode +4 %, 3 rounds, no paging);
-            // 512 left 510 MiB at the first request and Windows paged (decode 15-20 tok/s), as #1376 did (R9700-DEC, 2026-12-16).
-            const bool q4_big_card = !fl_integrated && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (28ull << 30);
-            if (q4_big_card)
-                std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on this %.0f GiB card (the "
-                                     "WDDM floor; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib, (double) tb_now / 1073741824.0);
-            if (!q4_big_card && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
-#else
-            if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
-#endif
-                strata::core::wddm_auto_reserve_mib(fl_integrated, (uint64_t) tb_now, o.vram_reserve_mib, kWddmAutoReserveMib) == kWddmAutoReserveMib) {
-                std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
-                                     "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
-                                     "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
-                o.vram_reserve_mib = kWddmAutoReserveMib;
-            }
-#endif
         }
         // Track 6A (v0.2.20): lower automatic non-vision reserve on Linux/TCC discrete <= 12.5 GiB GPUs to recover
         // ExpertCache slots. On Windows WDDM discrete GPUs, keep the WDDM free-VRAM safety floor (#6128/#5915).
@@ -12205,12 +10417,6 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
-        // #10791: discrete Linux HIP cards allocate HIP graphs + rocBLAS/hipBLASLt workspaces after the expert cache
-        // (~400-650 MiB on gfx12/RDNA4); pricing at least 512 MiB keeps the requested --vram-reserve-mib honest for Wayland/amdgpu.
-        if (!uma_clamped && !wddm_discrete && spill_discrete_gpu() && !strata::qwen_defaults_026())
-            late_mib = std::max<int64_t>(late_mib, int64_t{512});
-#endif
         // Streamed KV in --batch mode creates per-slot QSA stream_opt graph nodes; reserve modest
         // extra graph-instantiate headroom so tight cards never OOM on verify batch graph capture.
         if (o.kv_resident > 0 && o.batch >= 2)
@@ -12229,19 +10435,6 @@ int main(int argc, char** argv) {
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
         if (uma_clamped) uma_cache_cap_b = strata::core::uma_auto_cache_cap_bytes(slots, (int64_t) free_b, reserve, post_cache_late_b);   // #10935: actual UMA room after reserves (not slots * floor(avg_blob))
-#if defined(STRATA_GPU_METAL)
-        // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
-        // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
-        // a 32 GB Mac) only held the memory the arena and the prompt buffers need, left 85 MiB free at the first request, and was touched
-        // again after it was given back.  1500 slots is the cache the identity gates run with; --expert-cache N sets another.
-        constexpr int64_t kMetalAutoCacheSlots = 1500;
-        if (slots > kMetalAutoCacheSlots) {
-            std::fprintf(stderr, "strata generate: expert cache auto: %d slots, not %lld: on a Mac the engine reads its experts from its own arena and "
-                                 "this cache would only hold memory the arena and the prompt buffers need (--expert-cache N sets it)\n",
-                         (int) kMetalAutoCacheSlots, (long long) slots);
-            slots = kMetalAutoCacheSlots;
-        }
-#endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
             o.expert_cache >= g.n_layers * g.n_expert) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
@@ -12258,26 +10451,6 @@ int main(int argc, char** argv) {
                              "draft head%s) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
                      late_note.c_str(), o.expert_cache);
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
-        // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
-        // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
-        // for nearly all RAM (PR #895). A warning, not a cap: the cache stays as asked, and --expert-cache N chooses.
-        {
-            cudaDeviceProp apu_prop{};
-            int apu_dev = 0;
-            strata::core::detail::HostMemory hm{};
-            if (cudaGetDevice(&apu_dev) == cudaSuccess && cudaGetDeviceProperties(&apu_prop, apu_dev) == cudaSuccess &&
-                apu_prop.integrated && strata::core::detail::host_available_memory(hm)) {
-                const int64_t host_headroom = (int64_t) strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());   // the OS, the desktop and request-time CPU work
-                const int64_t cache_b = (int64_t) o.expert_cache * blob;
-                if (cache_b > (int64_t) hm.available - host_headroom)
-                    std::fprintf(stderr, "strata generate: WARNING: this GPU shares system RAM, and the cache above (%.2f GiB) is "
-                                         "more than the host memory available now (%.2f GiB) less 4 GiB for the OS: the system may "
-                                         "run out of memory; --expert-cache N sets the cache by hand\n",
-                                 (double) cache_b / 1073741824.0, (double) hm.available / 1073741824.0);
-            }
-        }
-#endif
         // SHORT OF VRAM: A LOAN THAT LEAVES LESS.  The prompt path borrows cache slots for its buffers and the cache keeps 128 behind; a card whose cache stays smaller
         // than that (8 GB NVIDIA, 128K: 112-212 slots) used to be squeezed by lowering the reserve to give the cache its 326 working slots, which left 100 MiB
         // free and stopped the first long prompt ("mmq: out of memory"), or gave the prompt path its own 600 MiB of buffers on top and stopped with "do not
@@ -12539,7 +10712,6 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
         // buffers, and every lent slot's expert was read again from the host during each chunk.  When the card holds EVERY
         // expert of the profile and still has room for the path's own buffers (the chunk the loan would have used, 8192)
@@ -12552,11 +10724,7 @@ int main(int argc, char** argv) {
         // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
         // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
         const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
-#if defined(_WIN32)
-        const bool nb_batch = false;
-#else
         const bool nb_batch = o.prefill_auto && o.batch >= 2;
-#endif
         // GB10 (sm_121, 119 GiB unified memory): in single-stream --serve as well, borrowing cache slots forces 0.9-11.2 GB
         // of host expert streaming + refills per prompt while ~23 GiB remains free; keeping own 8192-token buffers measured
         // +39% (512 tok), +19% (4K tok), +6% (16K tok) prompt speed with 0 MB expert I/O and bit-identical output.
@@ -12604,9 +10772,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-#endif
     }
-#if !defined(STRATA_GPU_METAL)
     // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
     // (or --no-prefill-borrow) disabled slot lending, check free VRAM left after the expert cache and reserve.
     // If idle VRAM comfortably holds a larger owned chunk (leaving >= 4 GiB free for MXFP8 slab + verify + KV),
@@ -12663,71 +10829,10 @@ int main(int argc, char** argv) {
             }
         }
     }
-#endif
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-    // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
-    // rule of the Strix Halo on Windows (0.2.8, above) for this class.  Every lent slot is copied back from the host arena after each
-    // prompt: 1,967 slots (2.53 GiB) on p2006, +1.1-1.4 s on every short prompt with the arena unregistered (11-15).  Decided HERE,
-    // after the cache was sized as with a loan, so the cache keeps the slots it gets today (--expert-cache N or the auto size); the
-    // own buffers then must fit in what the driver reports free beside it (AUTO NO-BORROW's arithmetic), else the loan stays.  The
-    // chunk is the one the loan would have used (no drop to 2,048).  Off by default (kNoLendDefaultOn); STRATA_KFD_QUIET_LEND=1 turns
-    // it on, =0 or STRATA_PREFILL_BORROW=1 keeps the loan.
-    if (pf_borrow && o.prefill_chunk > 0 &&
-        strata::core::kfd_quiet::lend_rule_on(strata::core::kfd_quiet::class_flag().load(std::memory_order_relaxed), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"),
-                                              ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_LEND"), ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW"))) {
-        const bool one_gpu = !multi_gpu && stages.empty() && !peer_on(o) &&
-                             std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
-        uint64_t cache_b = 0;
-        if (!sized_slots.empty())
-            for (const int64_t sb : sized_slots) cache_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-        else
-            cache_b = (uint64_t) std::max(o.expert_cache, 0) * (uint64_t) nibble_max_slot_bytes();
-        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
-        const size_t fb = strata::core::device_free_bytes();
-        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-        const strata::core::kfd_quiet::NoLend nl = strata::core::kfd_quiet::no_lend_pick(true, pf_borrow, one_gpu, o.prefill_chunk, room_mib, own_mib);
-        if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-            std::fprintf(stderr, "strata trace: kfd quiet: prompt path without a loan: %s (own buffers %lld MiB for a %lld-token chunk, %lld MiB free "
-                                 "beside the %d-slot cache and the %d MiB reserve, %lld kept)\n",
-                         nl.no_lend ? "yes" : !one_gpu ? "no, not one GPU" : !nl.fits ? "no, they do not fit" : "no",
-                         (long long) own_mib, (long long) o.prefill_chunk, (long long) room_mib, o.expert_cache, o.vram_reserve_mib,
-                         (long long) strata::core::kfd_quiet::kNoLendKeepMib);
-        if (nl.no_lend) {
-            o.no_prefill_borrow = true;
-            pf_borrow = false;
-            o.prefill_auto = false;
-            o.prefill_chunk = nl.chunk;
-        }
-    }
-    // STRATA_R9700_Q4 (gfx1201, discrete >=30 GiB): when free VRAM beside the expert cache easily fits the prompt
-    // path's own buffers (+3 GiB headroom), keep all resident experts in VRAM instead of borrowing & refilling slots
-    // every request (-1.93 s at 128K in --serve, 100% bit-exact!). STRATA_R9700_Q4_PF_NO_BORROW=0 restores the loan.
-    if (pf_borrow && o.prefill_chunk > 0 && !multi_gpu && stages.empty() && !peer_on(o) &&
-        std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }) &&
-        strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_NO_BORROW", true)) {
-        uint64_t cache_b = 0;
-        if (!sized_slots.empty())
-            for (const int64_t sb : sized_slots) cache_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-        else
-            cache_b = (uint64_t) std::max(o.expert_cache, 0) * (uint64_t) nibble_max_slot_bytes();
-        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
-        const size_t fb = strata::core::device_free_bytes();
-        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-        if (room_mib >= own_mib + 3072) {
-            std::fprintf(stderr, "strata generate: R9700 prompt path keeps its own buffers (%lld MiB for %lld-token chunk, %lld MiB free beside %d-slot cache): no cache loan\n",
-                         (long long) own_mib, (long long) o.prefill_chunk, (long long) room_mib, o.expert_cache);
-            o.no_prefill_borrow = true;
-            pf_borrow = false;
-            o.prefill_auto = false;
-        }
-    }
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
     // 0.2.10.1 (round0212 item 7): the FP16 weight cache is on when the engine runs batch slots on Linux CUDA.  Bit-exact against the uncached
     // form (gemm_w16_parity, greedy identity 12/12, first-token KL 0); +3.8% (c=1) .. +6.6% (c=8) total tokens/s on l620.  It takes only VRAM beyond
     // 3 GiB kept free; STRATA_PF_W16_CACHE_MIB=0 turns it off, =N is an explicit budget.
     if (o.batch >= 2) strata::prefill::Gemm::set_w16_auto_default(true);
-#endif
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
     // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable
     // per-card arenas).  Anything else keeps the one cudaMalloc, said once.
@@ -12736,9 +10841,6 @@ int main(int argc, char** argv) {
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(STRATA_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
-#endif
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
@@ -12817,13 +10919,6 @@ int main(int argc, char** argv) {
                 // so with a small page file the cache's one big cudaMalloc fails while the VRAM is free.  An auto
                 // cache then tries three quarters of the size, a few times, instead of stopping the engine.
                 char commit[96] = "";
-#if defined(_WIN32)
-                MEMORYSTATUSEX ms{};
-                ms.dwLength = sizeof ms;
-                if (GlobalMemoryStatusEx(&ms))
-                    std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
-                                  (double) ms.ullAvailPageFile / 1073741824.0);
-#endif
                 if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
                     ++failed;
                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
@@ -12831,11 +10926,6 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-#if defined(_WIN32)
-                std::fprintf(stderr, "strata generate: on Windows the graphics card's memory also needs room in the page "
-                                     "file: set it to \"System managed\" (System > About > Advanced system settings > "
-                                     "Performance > Advanced > Virtual memory), or lower --expert-cache\n");
-#endif
                 return 1;
             }
             if (!auto_cache || attempt - failed >= 6) break;
@@ -12901,12 +10991,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
         }
     }
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-    // integrated gfx11 (kfd_quiet.hpp, LOAD): the expert cache's GPU memory was just allocated (7.7 GiB on a 780M) and the kernel moves
-    // pages after such a step; the profile fill, the graph capture and the first GPU work wait until the process's KFD eviction
-    // counter has been quiet for 2 s (at most 10 s; nothing where the counter cannot be read; STRATA_NO_KFD_SETTLE=1 also turns it off)
-    if (strata::core::kfd_quiet::load_moves().settle_after_cache) strata::core::kfd_settle::settle_before_ready();
-#endif
     // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
@@ -12996,13 +11080,8 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r) wave_bytes[r] = (size_t) src.max_role_region_bytes(r) + 2 * 4096;
             for (int p = 0; p < 2; ++p)
                 for (int r = 0; r < 3; ++r) {
-#if defined(_WIN32)
-                    wave_bufs[p][r] = (uint8_t*) VirtualAlloc(nullptr, wave_bytes[r], MEM_COMMIT | MEM_RESERVE,
-                                                               PAGE_READWRITE);
-#else
                     void* pbuf = nullptr;
                     wave_bufs[p][r] = posix_memalign(&pbuf, 4096, wave_bytes[r]) == 0 ? (uint8_t*) pbuf : nullptr;
-#endif
                 }
             bool oom = false;
             for (int p = 0; p < 2 && !oom; ++p)
@@ -13010,11 +11089,7 @@ int main(int argc, char** argv) {
             if (oom) {
                 for (int p = 0; p < 2; ++p)
                     for (int r = 0; r < 3; ++r) {
-#if defined(_WIN32)
-                        if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
-#else
                         free(wave_bufs[p][r]);
-#endif
                         wave_bufs[p][r] = nullptr;
                     }
                 wave_fill = false;
@@ -13045,11 +11120,7 @@ int main(int argc, char** argv) {
             auto free_wave_bufs = [&]() {
                 for (int p = 0; p < 2; ++p)
                     for (int r = 0; r < 3; ++r) {
-#if defined(_WIN32)
-                        if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
-#else
                         free(wave_bufs[p][r]);
-#endif
                         wave_bufs[p][r] = nullptr;
                     }
             };
@@ -15376,19 +13447,7 @@ int main(int argc, char** argv) {
     auto kvg_return_from_slot = [&](int64_t& slots_back) -> bool {
         slots_back = 0;
         if (kvg.spare.empty()) return true;
-#if defined(STRATA_USE_HIP)
-        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
-            true,
-#if defined(_WIN32)
-            true,
-#else
-            false,
-#endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
-        const bool can_remap_cache = !hip_keep_kv;
-#else
         constexpr bool can_remap_cache = true;
-#endif
         if (can_remap_cache && kvg.from_cache && kvg.lo < kvg.top) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
@@ -15462,14 +13521,6 @@ int main(int argc, char** argv) {
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT) && !defined(_WIN32)
-        // Linux HIP, the Qwen4 build: nothing in flight (the conversation parks' copies included) when the grow starts; with the residency table
-        // moved before the unmap below and only the scale arrays zeroed (layer.cpp pool_grow) an RX 7900 XT went from 4 faults in 30 starts to 0 in 30
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata: the device reported an error before the K/V grew: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-#endif
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
@@ -15570,14 +13621,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT) && !defined(_WIN32)
-            // Linux HIP, the Qwen4 build: the residency table stops pointing at the given-up slots BEFORE their chunks are unmapped (see above)
-            if (gave > 0 && (cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-                             cudaDeviceSynchronize() != cudaSuccess)) {
-                std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-#endif
             {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -15585,12 +13628,8 @@ int main(int argc, char** argv) {
                     if (r.mapped(c))
                         if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
             }
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT) && !defined(_WIN32)
-            if (false) {   // (uploaded before the unmap above)
-#else
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-#endif
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -15630,20 +13669,6 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
-#if defined(STRATA_USE_HIP)
-        // #7884 / #10938: on Linux ROCm, unmapping grown K/V chunks and remapping them back into the expert cache
-        // triggers UTCL2 page faults on the next SDMA/shader write (e.g. immediately after conversation-cache park).
-        // Keep grown K/V chunks mapped like q4lite (`STRATA_Q4_ELASTIC_KEEP=0` restores hand-back).
-        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
-            true,
-#if defined(_WIN32)
-            true,
-#else
-            false,
-#endif
-            ::strata::program::RuntimeConfig::value("STRATA_Q4_ELASTIC_KEEP"));
-        if (hip_keep_kv) return true;
-#endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
@@ -15742,15 +13767,6 @@ int main(int argc, char** argv) {
     // from the same table.  The pipelined decode loop (--pipeline-windows 2) has windows in flight at every tick:
     // there the steps that overwrite something a window may still read wait for those windows (see adapt_tick);
     // STRATA_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead.
-    if (o.adapt_async) {   // Windows with an AMD card: refused unless STRATA_WIN_HIP_RISKY=1 (a display-driver reset on an RX 7900 XTX); everywhere else unchanged
-        const auto verdict = strata::core::win_hip_risky_decide(true, kWinHip, kHipBuild, ::strata::program::RuntimeConfig::value("STRATA_WIN_HIP_RISKY"));
-        if (verdict == strata::core::WinHipRisky::Refuse) {
-            std::fprintf(stderr, "%s\n", strata::core::win_hip_refused_line("--adapt-async 1").c_str());
-            o.adapt_async = 0;
-        } else if (verdict == strata::core::WinHipRisky::AllowWithWarning) {
-            std::fprintf(stderr, "%s\n", strata::core::win_hip_warning_line("--adapt-async 1").c_str());
-        }
-    }
     auto adapt_async_off = [&](const char* why) {
         std::fprintf(stderr, "strata generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
         o.adapt_async = 0;
@@ -15762,9 +13778,7 @@ int main(int argc, char** argv) {
         strata::core::AdaptAsyncAuto aa;
         aa.flag = o.adapt_async_given;
         aa.env = strata::core::adapt_async_env();
-#if !defined(STRATA_USE_HIP)
         aa.cuda = true;
-#endif
         aa.serve = o.serve;
         aa.adaptive = o.adapt_every > 0 && o.adapt_swaps > 0;
         aa.arena = srcp == &arena_src;
@@ -15856,11 +13870,7 @@ int main(int argc, char** argv) {
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
         (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
-#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
-    constexpr bool serve_share_cuda_build = false;
-#else
     constexpr bool serve_share_cuda_build = true;
-#endif
     const bool serve_share_layout = strata::prefill::share_rules::default_share_layout(
         (int) stages.size(), multi_gpu,
         strata::prefill::share_rules::split_share_env_of(::strata::program::RuntimeConfig::value("STRATA_SPLIT_CPU_SHARE")),
@@ -16035,43 +14045,10 @@ int main(int argc, char** argv) {
             }
             src.set_extra_drop_files(std::move(drop));
         }
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // BATCH SLOTS ON THE STRIX HALO: every session (the main one and each slot) pins its streamed K/V for the whole context, and with the RAM copy of experts
-        // that is the page-locked memory of the start.  4 slots at 131,072 tokens with the usual 38 GiB budget (20.33 GiB of complement) stopped inside the prompt
-        // path, and with 18 GiB the OS ran out of page-locked memory; 15 GiB started and served.  So here the RAM copy is cut to what leaves complement + pinned K/V
-        // at the level of the largest start that worked (include/strata/core/uma_cache.hpp, with the job ids); the experts left out are read from the SSD.  Context,
-        // slot count and prompt chunk are untouched.  Only with --batch 2 or more, so a single request is as before.  STRATA_UMA_PIN_CAP=0: the RAM budget stays as set (the way back).
-        // The line below is printed after the pin, and only when the cap really left experts out (the RAM copy filled up to it): with 2 slots (12.47 GiB of complement) and
-        // 3 slots (16.40 GiB) the whole complement is under the cap, nothing is cut and the start is as before (strix-20261112-1952-001f printed the line there).
-        // The cap has no floor that turns into a refusal (owner, 11-12: "we should allow people to start, even if its read by ssd"): with so many slots that their K/V alone is over
-        // the level the cap is 0 and the RAM copy is empty (budget 1 byte: 0 would mean "no limit"); every expert the GPU cache does not hold is read from the SSD, and the start goes on.
-        bool uma_cap_applied = false;
-        uint64_t uma_cap = 0;
-        const char* const uma_pin_cap = ::strata::program::RuntimeConfig::value("STRATA_UMA_PIN_CAP");
-        if (o.batch >= 2 && o.prefill_own_keep_chunk && o.resident_budget > 0 && !(uma_pin_cap != nullptr && uma_pin_cap[0] == '0')) {
-            const uint64_t kv = strata::core::qsa_kv_host_bytes();
-            uma_cap = strata::core::uma_pinned_complement_cap_bytes(kv);
-            const uint64_t budget = strata::core::uma_pinned_complement_budget_bytes(kv);
-            if (o.resident_budget > budget) {
-                uma_cap_applied = true;
-                o.resident_budget = budget;
-            }
-        }
-#endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
-        if (uma_cap_applied && resident_ok && src.resident_bytes() + (16ull << 20) >= uma_cap) {
-            if (uma_cap == 0)
-                std::fprintf(stderr, "strata: %d requests at once: the experts are read from the SSD when needed so that everything fits in this PC's memory (STRATA_UMA_PIN_CAP=0 keeps the RAM budget as set)\n", o.batch);
-            else
-                std::fprintf(stderr, "strata: %d requests at once: %.1f GiB of experts are kept in RAM so that everything fits in this PC's memory; the rest are read from the SSD when needed (STRATA_UMA_PIN_CAP=0 keeps the RAM budget as set)\n",
-                             o.batch, (double) uma_cap / 1073741824.0);
-        }
-#endif
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // #467: the whole complement does not fit - keep what does, the hottest by the profile, through the #403
@@ -16204,7 +14181,6 @@ int main(int argc, char** argv) {
         // copy is built, decide again from the RAM it really holds and the expert bytes outside it (on a 96 GB PC
         // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
         // unbuffered reads exist there
-#if defined(_WIN32) || defined(__linux__)
         if (o.mmap_experts && o.resident_budget > 0 && !startup_kept) {
             std::string why;
             const bool was = src.unbuffered();
@@ -16236,7 +14212,6 @@ int main(int argc, char** argv) {
                              pd ? "go unbuffered (STRATA_PROMPT_DIRECT=1)" : ("stay buffered: " + pw).c_str());
             }
         }
-#endif
     }
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
@@ -16254,7 +14229,6 @@ int main(int argc, char** argv) {
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
-#if defined(__linux__)
     // Opt-in STRATA_EVICT_VRAM_PAGE_CACHE=1|auto (#9059): after GPU expert caches finish uploading, evict
     // the Linux host page-cache pages backing VRAM-resident GGUF/pack byte ranges via madvise(MADV_DONTNEED)
     // + posix_fadvise(POSIX_FADV_DONTNEED) (clean-room pattern credited to MIT PcificLtd/perence flat_image.rs).
@@ -16405,7 +14379,6 @@ int main(int argc, char** argv) {
                          (double) avail_before / GiB, (double) auto_thresh / GiB);
         }
     }
-#endif
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
@@ -16491,26 +14464,6 @@ int main(int argc, char** argv) {
         // STRATA_PREFILL_CPU_SHARE the staged-chunk limit before the chunk below sizes the loans (bytes_needed reads it)
         // #1607: Windows, the commit limit (RAM + page file) is what ends the engine silently; compare what this run plans
         // to allocate on the host from here (the conversation cache, checkpoints) with the commit that is left
-#if defined(_WIN32)
-        {
-            MEMORYSTATUSEX cs{};
-            cs.dwLength = sizeof cs;
-            if (GlobalMemoryStatusEx(&cs)) {
-                const uint64_t planned = (o.prompt_cache > 0 ? (uint64_t) std::max<int64_t>(o.conversation_cache_mib, 0) << 20 : 0) +
-                                         (2ull << 30);   // checkpoints and prompt staging
-                // #5742: a page file still below its maximum grows when more is committed: that room counts too
-                const uint64_t grow = strata::platform::commit_growth((uint64_t) cs.ullTotalPhys);
-                const auto cv = strata::platform::host_limits::commit_verdict(
-                    strata::platform::commit_available((uint64_t) cs.ullAvailPageFile, grow),
-                    strata::platform::commit_available((uint64_t) cs.ullTotalPageFile, grow), planned, 4ull << 30);
-                std::fprintf(stderr, "strata serve: Windows commit: %.1f GiB left of a %.1f GiB limit (RAM + page file)",
-                             (double) cs.ullAvailPageFile / 1073741824.0, (double) cs.ullTotalPageFile / 1073741824.0);
-                if (grow > 0) std::fprintf(stderr, "; the page files may grow by %.1f GiB more", (double) grow / 1073741824.0);
-                std::fputc('\n', stderr);
-                if (cv.warn) std::fprintf(stderr, "strata serve: %s\n", cv.text.c_str());
-            }
-        }
-#endif
         // STRATA_PREFILL_CPU_SHARE_BATCH=1 (opt-in): the prompt path gets the pool beside batch slots too; a read takes the
         // share only while no slot decodes (set_share_blocked before each read), since the slots' windows use the pool
         const bool share_batch = share_batch_env;
@@ -16703,11 +14656,7 @@ int main(int argc, char** argv) {
             // read the same prompt 9-50% sooner (RESULTS-DF2MEM.md); the chunk is then sized again for that layout.  One CUDA card, a native pack, an auto
             // chunk; STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by the user win; STRATA_PF_SMALL=0 turns the rule off.
             if (chunk > 0 && o.prefill_auto && !multi_gpu && stages.empty() && !(::strata::program::RuntimeConfig::value("STRATA_PF_SMALL") != nullptr && ::strata::program::RuntimeConfig::value("STRATA_PF_SMALL")[0] == '0')) {
-#if defined(STRATA_USE_HIP)
-                constexpr bool pf_small_hip = true;
-#else
                 constexpr bool pf_small_hip = false;
-#endif
                 const char* fe = ::strata::program::RuntimeConfig::value("STRATA_PF_FUSED");
                 const char* le = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_LAYER_MAJOR");
                 // STRATA_PF_FUSED "set by the user": a build without MMQ puts STRATA_PF_FUSED=1 into the environment itself before main (prefill.cpp, own_only_switches.hpp),
@@ -16777,11 +14726,7 @@ int main(int argc, char** argv) {
                     // (pf_fused_override.hpp), unless STRATA_PF_SMALL_FUSED=0 keeps MMQ's kernels there as before (a build without MMQ has none: always the fused kernels)
                     if (pp.fused_off) strata::prefill::pf_fused_override().store(strata::prefill::own_only_build() || strata::prefill::small_card_kernels_on(::strata::program::RuntimeConfig::value("STRATA_PF_SMALL_FUSED")) ? strata::prefill::kPfFusedKernelsOnly : 0);
                     if (pp.layer_major) {
-#if defined(_WIN32)
-                        _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "1");
-#else
                         setenv("STRATA_PREFILL_LAYER_MAJOR", "1", 0);
-#endif
                     }
                     chunk = scan(nullptr);
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -16790,11 +14735,7 @@ int main(int argc, char** argv) {
                     if (chunk <= 0) {   // the unfused layout's buffers do not fit anywhere: keep the default path as it was
                         strata::prefill::pf_fused_override().store(-1);
                         if (pp.layer_major) {
-#if defined(_WIN32)
-                            _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "");
-#else
                             unsetenv("STRATA_PREFILL_LAYER_MAJOR");
-#endif
                         }
                         chunk = scan(nullptr);
                         std::fprintf(stderr, "strata serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
@@ -17034,15 +14975,6 @@ int main(int argc, char** argv) {
                                  "%lld MiB free\n",
                          (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (long long) (free_b >> 20));
         }
-#if defined(STRATA_GPU_METAL)
-        // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
-        // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
-        // Prefill has no borrowed layout) and long ones refill "lent" slots through a copy into device allocations the Metal window had given back.
-        for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; }
-        lend_first = -1;
-        borrow = nullptr;
-        borrow_bytes = 0;
-#endif
         // STRATA_MTP_ROOM_MIN=TOKENS (opt-in): a request that READS at least TOKENS prompt tokens (0: every request)
         // points the prompt path's ring AT the MTP drafter's 512 routed experts - 708 MB that only the DECODE reads
         // (record_rest; the prompt's own passes, record_front's K/V and the prompt path's Prefill::draft_kv, run the
@@ -18075,13 +16007,7 @@ int main(int argc, char** argv) {
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
         namespace exec = strata::execution;
-#if defined(STRATA_GPU_METAL)
-        constexpr auto platform = exec::Backend::metal;
-#elif defined(STRATA_USE_HIP)
-        constexpr auto platform = exec::Backend::hip;
-#else
         constexpr auto platform = exec::Backend::cuda;
-#endif
         const exec::BackendCapabilities execution_caps{
             platform, strata::kernels::kVerifyMaxT, strata::kernels::kBatchMaxSlots,
             o.batch > 0, true, alignof(float)};
@@ -18394,11 +16320,7 @@ int main(int argc, char** argv) {
         const strata::core::ParkPoolPlan park_plan = strata::core::park_pool_plan(cache_mib_now, park_ckpt_bytes);
         // the checkpoint pool: on by default in a single-stage serve with a cache (STRATA_CKPT_POOL=0 turns it off), as before when asked for
         // or when STRATA_SLOT_CKPT_MOVE needs it; the count of ready checkpoints is the plan's unless STRATA_CKPT_POOL_READY says
-#if defined(STRATA_GPU_METAL)
-        constexpr bool ckpt_default_build = false;   // (the Mac engine keeps its own behaviour: not gated there, so not changed by the default)
-#else
         constexpr bool ckpt_default_build = true;
-#endif
         const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
@@ -18488,11 +16410,7 @@ int main(int argc, char** argv) {
             if (!config_fp) {
                 strata::core::SessionConfig c;
                 c.engine_version = STRATA_VERSION;
-#if defined(STRATA_USE_HIP)
-                c.backend = "hip";
-#else
                 c.backend = "cuda";
-#endif
                 c.kv = o.kv;
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;
@@ -19710,9 +17628,6 @@ int main(int argc, char** argv) {
         moe_in.auto_device_hits   = auto_device_hits_env;
         moe_in.pcie_frac_old      = pfd_old_serve;
         moe_in.k_rule_on          = k_rule_serve;
-#if defined(STRATA_USE_HIP)
-        moe_in.hip_build          = true;
-#endif
         moe_in.fallback_pcie_frac = o.pcie_frac;
         moe_in.thr.share_ceiling  = pcie_share_max();
         const strata::core::CpuMoeActivationPlan moe_plan = strata::core::plan_cpu_moe_activation(moe_in);
@@ -19926,11 +17841,7 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
         const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
-#else
         constexpr bool rdna23_no_pcie = false;
-#endif
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
                                                : (fetch_off == nullptr);
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
@@ -20141,11 +18052,7 @@ int main(int argc, char** argv) {
                 // int: the first request stopped with "copies for layer 45 never landed".  STRATA_ADAPT_SIGNAL=copy asks
                 // for the stream-ordered copy there too (the enqueue then flushes the stream), =host everywhere.
                 const char* asig = ::strata::program::RuntimeConfig::value("STRATA_ADAPT_SIGNAL");
-#if defined(_WIN32)
-                const bool sig_copy = asig != nullptr && asig[0] == 'c';
-#else
                 const bool sig_copy = !(asig != nullptr && asig[0] == 'h');
-#endif
                 if (aov_why == nullptr && !sig_copy)
                     std::fprintf(stderr, "strata serve: adaptive overlap signal: host functions%s\n",
                                  asig == nullptr ? " (the Windows default, #2188; STRATA_ADAPT_SIGNAL=copy: a stream-ordered copy)" : "");
@@ -21188,12 +19095,6 @@ int main(int argc, char** argv) {
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
-#if defined(STRATA_GPU_METAL)
-            (void) why;
-            strata::metal_engine::save_expert_profile();
-            profile_saved_at = Clock::now();
-            return;
-#endif
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
@@ -21247,12 +19148,8 @@ int main(int argc, char** argv) {
                         return true;
                     }
                     scanned = buf.size();
-#if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
-#else
                     const ssize_t n = ::read(0, chunk, sizeof chunk);
                     if (n < 0 && errno == EINTR) continue;
-#endif
                     if (n <= 0) {
                         if (buf.empty()) return false;
                         out.swap(buf);
@@ -21282,105 +19179,9 @@ int main(int argc, char** argv) {
             st->eof = true;
             st->cv.notify_one();
         }).detach();
-#if defined(STRATA_GPU_METAL)
-        // The streamed arena follows spare memory (mem_spare: free memory over the headroom) in 1 GB chunks, between
-        // requests every 100 ms (next_line) and during them at token boundaries (the token hook): short of the headroom,
-        // as many chunks as the shortfall needs go at once; more than one chunk plus 1 GB spare for 1 s, chunks come back:
-        // one near the limit, up to four with plenty spare (step). A grow never takes spare from above the band to below
-        // zero: no hold, cap or back-off, and nothing but memory is measured. STRATA_METAL_IDLE_RELEASE_MS shrinks it to
-        // its decode core after that long idle and holds it there until a request.
-        bool idle_released = false;
-        bool arena_released = false;   // an arena that is not elastic, or a resident model, given back while idle
-        constexpr int64_t kChunk = 1ll << 30, kBand = kChunk + 1000000000ll;
-        const auto kRoomy = std::chrono::seconds(1);
-        auto shortfall = [](int64_t spare) { return (uint64_t) ((-spare + kChunk - 1) / kChunk * kChunk); };
-        auto step = [](int64_t spare) { return (uint64_t) std::clamp<int64_t>((spare - kBand) / kChunk, 1, 4) * kChunk; };
-        struct TokenHookOff { ~TokenHookOff() { strata::metal_engine::set_token_hook({}); } } token_hook_off;   // it captures this scope
-        {   // (the arena itself comes up with the first window: the hook checks for it)
-            auto last = std::chrono::steady_clock::time_point{}, roomy_since = last;
-            auto every = std::chrono::steady_clock::duration(std::chrono::milliseconds(500));
-            strata::metal_engine::set_token_hook([=](bool) mutable {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last < every || !strata::metal_engine::arena_dynamic()) return;
-                last = now;
-                // at most ~1% of the decode: the next check waits 100 times mem_spare's cost (its mincore of the shed
-                // slots inside live buffers is ~0.1 us a page), never less than 500 ms. Only the reading is timed, not the
-                // shrink it triggers (~13 ms a tier), so a large shrink cannot push the next check seconds away
-                const int64_t spare = strata::metal_engine::mem_spare();
-                every = std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(500), 100 * (std::chrono::steady_clock::now() - now));
-                if (spare < 0) {
-                    strata::metal_engine::arena_shrink(shortfall(spare));
-                    roomy_since = {};
-                } else if (spare > kBand && strata::metal_engine::arena_shed() > 0 && !strata::metal_engine::arena_growing()) {
-                    if (roomy_since == std::chrono::steady_clock::time_point{}) roomy_since = now;
-                    else if (now - roomy_since >= kRoomy) {
-                        strata::metal_engine::arena_grow_start(step(spare));
-                        roomy_since = {};
-                    }
-                } else {
-                    roomy_since = {};
-                }
-            });
-        }
-#endif
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
-#if defined(STRATA_GPU_METAL)
-            const long idle_ms = 0;   // no fixed idle timer: the arena follows memory (see window.cpp)
-            const bool on_pressure = true;
-            if (strata::metal_engine::arena_dynamic()) {
-                const auto t0 = std::chrono::steady_clock::now();
-                auto roomy_since = std::chrono::steady_clock::time_point{};
-                while (!in_cv.wait_for(lk, std::chrono::milliseconds(100), ready)) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const long idle = (long) std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
-                    const int64_t spare = strata::metal_engine::mem_spare();
-                    lk.unlock();
-                    strata::metal_engine::arena_commit();   // a grow read during the request
-                    if (idle_ms > 0 && idle >= idle_ms && !idle_released) {
-                        const uint64_t shed = strata::metal_engine::arena_shrink(UINT64_MAX) +
-                                              strata::metal_engine::arena_shed_prompt_band();   // down to the decode core
-                        std::fprintf(stderr, "strata metal stream: idle: %.1f GB of the arena shed to its decode core after %ld ms\n",
-                                     shed / 1e9, idle);
-                        strata::metal_engine::dense_offer();
-                        idle_released = true;
-                    } else if (spare < 0) {
-                        const uint64_t need = shortfall(spare);
-                        // at the arena's floor the dense weights are offered too
-                        if (strata::metal_engine::arena_shrink(need) < need) strata::metal_engine::dense_offer();
-                        roomy_since = {};
-                    } else if (!idle_released && spare > kBand && strata::metal_engine::arena_shed() > 0) {
-                        if (roomy_since == std::chrono::steady_clock::time_point{}) roomy_since = now;
-                        else if (now - roomy_since >= kRoomy) {
-                            // one chunk at a time, free memory measured again before each, so a model that starts
-                            // loading mid-grow meets at most one chunk of it
-                            for (uint64_t n = step(spare) / kChunk, i = 0; i < n; ++i)
-                                if ((i > 0 && strata::metal_engine::mem_spare() <= kBand) || !strata::metal_engine::arena_grow((uint64_t) kChunk)) break;
-                            roomy_since = {};
-                        }
-                    } else {
-                        roomy_since = {};
-                    }
-                    lk.lock();
-                }
-            }
-            // not elastic: the whole arena (or a resident model's pages) goes back after IDLE_RELEASE_MS, or as soon as
-            // another process needs the memory (checked every 100 ms)
-            else if ((idle_ms > 0 || on_pressure) && !arena_released) {
-                const auto t0 = std::chrono::steady_clock::now();
-                uint64_t wired_low = UINT64_MAX;
-                while (!in_cv.wait_for(lk, std::chrono::milliseconds(100), ready)) {
-                    const long idle = (long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-                    if ((idle_ms > 0 && idle >= idle_ms) || strata::metal_engine::idle_pressure(wired_low)) {
-                        lk.unlock();
-                        arena_released = strata::metal_engine::idle_release();
-                        lk.lock();
-                        break;
-                    }
-                }
-            }
-#endif
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
@@ -21394,30 +19195,9 @@ int main(int argc, char** argv) {
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
-#if defined(STRATA_GPU_METAL)
-            const bool request = out.rfind("GEN", 0) == 0 || out.rfind("BGEN", 0) == 0 || out.rfind("RESTORE", 0) == 0;
-            lk.unlock();
-            strata::metal_engine::dense_take_back();   // before anything can run on the GPU
-            if (request) strata::metal_engine::arena_prompt_band_back();   // whatever memory is spare
-            if (request && idle_released) {
-                // after an idle release, what fits of the shed arena comes back before the request (8 GB more than the
-                // headroom stays free: the request's own buffers); otherwise the arena comes back 1 GB at a time
-                const int64_t spare = strata::metal_engine::mem_spare();
-                if (spare > (int64_t) 8e9) strata::metal_engine::arena_grow((uint64_t) (spare - (int64_t) 8e9));
-                idle_released = false;
-            }
-            if (request && arena_released) {
-                strata::metal_engine::idle_refill();
-                arena_released = false;
-            }
-            lk.lock();
-#endif
             return true;
         };
         sp.should_stop = [&] { return stop_req.load(); };
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-        kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
-#endif
         // A layer split: the later stages look at STOP too.  They read each chunk the first stage hands on, so a cancelled prompt
         // waited for the last stage to finish its chunk (2x P100, 8192-token chunks: ~12 s of a 24 s stop).  The set of
         // checkpoint parts at a position is kept only when every stage made its part, so a stage that stops early leaves none.
@@ -21480,12 +19260,6 @@ int main(int argc, char** argv) {
                                  (long long) (g_cache_free_after_write_mib.load() - free_mib), (long long) g_cache_priced_bound_mib.load(),
                                  (long long) g_cache_priced_late_mib.load(),
                                  (long long) (g_cache_free_after_write_mib.load() - free_mib - g_cache_priced_bound_mib.load()));
-#ifdef _WIN32
-                if (free_mib < 512 && o.prefill_auto)   // #1275: said, never changed (the chunk is the operator's to cap)
-                    std::fprintf(stderr, "strata serve: that is little room for the verify windows' buffers under WDDM; if the "
-                                         "engine exits right after this line, --prefill auto:8192 (a smaller prompt chunk "
-                                         "borrows fewer cache slots) or a larger --vram-reserve-mib leaves more\n");
-#endif
                 rss_probe("serving");
             } else if (reserve_adapted) {
                 // #496: the reserve was already lowered to make the cache fit - a bigger one would leave it no room
@@ -21537,11 +19311,7 @@ int main(int argc, char** argv) {
                                          "graphs are captured on first use and need room too, and %s; add "
                                          "--vram-reserve-later-mib %lld to the config's args (or lower --max-context)\n",
                                  stp->dev, (long long) sf_mib,
-#ifdef _WIN32
-                                 "under WDDM a full card pages instead of failing, which can stall a request for good (#2192)",
-#else
                                  "a full card can stall a request",
-#endif
                                  (long long) (later_reserve + 768 - sf_mib));
                 if (sf_mib < 512) {   // #3702: how far the plan was off, so the reserve to ask for is not a guess
                     strata::program::stage_reserve::Inputs rin;
@@ -21734,25 +19504,6 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-        // integrated gfx11 (kfd_quiet.hpp, LOAD): one staged copy each way on the null stream (the stream of the lent refill and of
-        // the cache's blocking fills), from and into pageable memory, so that the runtime makes its staging buffer and copy path now,
-        // before the settle below, and not inside the first request (p2006: +10-15 MiB of GTT in 3-5 steps there, every mode).  The
-        // device buffer is kept for the run (a free later would be one more driver event); nothing reads it.  Failures are ignored.
-        if (strata::core::kfd_quiet::load_moves().staged_copy_warm) {
-            static void* warm_dev = nullptr;
-            const size_t wn = strata::core::kfd_quiet::kStagedWarmBytes;
-            if (warm_dev == nullptr && cudaMalloc(&warm_dev, wn) != cudaSuccess) warm_dev = nullptr;
-            if (warm_dev != nullptr) {
-                std::vector<unsigned char> wh(wn, 0);
-                if (cudaMemcpy(warm_dev, wh.data(), wn, cudaMemcpyHostToDevice) == cudaSuccess)
-                    (void) cudaMemcpy(wh.data(), warm_dev, wn, cudaMemcpyDeviceToHost);
-            }
-            (void) cudaGetLastError();
-            if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                std::fprintf(stderr, "strata trace: kfd quiet: staged copy before READY %s\n", warm_dev != nullptr ? "done" : "skipped (no device memory)");
-        }
-#endif
         strata::core::kfd_settle::settle_before_ready();   // integrated gfx11 under Linux: until the kernel has stopped moving the registered arena (nothing elsewhere)
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
         // ---- window warm-up (lane DRAFT-COSTS): the first run of a window width builds its graph / pipeline (srv118 CUDA: a capture; Metal: the first execution), so a
@@ -21805,12 +19556,6 @@ int main(int argc, char** argv) {
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
-#if defined(STRATA_GPU_METAL)
-                {
-                    extern void strata_metal_window_flush_archives();
-                    strata_metal_window_flush_archives();
-                }
-#endif
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
@@ -22419,9 +20164,6 @@ int main(int argc, char** argv) {
         const bool kqp_batch_sfx_on = !batch_df2 && kqp_ring_batch_mtp && strata::core::kqp_parallel_spec_batch() &&
                                       ([] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const bool batch_sfx_on = ((batch_df2
-#if defined(STRATA_GPU_METAL)
-                                   || (strata::core::kqp_metal_enabled() && ver.metal_mtp_ready())
-#endif
                                    ) && o.suffix_draft > 0 &&
                                   ([] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }())) ||
                                   kqp_batch_sfx_on;
@@ -22647,10 +20389,6 @@ int main(int argc, char** argv) {
         std::unique_ptr<std::FILE, decltype(close_capture)> capture_file(nullptr, close_capture);
         std::vector<float> capture_scores;
         if (batch_capture) {
-#if defined(STRATA_GPU_METAL) || defined(_WIN32)
-            std::fprintf(stderr, "strata BGEN capture: unsupported diagnostic platform\n");
-            std::_Exit(2);
-#else
             if (o.batch < 2 || multi_gpu || pipe || !stages.empty() || peer.valid() ||
                 peer_on(o) || remote_caches || remote_opt != nullptr ||
                 native_head.is_split() || native_head.bitplane() != nullptr ||
@@ -22663,7 +20401,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata BGEN capture: cannot create output\n");
                 std::_Exit(2);
             }
-#endif
         }
         auto capture_copy_row = [&](const auto& verifier, int row, int slot, int64_t ordinal,
                                     int64_t position, int32_t token, std::vector<float>& dst) {
@@ -22957,10 +20694,6 @@ int main(int argc, char** argv) {
             }
             if (!ensure_slot_gdn(b, e)) return false;
             if (!ensure_slot_kv(b, upto + 512, e)) return false;
-#if defined(STRATA_GPU_METAL)
-            // the running state and the K/V of the Metal window, not the session's device buffers
-            return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
-#endif
             sample_slot_kv_stream(b, false);
             const auto kv_post_slot_copy = strata::program::kv_stream_telemetry::make_scope_exit(
                 [&] { sample_slot_kv_stream(b, false); });
@@ -23065,10 +20798,6 @@ int main(int argc, char** argv) {
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
-#if defined(STRATA_GPU_METAL)
-            if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
-            return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
-#endif
             sample_main_kv_stream(false);
             const auto kv_post_from_slot = strata::program::kv_stream_telemetry::make_scope_exit(
                 [&] { sample_main_kv_stream(false); });
@@ -23286,16 +21015,6 @@ int main(int argc, char** argv) {
                                      "conversation holds checkpoints the slot does not; it stays)\n", b);
                 return;
             }
-#if defined(STRATA_GPU_METAL)
-            // #5401: a Metal batch slot's running state and K/V live in the decode window (its slot set), not in the slot's
-            // SessionState, whose own device buffers the window never writes (and a streamed start gives back): parking it here
-            // would copy those buffers (the streamed engine aborted on the given-back one).  Parking through the window is a later step.
-            // (the slot is overwritten as after the other skips: each caller resets it, and nothing reaches the cache or its SSD tier;
-            // the wording is the sibling returns', not "skip parking (": serve's #6081 counters read that as a refused park)
-            std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a Metal batch slot's state "
-                                 "lives in the decode window, not in its sessions; #5401)\n", b);
-            return;
-#endif
             if (use_mtp && (!batch_mtp || (!batch_df2 && slot_mtp[(size_t) b]->kv_only_slot()))) {   // no full draft K/V of its own
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
                                      "have no full per-slot draft K/V)\n", b, sl.ids.size());
@@ -23639,9 +21358,6 @@ int main(int argc, char** argv) {
             int win_cap = batch_df2
                             ? std::min(batch_df2_win_cap, batch_wide_df2 ? (planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : batch_max_t())
                             : batch_mtp ? std::min(batch_max_t(), planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : planner_win_cap;
-#if defined(STRATA_GPU_METAL)
-            if (!strata::core::kqp_metal_enabled() && win_cap > 8) win_cap = 8;
-#endif
             // Preserve the scheduler's pressure backoff and the verifier's actual allocation.
             const auto batch_plan = linear_on ? verification_plan((int) bs.size(), win_cap, true) : exec::ExecutionPlan{};
             if (linear_on) {
@@ -23665,51 +21381,9 @@ int main(int argc, char** argv) {
             int nact_all = 0;
             for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++nact_all;
             bool df2_backoff = false;
-#if defined(STRATA_GPU_METAL)
-            // On Apple Silicon M5 Max (40 GPU cores), MoE expert fan-out makes T=4->12 (2.52x) and T=8->16 (1.77x)
-            // more expensive than plain 1-row-per-slot batching for C>=2, while C1 retains full MTP+Suffix speed.
-            // Keep grouped multi-row verify/commit + sliding-ring batch MTP infrastructure compiled and verified,
-            // but keep multi-slot drafting off by default on Metal so C4/C8/C16/C64 run at full 1-row efficiency.
-            constexpr int metal_bspec_max = 2;
-            constexpr int metal_bspec_max_slots = 8;
-            constexpr int metal_bspec_row_cap = 20;
-            constexpr float metal_bspec_minp = 0.25f;
-            const bool metal_spec_batch = false;
-            int metal_extra[64] = {};
-            if (metal_spec_batch && !skv_no_drafts) {
-                int m_nact = 0;
-                for (size_t b = 0; b < bs.size(); ++b) if (bs[b].active) ++m_nact;
-                const int m_wcap = std::min(win_cap, metal_bspec_row_cap);
-                if (m_nact >= 1 && m_nact <= metal_bspec_max_slots && m_wcap >= 2 * m_nact) {
-                    const int share = std::max(0, (m_wcap - m_nact) / m_nact);
-                    const int per_slot_cap = std::min(metal_bspec_max, share);
-                    for (size_t b = 0; b < bs.size() && b < 64; ++b) {
-                        if (!bs[b].active) continue;
-                        BSlot& q = bs[b];
-                        const int room = (int) std::min<int64_t>(
-                            std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
-                            std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
-                        int ex = q.draft_ready ? std::min({per_slot_cap, q.n_drafts, room}) : 0;
-                        if (batch_sfx_on && share >= 2 && room >= 2) {
-                            const int max_sx = std::min({share, room, (int) q.draft.size() - 1});
-                            const BatchSfxProbe& pr = probe_batch_sfx((int) b, max_sx);
-                            if (pr.k >= 2 && pr.match >= 3 && (!q.draft_ready || pr.tok[0] == q.draft[0])) {
-                                const int sx_ex = std::min(pr.k, max_sx);
-                                for (int j = 0; j < sx_ex; ++j) q.draft[(size_t) j] = pr.tok[j];
-                                ex = sx_ex;
-                                used_sfx[b] = true;
-                                sfx_match_used[b] = pr.match;
-                            }
-                        }
-                        metal_extra[b] = ex;
-                    }
-                }
-            }
-#else
             constexpr bool metal_spec_batch = false;
             int metal_extra[64] = {};
             (void) metal_extra;
-#endif
             if (batch_df2) {
                 nact_all = 0;
                 int act_ids[64] = {}, nact = 0;
@@ -24539,13 +22213,9 @@ int main(int argc, char** argv) {
                 for (int b : bucket_pads) keep[(size_t) b] = 1;
             }
             static const bool batch_async_commit = [] {
-#if defined(STRATA_GPU_METAL)
-                return false;
-#else
                 const char* v = ::strata::program::RuntimeConfig::value("STRATA_BATCH_ASYNC_COMMIT");
                 return v != nullptr ? v[0] != '0'
                                     : (g_nv8211_main || strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch());
-#endif
             }();
             const bool need_prefix_commit = any_multi_row || metal_spec_batch || (batch_mtp && !kqp_ring_batch_mtp);
             const bool async_commit_active = need_prefix_commit && batch_async_commit;
@@ -25001,60 +22671,6 @@ int main(int argc, char** argv) {
                 }
             } else {
                 std::fflush(stdout);
-#if defined(STRATA_GPU_METAL)
-                if (metal_spec_batch) {
-                    int m_nact = 0;
-                    for (size_t b = 0; b < bs.size(); ++b) if (bs[b].active) ++m_nact;
-                    const int m_wcap = std::min(win_cap, metal_bspec_row_cap);
-                    if (m_nact >= 1 && m_nact <= metal_bspec_max_slots && m_wcap >= 2 * m_nact) {
-                        const int draft_steps = std::min(metal_bspec_max, std::max(1, (m_wcap - m_nact) / m_nact));
-                        int m_slots[strata::kernels::kVerifyMaxT] = {};
-                        int m_first[strata::kernels::kVerifyMaxT] = {};
-                        int m_keep[strata::kernels::kVerifyMaxT] = {};
-                        int64_t m_pos0[strata::kernels::kVerifyMaxT] = {};
-                        int m_A = 0;
-                        for (int t = 0; t < A; ++t) {
-                            const int b = active[t];
-                            if (!bs[(size_t) b].active) continue;
-                            m_slots[m_A] = b;
-                            m_first[m_A] = first[t];
-                            m_keep[m_A] = keep[b];
-                            m_pos0[m_A] = pos[first[t]];
-                            ++m_A;
-                        }
-                        if (m_A > 0) {
-                            int32_t m_drafts[strata::kernels::kVerifyMaxT * 4] = {};
-                            float m_probs[strata::kernels::kVerifyMaxT * 4] = {};
-                            int m_n[strata::kernels::kVerifyMaxT] = {};
-                            if (!ver.metal_mtp_draft_slots(m_A, m_slots, m_first, m_keep, outb, m_pos0, draft_steps,
-                                                           m_drafts, m_probs, metal_bspec_minp, m_n, err)) {
-                                std::fprintf(stderr, "strata metal batch mtp: %s (disabling draft for round)\n", err.c_str());
-                                err.clear();
-                                for (int i = 0; i < m_A; ++i) {
-                                    bs[(size_t) m_slots[i]].draft_ready = false;
-                                    bs[(size_t) m_slots[i]].n_drafts = 0;
-                                }
-                            } else {
-                                for (int i = 0; i < m_A; ++i) {
-                                    BSlot& sl = bs[(size_t) m_slots[i]];
-                                    const int cnt = std::min(m_n[i], draft_steps);
-                                    for (int j = 0; j < cnt; ++j) {
-                                        sl.draft[(size_t) j] = m_drafts[i * draft_steps + j];
-                                        sl.dprob[(size_t) j] = m_probs[i * draft_steps + j];
-                                    }
-                                    sl.n_drafts = cnt;
-                                    sl.draft_ready = cnt > 0;
-                                }
-                            }
-                        }
-                    } else {
-                        for (int t = 0; t < A; ++t) {
-                            bs[(size_t) active[t]].draft_ready = false;
-                            bs[(size_t) active[t]].n_drafts = 0;
-                        }
-                    }
-                }
-#endif
             }
             const Clock::time_point w3 = Clock::now();
             bt_emit += msd(w2, w3);
@@ -26569,12 +24185,6 @@ int main(int argc, char** argv) {
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 bool co_wait = false;
-#if defined(STRATA_GPU_METAL)
-                if (strata::core::kqp_metal_enabled() && !piped) {
-                    for (const BSlot& s : bs)
-                        if (s.co_pending && !s.active && s.cached) { co_wait = true; break; }
-                }
-#endif
                 if (!(co_wait ? try_next_line_wait(line, 15) : try_next_line(line))) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
@@ -26754,11 +24364,7 @@ int main(int argc, char** argv) {
                                              "then fall to a few tokens a second. If decode speed is normal, nothing needs to be "
                                              "done. If it drops: add --vram-reserve-mib %lld to the config's args, or lower "
                                              "--max-context.\n", (long long) vf, (long long) kVramSafeMib,
-#ifdef _WIN32
-                                     "Windows",
-#else
                                      "the driver",
-#endif
                                      (long long) strata::core::vram_request_reserve_mib(o.vram_reserve_mib, vf, kVramSafeMib));
                     }
                 }
@@ -27880,58 +25486,6 @@ int main(int argc, char** argv) {
             }
             // STRATA_KQP_METAL=1: fast-admit a co-read follower whose slot already holds exact prompt[0..n-2]
             // directly into the next batch window (zero slot<->main copy, zero serial T=1 window, 0-ULP exact!).
-#if defined(STRATA_GPU_METAL)
-            if (strata::core::kqp_metal_enabled() && !piped && !batch_mtp && admit_slot >= 0 &&
-                !geni && req_imgs.empty() && req_logprobs < 0 && req_pin == 0 &&
-                co_set.empty() && req_hold_n < 0 && n >= 2 &&
-                o.prompt_cache > 0 && admit_max_new >= 1) {
-                const int b = admit_slot;
-                const BSlot& csl = bs[(size_t) b];
-                if (!csl.active && csl.cached && !csl.partial && csl.cvec == want_cvec &&
-                    (int64_t) csl.ids.size() == n - 1 && starts_with(csl.ids, {})) {
-                    BSlot& sl = bs[(size_t) b];
-                    const strata::kernels::SamplerParams rd_sp = request_sampling();
-                    sl.pad_ready = false;
-                    ver.set_slot_sampling(b, rd_sp);
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return 1;
-                    }
-                    std::vector<int32_t> held = std::move(sl.ids);
-                    std::vector<ConvCheckpoint> kept = std::move(sl.checks);
-                    const bool held_cvec = sl.cvec;
-                    sl = BSlot{};
-                    sl.pad_bias_free = req_bias.empty();
-                    sl.ids = std::move(held);
-                    sl.checks = std::move(kept);
-                    sl.cvec = held_cvec;
-                    sl.active = true;
-                    sl.cached_tick = ++slot_cache_clock;
-                    sl.req_gen = next_batch_gen++;
-                    sl.prompt_len = (size_t) n;
-                    sl.x = (int32_t) ids[(size_t) (n - 1)];
-                    sl.p = n - 1;
-                    sl.produced = 0;
-                    sl.max_new = admit_max_new;
-                    sl.t0 = Clock::now();
-                    {
-                        static const bool rd_pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
-                        const bool slot_pen = rd_sp.penalty_last_n > 0 && (rd_sp.penalty_repeat != 1.0f || rd_sp.penalty_freq != 0.0f || rd_sp.penalty_present != 0.0f);
-                        sl.pen_n = slot_pen ? std::min(rd_sp.penalty_last_n, kPenaltyWindowCap) : 0;
-                        sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
-                        if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
-                    }
-                    const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-                    std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 1 0 chunk=0 experts_streamed=0\n",
-                                (long long) n, set_ms, (long long) (n - 1));
-                    std::printf("BADM %d 1\n", b);
-                    std::fflush(stdout);
-                    adm_drain_ms = 0.0;
-                    admit_slot = -1;
-                    continue;
-                }
-            }
-#endif
             // A direct slot read above needs no copy. Otherwise main keeps its
             // live cache and checkpoints, so a non-CoW slot needs separate pages.
             // Count only active owners against capacity: idle pages (including
@@ -28226,12 +25780,6 @@ int main(int argc, char** argv) {
                     restore_free.push_back((uint64_t) fb);
                     restore_ready.push_back(strata::core::conversation_copy_stream_ready(cur) ? 1 : 0);
                 }
-#if defined(STRATA_GPU_METAL)
-                // Unified memory: the shim's free figure is the arena's bookkeeping (0 MiB once the cache is sized), and a
-                // Metal stream is a command queue, not a device allocation.  The first-use reserve is a CUDA context rule;
-                // here it refused every first restore after a start (the adopted SSD tier's included).
-                sampled = false;
-#endif
                 if (sampled &&
                     !strata::program::conv_cache::restore_fits(restore_free.data(), restore_ready.data(), restore_free.size(),
                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
@@ -29670,11 +27218,6 @@ int main(int argc, char** argv) {
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess)
                         std::fprintf(stderr, "prefill residency: restored=%zu free=%zu\n", p.lent.size(), fb);
                 }
-#if defined(_WIN32)
-                // The copies have landed: the file pages touched by the loan need not stay in the working set.
-                for (const auto& [i, slot] : p.lent)
-                    srcp->release(i / g.n_expert, i % g.n_expert);
-#endif
                 if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                 p.lent.clear();
                 p.lent_chunk = 0;
@@ -30826,28 +28369,6 @@ int main(int argc, char** argv) {
                         const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_CONCURRENT_UNPIN");
                         return v == nullptr || std::atoi(v) != 0;
                     }();
-#if defined(_WIN32)
-                    static const bool conc_on_host = ::strata::program::RuntimeConfig::value("STRATA_TEST_CONC_ON_HOST_CPU") != nullptr;
-                    std::vector<ULONG> host_cpu_sets;
-                    if (conc_on_host) {
-                        const HANDLE self = GetCurrentThread();
-                        ULONG count = 0;
-                        if (GetThreadSelectedCpuSets(self, nullptr, 0, &count) ||
-                            GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-                            host_cpu_sets.resize(count);
-                            if (count && !GetThreadSelectedCpuSets(self, host_cpu_sets.data(), count, &count))
-                                host_cpu_sets.clear();
-                        }
-                        static bool said = false;
-                        if (!said) {
-                            said = true;
-                            std::fprintf(stderr, "strata batch: test: the read's and the doorbell threads start on the "
-                                                 "host thread's %zu CPU set(s)%s\n", host_cpu_sets.size(),
-                                         conc_unpin ? ", then leave them (the fix)"
-                                                    : " and stay there (as on Linux)");
-                        }
-                    }
-#endif
                     // the threads that already inherited the host's core (the prompt path's copy threads, started by
                     // the first prompt on the host thread) work during the read too: off that core as well (Linux)
                     if (conc_unpin && !strata::aux_cpus::enabled())
@@ -30856,14 +28377,7 @@ int main(int argc, char** argv) {
                                                  "it, for reads beside the slots\n", moved);
                     auto conc_thread_cpus = [&] {
                         strata::aux_cpus::pin_current_thread();
-#if defined(_WIN32)
-                        const HANDLE self = GetCurrentThread();
-                        if (conc_on_host && !host_cpu_sets.empty())
-                            SetThreadSelectedCpuSets(self, host_cpu_sets.data(), (ULONG) host_cpu_sets.size());
-                        if (conc_unpin && conc_on_host) SetThreadSelectedCpuSets(self, nullptr, 0);
-#else
                         if (conc_unpin && !strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
-#endif
                     };
                     // the slots' doorbells are served on a thread of their own for the read, which makes no CUDA
                     // call: a call here or on the read's threads can wait for the driver's lock while its holder
@@ -31438,12 +28952,6 @@ int main(int argc, char** argv) {
                 static const int64_t coalesce_max_toks = [&]() {
                     const char* v = std::getenv("STRATA_KQP_COALESCE_MAX_TOKS");
                     if (v != nullptr && v[0] != '\0' && std::atoll(v) > 0) return (int64_t) std::atoll(v);
-#if defined(STRATA_USE_HIP)
-                    if (strata::core::kqp_strix_active())
-                        return std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 2048, 2048);
-                    if (strata::core::kqp_r9700_active())
-                        return std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk * 2 : 8192, 8192);
-#endif
                     return std::max<int64_t>(o.prefill_chunk * 16, 16384);
                 }();
                 std::vector<CoBgen> cohort;
@@ -31939,12 +29447,6 @@ int main(int argc, char** argv) {
                     std::vector<int64_t> co_pos(used.size(), 0);
                     std::string ce;
                     bool prep_ok = true;
-#if defined(STRATA_GPU_METAL)
-                    static const int metal_pmin = [] {
-                        const char* e = std::getenv("STRATA_METAL_PROMPT_MIN");
-                        return e ? std::max(1, std::atoi(e)) : 32;
-                    }();
-#endif
                     for (size_t ui = 0; ui < used.size(); ++ui) {
                         const CoReq* c = used[ui];
                         park_slot(c->slot);
@@ -31957,26 +29459,6 @@ int main(int argc, char** argv) {
                         ver.zero_slot(c->slot);
                         const int64_t cn = (int64_t) c->ids.size();
                         int64_t bulk_n = cn - 1;
-#if defined(STRATA_GPU_METAL)
-                        // Match OFF mode's exact turn_at + req_short_read split:
-                        // - segments > req_short_read (and >= metal_pmin) go through FP16 prompt_chain (pc_chunk_multi),
-                        // - segments <= req_short_read (short prompts and post-turn_at tails) go through exact FP32 lockstep windows!
-                        if (strata::core::kqp_metal_enabled() && o.prompt_cache > 0 && o.turn_token >= 0) {
-                            int64_t ct = -1;
-                            for (int64_t i = cn - 1; i > 0; --i)
-                                if (c->ids[(size_t) i] == o.turn_token) { ct = i; break; }
-                            if (ct > 0 && o.tail_role_token >= 0)
-                                for (int64_t i = ct - 1; i > 0; --i)
-                                    if (c->ids[(size_t) i] == o.turn_token) {
-                                        if (c->ids[(size_t) i + 1] == o.tail_role_token) ct = i;
-                                        break;
-                                    }
-                            if (ct > 0 && ct < cn - 1) bulk_n = ct;
-                        }
-                        if (strata::core::kqp_metal_enabled() && (bulk_n <= req_short_read || bulk_n < metal_pmin)) {
-                            bulk_n = 0;
-                        }
-#endif
                         co_pos[ui] = bulk_n;
                         if (bulk_n > 0) {
                             PSeg sg;
@@ -31991,49 +29473,6 @@ int main(int argc, char** argv) {
                         const auto tco = Clock::now();
                         std::fprintf(stderr, "strata batch: co-read (followers): %zu waiting prompt(s)\n", used.size());
                         bool co_ok = segs.empty() ? true : sp.run_multi(segs, ce);
-#if defined(STRATA_GPU_METAL)
-                        if (co_ok) {
-                            // Replay short prompts (<= req_short_read) and post-turn_at tails in lockstep W=64 FP32 nohead windows (0-ULP exact!)
-                            // Pack up to 8 contiguous tokens per slot when few slots remain (matches OFF short_read chunking, avoids 64x T=1 stalls).
-                            std::vector<int> keep_arr((size_t) bs.size(), 0);
-                            for (;;) {
-                                int n_need = 0;
-                                for (size_t ui = 0; ui < used.size(); ++ui)
-                                    if (co_pos[ui] < (int64_t) used[ui]->ids.size() - 1) ++n_need;
-                                if (n_need == 0) break;
-                                const int per_slot_cap = std::max(1, std::min(8, batch_max_t() / n_need));
-                                int n_act = 0;
-                                bool any_multi = false;
-                                int r_slots[strata::kernels::kVerifyMaxT];
-                                int32_t r_tok[strata::kernels::kVerifyMaxT];
-                                int64_t r_pos[strata::kernels::kVerifyMaxT];
-                                for (size_t ui = 0; ui < used.size() && n_act < batch_max_t(); ++ui) {
-                                    const int64_t target = (int64_t) used[ui]->ids.size() - 1;
-                                    const int64_t rem = target - co_pos[ui];
-                                    if (rem <= 0) continue;
-                                    const int take = (int) std::min<int64_t>(rem, std::min<int64_t>(per_slot_cap, batch_max_t() - n_act));
-                                    keep_arr[(size_t) used[ui]->slot] = take;
-                                    if (take > 1) any_multi = true;
-                                    for (int k = 0; k < take; ++k) {
-                                        r_slots[n_act] = used[ui]->slot;
-                                        r_tok[n_act] = (int32_t) used[ui]->ids[(size_t) co_pos[ui]];
-                                        r_pos[n_act] = co_pos[ui];
-                                        ++co_pos[ui];
-                                        ++n_act;
-                                    }
-                                }
-                                if (n_act == 0) break;
-                                if (!ver.run_slot_rows_nohead(r_slots, n_act, r_tok, r_pos, ce)) {
-                                    co_ok = false;
-                                    break;
-                                }
-                                if (any_multi && !ver.commit_slot_prefixes_async(keep_arr.data(), ce)) {
-                                    co_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-#endif
                         if (co_ok) {
                             for (const CoReq* c : used) {
                                 BSlot& sl = bs[(size_t) c->slot];
@@ -36263,21 +33702,6 @@ int main(int argc, char** argv) {
                          n, n == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - ts).count(),
                          idle_ok ? "" : " (stopped waiting for the background writer)");
         }
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-        kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
-#endif
-#if defined(STRATA_GPU_METAL)
-        {
-            extern void strata_metal_window_flush_archives();
-            strata_metal_window_flush_archives();
-        }
-        strata::metal_engine::flush_stream_exit();
-        // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
-        // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
-        std::fflush(stdout);
-        std::fflush(stderr);
-        std::_Exit(0);
-#endif
         return 0;
     }
 
@@ -36382,9 +33806,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-#if defined(STRATA_GPU_METAL)
-            k = 0;   // Metal: no loan of expert-cache slots (the prompt buffers are the Metal window's own); the refill after it copied into given-back allocations
-#endif
             if (k > 0) {   // the lent slots are refilled after the prompt
                 // Skip borrowing & refilling expert cache slots when the GPU already has ample free VRAM for the
                 // prompt path's own buffers (e.g., 48-72 GB Blackwell/Ampere cards where all experts fit with GBs to
@@ -36401,7 +33822,6 @@ int main(int argc, char** argv) {
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
                     if (have_mem && fb > own_need + (4ull << 30)) {
                         k = 0;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     } else if (have_mem && !multi_gpu && !peer.valid() && !host_res.empty()) {
                         // When 100% of the model's experts are already resident in VRAM, an owned prompt pass streams
                         // ZERO experts over PCIe: a 16-slot ring (STAGE_GRP, keeping fused_layout active) saves ~1 GiB
@@ -36447,7 +33867,6 @@ int main(int argc, char** argv) {
                                 strata::prefill::Prefill::set_ring_override(0);
                             }
                         }
-#endif
                     }
                 }
             }
@@ -36484,12 +33903,6 @@ int main(int argc, char** argv) {
         if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) {   // what the buffers of this chunk take, and (Windows) the commit left
             std::fprintf(stderr, "strata trace: the prompt path's own buffers for a %lld-token chunk: %lld MiB (bytes_needed_owned)", (long long) o.prefill_chunk,
                          (long long) (strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20));
-#if defined(_WIN32)
-            MEMORYSTATUSEX ms_t{};
-            ms_t.dwLength = sizeof ms_t;
-            if (GlobalMemoryStatusEx(&ms_t))
-                std::fprintf(stderr, "; commit left %.1f GiB, RAM available %.1f GiB", (double) ms_t.ullAvailPageFile / 1073741824.0, (double) ms_t.ullAvailPhys / 1073741824.0);
-#endif
             std::fprintf(stderr, "\n");
         }
         if (!o.mtp.empty()) {
@@ -36573,10 +33986,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
-#if defined(_WIN32)
-            for (const auto& [i, slot] : lent)
-                srcp->release(i / g.n_expert, i % g.n_expert);
-#endif
             res_put(d_res);
             std::fprintf(stderr, "strata generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
@@ -37680,11 +35089,7 @@ int main(int argc, char** argv) {
             return sfx_cached_k;
         };
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
-#if defined(STRATA_GPU_METAL)
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
-#else
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
-#endif
         const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
         bool df2_deferred = false;
         int dfr_n = 0;
@@ -38616,65 +36021,3 @@ int main(int argc, char** argv) {
     return 0;
 }
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-// #3431: no stack, heap block or mapping the engine uses may lie under the GPU alias of a pinned expert-arena range (see
-// claim_alias in src/core/pinned.cu: such a range and the ones after it are left unpinned, which is right but slower).  The
-// aliases sit low in the address space (seen between 8 and 300 GiB), where Windows also places stacks and heaps, and in about one
-// start in ten an alias covered the engine thread's stack.  So the free address space below 1 TiB is reserved here, for the life
-// of the process (address space only, nothing committed), and the engine runs on a new thread: its stack, and everything the
-// process allocates later, is placed above.  The aliases are not moved by it; one inside the reservation is clear.  What existed
-// before main stays low: this first thread's stack (it only waits from here on, so an alias may cover it) and a few blocks of the
-// process, which claim_alias still checks.  STRATA_STACK_ISOLATE=0 runs the engine on the first thread with nothing reserved.
-namespace {
-struct EngineArgs {
-    int argc;
-    char** argv;
-    int rc;
-};
-DWORD WINAPI engine_thread(LPVOID p) {
-    EngineArgs* a = static_cast<EngineArgs*>(p);
-    a->rc = engine_main(a->argc, a->argv);
-    return 0;
-}
-// every free piece below `limit` that a reservation can start in (64 KiB-aligned), reserved; the start of each piece
-std::vector<uint64_t> reserve_low_address_space(uint64_t limit) {
-    std::vector<uint64_t> held;
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uint64_t gran = si.dwAllocationGranularity;
-    uint64_t at = (uint64_t) si.lpMinimumApplicationAddress;
-    MEMORY_BASIC_INFORMATION mbi;
-    while (at < limit && VirtualQuery((void*) at, &mbi, sizeof mbi) == sizeof mbi) {
-        const uint64_t end = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
-        if (mbi.State == MEM_FREE) {
-            const uint64_t b = (at + gran - 1) & ~(gran - 1), e = std::min(end, limit);
-            if (b < e) {
-                if (VirtualAlloc((void*) b, (SIZE_T) (e - b), MEM_RESERVE, PAGE_NOACCESS) != nullptr) held.push_back(b);
-            }
-        }
-        if (end <= at) break;
-        at = end;
-    }
-    return held;
-}
-}  // namespace
-
-int main(int argc, char** argv) {
-    const char* iso = ::strata::program::RuntimeConfig::value("STRATA_STACK_ISOLATE");
-    if (iso == nullptr || iso[0] != '0') {
-        ULONG_PTR lo = 0, hi = 0;
-        GetCurrentThreadStackLimits(&lo, &hi);
-        strata::core::set_idle_thread_stack(lo, hi);
-        strata::core::set_held_address_space(reserve_low_address_space(1ull << 40));
-        EngineArgs a{argc, argv, 1};
-        HANDLE h = CreateThread(nullptr, 0, engine_thread, &a, 0, nullptr);   // 0: the exe's own stack size, as the first thread's
-        if (h != nullptr) {
-            WaitForSingleObject(h, INFINITE);
-            CloseHandle(h);
-            return a.rc;
-        }
-        strata::core::set_idle_thread_stack(0, 0);   // the engine runs on this thread after all
-    }
-    return engine_main(argc, argv);
-}
-#endif

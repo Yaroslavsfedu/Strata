@@ -24,11 +24,9 @@
 #include <cstring>
 #include <string>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace strata::platform::numa_balancing {
 
@@ -46,7 +44,6 @@ constexpr bool want_local(long balancing, int current, bool keep) {
 /// VMA by THAT thread's policy: a thread that existed before the call keeps the default policy and keeps the scanner,
 /// and the evictions, going.  So the call has to come before the first thread is made.
 inline int thread_count() {
-#if defined(__linux__)
     int n = 0;
     if (DIR* d = opendir("/proc/self/task")) {
         while (const dirent* e = readdir(d))
@@ -54,9 +51,6 @@ inline int thread_count() {
         closedir(d);
     }
     return n;
-#else
-    return 0;
-#endif
 }
 
 inline long read_balancing() {

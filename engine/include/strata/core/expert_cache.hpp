@@ -265,11 +265,6 @@ public:
     }
 
 private:
-#if defined(STRATA_USE_HIP)
-    bool ensure_blocking_staging(std::size_t bytes, std::string& err);
-    uint8_t* blocking_staging_ = nullptr;
-    std::size_t blocking_staging_bytes_ = 0;
-#endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
@@ -284,9 +279,6 @@ private:
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
-#if defined(_WIN32)
-    std::shared_ptr<class SyclFixedExpertArena> sycl_fixed_arena_;
-#endif
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

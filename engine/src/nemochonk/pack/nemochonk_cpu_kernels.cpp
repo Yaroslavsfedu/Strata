@@ -27,10 +27,8 @@
 #define STRATA_NC_NEON 1
 #endif
 
-#if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#endif
 
 namespace strata::nemochonk {
 namespace {
@@ -971,7 +969,6 @@ bool cpu_gemm_quant_impl(
 // -----------------------------------------------------------------------------
 // Linux Hybrid P-Core / E-Core Topology Detection
 // -----------------------------------------------------------------------------
-#if defined(__linux__)
 std::vector<int> query_allowed_cpus() {
     std::vector<int> cpus;
     for (int cap = CPU_SETSIZE; cap <= 16384; cap *= 2) {
@@ -1059,10 +1056,8 @@ void pin_current_thread_to_cpu(int cpu_id) noexcept {
     (void)pthread_setaffinity_np(pthread_self(), bytes, set);
     CPU_FREE(set);
 }
-#endif
 
 void detect_topology(HybridCpuTuningResult& res) {
-#if defined(__linux__)
     const std::vector<int> allowed = query_allowed_cpus();
     struct CpuDesc {
         int  cpu        = -1;
@@ -1158,12 +1153,6 @@ void detect_topology(HybridCpuTuningResult& res) {
     for (int ec : e_ids) {
         res.worker_core_ids.push_back(ec);
     }
-#else
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    res.p_cores            = std::max(1, hw);
-    res.e_cores            = 0;
-    res.is_hybrid_topology = false;
-#endif
 
     const int p_workers = (res.p_cores > 1) ? (res.p_cores - 1) : (res.e_cores > 0 ? 0 : 1);
     res.cand_all_e_threads  = std::max(1, p_workers + res.e_cores);
@@ -1517,13 +1506,9 @@ void CpuExpertThreadPool::dispatch_host_misses_async(
 }
 
 void CpuExpertThreadPool::worker_loop(int tid) {
-#if defined(__linux__)
     if (tid >= 0 && static_cast<size_t>(tid) < worker_cores_.size()) {
         pin_current_thread_to_cpu(worker_cores_[static_cast<size_t>(tid)]);
     }
-#else
-    (void)tid;
-#endif
 
     uint64_t seen_epoch = 0ull;
     std::vector<float>    local_z;

@@ -37,11 +37,7 @@ inline bool read_file_text(const std::string& p, std::string& out) {
 }
 
 inline bool fseek64(std::FILE* fp, uint64_t off) noexcept {
-#if defined(_WIN32)
-    return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
-#else
     return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
-#endif
 }
 
 inline bool read_slice_from_file(const std::string& path, uint64_t abs_off, void* dst, size_t bytes, std::string& err) {

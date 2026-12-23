@@ -26,19 +26,9 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
-#endif
 
 namespace strata::glimmer {
 
@@ -90,7 +80,6 @@ inline bool read_stat_key(const char* path, const char* target_key, uint64_t& ou
 }
 
 inline int read_cgroup_cpu_quota() {
-#if defined(__linux__)
     // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
     {
         std::ifstream f("/sys/fs/cgroup/cpu.max");
@@ -119,32 +108,10 @@ inline int read_cgroup_cpu_quota() {
             }
         }
     }
-#endif
     return 0;
 }
 
 inline int detect_physical_cores() {
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len > 0) {
-        std::vector<uint8_t> buf(len);
-        if (GetLogicalProcessorInformationEx(
-                RelationProcessorCore,
-                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                &len)) {
-            int phys = 0;
-            DWORD off = 0;
-            while (off < len) {
-                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                if (info->Relationship == RelationProcessorCore) ++phys;
-                if (info->Size == 0) break;
-                off += info->Size;
-            }
-            if (phys > 0) return phys;
-        }
-    }
-#elif defined(__linux__)
     // Count unique (physical_package_id, core_id) pairs under /sys/devices/system/cpu/cpu*/topology.
     std::vector<std::pair<int, int>> cores;
     for (int cpu = 0; cpu < 1024; ++cpu) {
@@ -164,37 +131,21 @@ inline int detect_physical_cores() {
         }
     }
     if (!cores.empty()) return static_cast<int>(cores.size());
-#endif
     unsigned hw = std::thread::hardware_concurrency();
     return hw > 0 ? static_cast<int>(hw) : 1;
 }
 
 inline void pin_current_thread(int core_index) {
-#if defined(_WIN32)
-    DWORD_PTR mask = (core_index >= 0 && core_index < 64) ? (DWORD_PTR{1} << core_index) : 0;
-    if (mask != 0) SetThreadAffinityMask(GetCurrentThread(), mask);
-#elif defined(__linux__)
     if (core_index >= 0 && core_index < CPU_SETSIZE) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(core_index, &set);
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
-#else
-    (void)core_index;
-#endif
 }
 
 inline void cpu_pause() noexcept {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#else
-    std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
 }
 
 } // namespace host_pool_detail
@@ -212,16 +163,6 @@ inline int recommended_host_worker_count(int requested_max = 0) {
 // Probes physical RAM, OS commit-charge headroom (Windows), and Linux cgroup v1+v2 memory limits.
 inline HostRamBudget probe_host_ram_budget() {
     HostRamBudget b;
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) {
-        b.total_physical_bytes = static_cast<uint64_t>(ms.ullTotalPhys);
-        b.available_physical_bytes = static_cast<uint64_t>(ms.ullAvailPhys);
-        b.commit_available_bytes = static_cast<uint64_t>(ms.ullAvailPageFile);
-        b.usable_budget_bytes = std::min(b.available_physical_bytes, b.commit_available_bytes);
-    }
-#elif defined(__linux__)
     uint64_t mem_total_kb = 0, mem_avail_kb = 0, mem_free_kb = 0;
     {
         std::ifstream f("/proc/meminfo");
@@ -270,19 +211,11 @@ inline HostRamBudget probe_host_ram_budget() {
             b.usable_budget_bytes = std::min(b.usable_budget_bytes, cg_avail);
         }
     }
-#else
-    // Portable conservative fallback if neither Windows nor Linux.
-    b.usable_budget_bytes = 0;
-#endif
     // Compute conservative safe ceiling for pinned host memory (cudaHostAlloc):
     // Windows WDDM requires >= 2 GiB unpinned headroom and <= 40% pinned; Linux allows <= 60%.
     constexpr uint64_t kPinReserve = 2ull * 1024ull * 1024ull * 1024ull;
     const uint64_t after_res = (b.usable_budget_bytes > kPinReserve) ? (b.usable_budget_bytes - kPinReserve) : 0ull;
-#if defined(_WIN32)
-    b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes * uint64_t{40}) / uint64_t{100});
-#else
     b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes * uint64_t{60}) / uint64_t{100});
-#endif
     return b;
 }
 

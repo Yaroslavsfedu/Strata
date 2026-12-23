@@ -188,7 +188,6 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     }
 }
 
-#if !defined(__HIPCC__)
 /// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER (sm_90+, S19), FOR THE CALLS WITHOUT PENALTIES.**  One block per
 /// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound, 40 us per
 /// call on an RTX 5070, for every verify window and every draft step.  Here a cluster of `kAmCtas` CTAs shares the
@@ -276,7 +275,6 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     __trap();
 #endif
 }
-#endif  // !__HIPCC__
 
 /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
 /// in ONE THREAD per token (`<<<ceil(T/64), 64>>>`, so a 4-token window fielded four threads): `top_k` alone
@@ -1320,10 +1318,6 @@ int2* split_scratch(void* stream, size_t entries) {
 }  // namespace
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
-#if defined(__HIPCC__)
-    (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
-    return false;
-#else
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - sm_90+ (the card's,
@@ -1365,13 +1359,9 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         std::exit(1);
     }
     return true;
-#endif
 }
 
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
-#if defined(__HIPCC__)
-    if (!strata::core::kqp_amd_sampler()) return false;
-#endif
     if (!logits || !rows || !out || n_vocab <= 0 || n_rows < 1 || n_rows > kSplitMaxRows ||
         sampled_path() != SampledPath::Split || stream_capturing(stream)) return false;
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
@@ -1573,7 +1563,6 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_check("spec_draft merge");
 }
 
-#if !defined(__HIPCC__)
 namespace {
 
 constexpr int kDraftPartWarps = 8;
@@ -2125,7 +2114,6 @@ __global__ void mtp_cond_gate_kernel(const float* __restrict__ probs_dev, float*
 #endif
 
 }  // namespace
-#endif  // !__HIPCC__
 
 bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
                               int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
@@ -2133,7 +2121,6 @@ bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to
                               const int32_t* row_dev, float* R_dst, int32_t* tok_dst, int32_t* out_id,
                               float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
                               float tscale, void* stream, const MtpCondTail* cond) {
-#if !defined(__HIPCC__)
     const cudaStream_t s = (cudaStream_t) stream;
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks || scratch == nullptr) return false;
     int n_blocks = 0;
@@ -2162,14 +2149,6 @@ bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to
         cond_m_gate, cond_cum_dev, cond_handle, cond_is_init);
     coupled_check("spec_draft_select merge");
     return true;
-#else
-    (void) logits; (void) nv; (void) sub_to_id; (void) id_to_sub; (void) id_vocab;
-    (void) params; (void) ring; (void) cap; (void) j; (void) step_rec; (void) scratch;
-    (void) R_src; (void) R_stride; (void) row_dev; (void) R_dst; (void) tok_dst;
-    (void) out_id; (void) out_prob; (void) qrows; (void) m_out; (void) m_prob;
-    (void) gate_pick; (void) tscale; (void) stream; (void) cond;
-    return false;
-#endif
 }
 
 bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
@@ -2177,7 +2156,6 @@ bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t
                                  float* R_dst, int32_t* out_ids, float* out_probs,
                                  int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
                                  void* scratch, const MtpCondTail* cond, void* stream) {
-#if !defined(__HIPCC__)
     if (n_vocab <= 0 || logits == nullptr || scratch == nullptr) return false;
     const cudaStream_t s = (cudaStream_t) stream;
     const float* cond_m_gate = cond != nullptr ? cond->m_gate : nullptr;
@@ -2203,12 +2181,6 @@ bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t
         cond_m_gate, cond_cum_dev, cond_handle, cond_is_init);
     coupled_check("mtp_greedy_select_prob_cond");
     return true;
-#else
-    (void) logits; (void) n_vocab; (void) dvocab; (void) R_src; (void) R_stride; (void) row_dev;
-    (void) R_dst; (void) out_ids; (void) out_probs; (void) tok_dst; (void) m_out; (void) j; (void) m_prob;
-    (void) scratch; (void) cond; (void) stream;
-    return false;
-#endif
 }
 
 int mtp_cond_add_gate_node(void* graph, void* dep_node, void** out_node, const float* probs_dev, float* cum_dev,

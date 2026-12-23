@@ -50,11 +50,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#ifdef _WIN32
-#include <process.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace {
 
@@ -87,39 +83,21 @@ struct TestFailure : std::runtime_error {
     } while (0)
 
 static long long current_pid() {
-#ifdef _WIN32
-    return static_cast<long long>(_getpid());
-#else
     return static_cast<long long>(::getpid());
-#endif
 }
 
 static void set_env_var(const char* name, const char* value) {
-#ifdef _WIN32
-    const errno_t rc = _putenv_s(name, value ? value : "");
-    CHECK_EQ(rc, 0, std::string("_putenv_s failed for ") + name);
-#else
     const int rc = ::setenv(name, value ? value : "", 1);
     CHECK_EQ(rc, 0, std::string("setenv failed for ") + name);
-#endif
 }
 
 static void unset_env_var(const char* name) {
-#ifdef _WIN32
-    const errno_t rc = _putenv_s(name, "");
-    CHECK_EQ(rc, 0, std::string("_putenv_s unset failed for ") + name);
-#else
     const int rc = ::unsetenv(name);
     CHECK_EQ(rc, 0, std::string("unsetenv failed for ") + name);
-#endif
 }
 
 static bool unset_env_var_nothrow(const char* name) {
-#ifdef _WIN32
-    return _putenv_s(name, "") == 0;
-#else
     return ::unsetenv(name) == 0;
-#endif
 }
 
 static void check_all_finite(const std::vector<float>& v, const char* label) {

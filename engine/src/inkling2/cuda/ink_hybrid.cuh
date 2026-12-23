@@ -43,17 +43,10 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <cstdlib>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 #if defined(__ARM_NEON) && !defined(__CUDACC__)
 #include <arm_neon.h>
@@ -63,14 +56,6 @@
 namespace strata::ink {
 
 inline uint64_t ink_ram_available_bytes() noexcept {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (!GlobalMemoryStatusEx(&ms)) return 0ull;
-    // #6748: free RAM is not the limit when the commit left is smaller (pinned/private memory is charged to the commit limit)
-    const uint64_t commit = strata::platform::commit_available((uint64_t)ms.ullAvailPageFile, strata::platform::commit_growth((uint64_t)ms.ullTotalPhys));
-    return strata::platform::host_ram_budget((uint64_t)ms.ullAvailPhys, commit);
-#else
     uint64_t avail = 0, mfree = 0, mbuf = 0, mcache = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -107,14 +92,9 @@ inline uint64_t ink_ram_available_bytes() noexcept {
         std::fclose(fm);
     }
     return avail;
-#endif
 }
 
 inline int ink_logical_cpus() noexcept {
-#ifdef _WIN32
-    const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (n > 0) return (int)n;
-#endif
     return std::max(1, (int)std::thread::hardware_concurrency());
 }
 
@@ -122,9 +102,6 @@ inline int ink_logical_cpus() noexcept {
 // A spin-waiting worker pool that is larger than the quota is throttled by the kernel in whole scheduling periods: on a rented box with 15.36 CPUs of quota on 32 visible CPUs the CPU lane
 // of the hybrid load read 68 ms per token in one start and 145 ms in the next (the pool of 16 plus the main thread against the quota).
 inline int ink_cgroup_cpu_quota() noexcept {
-#ifdef _WIN32
-    return 0;
-#else
     long long q_us = -1, p_us = 100000;
     if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
         char buf[64] = {};
@@ -141,7 +118,6 @@ inline int ink_cgroup_cpu_quota() noexcept {
     }
     if (q_us <= 0 || p_us <= 0) return 0;
     return std::max(1, (int)(q_us / p_us));
-#endif
 }
 
 // ============================================================================
@@ -1722,7 +1698,6 @@ struct InkHybridEngine {
     // STRATA_INK_NUMA=1 turns it on (off by default). Linux only (set_mempolicy / mbind by system call, no libnuma). Returns the node mask (0 = one node / off).
     static unsigned long numa_all_nodes_mask(int* max_node) noexcept {
         *max_node = 0;
-#if defined(__linux__)
         const char* env = std::getenv("STRATA_INK_NUMA");
         if (!env || env[0] != '1') return 0;   // opt in: no difference was measured on a 2-socket EPYC (21.7 vs 21.4 tok/s), so it stays off
         unsigned long mask = 0;
@@ -1746,26 +1721,17 @@ struct InkHybridEngine {
             std::fclose(f);
         }
         return (mask & (mask - 1)) ? mask : 0;   // two or more nodes
-#else
-        return 0;
-#endif
     }
 
     uint8_t* alloc_host_arena(size_t bytes) {
         h_sec4_bytes = bytes;
         const uint64_t avail = ink_ram_available_bytes();
-#if defined(__linux__)
         int numa_max = 0;
         const unsigned long numa_mask = numa_all_nodes_mask(&numa_max);
         if (numa_mask) syscall(SYS_set_mempolicy, 3 /*MPOL_INTERLEAVE*/, &numa_mask, (unsigned long)(numa_max + 1));
         struct NumaRestore { bool on; ~NumaRestore() { if (on) syscall(SYS_set_mempolicy, 0 /*MPOL_DEFAULT*/, nullptr, 0ul); } } numa_restore{numa_mask != 0};
         if (numa_mask) std::fprintf(stderr, "[InkHybrid] host expert arena: pages interleaved over the NUMA nodes (mask 0x%lx)\n", numa_mask);
-#endif
-#ifdef _WIN32
-        constexpr bool kWindows = true;
-#else
         constexpr bool kWindows = false;
-#endif
         // may the arena be page-locked? (core/ink_pin_rule.hpp: Windows min(16 GiB, 35% of the available RAM) and 8 GiB must stay available, Linux 45%;
         // STRATA_INK_PIN_GB=<n> sets the cap in GiB, =0 turns pinning off.) Whatever happens, the start continues on the pageable path.
         const strata::InkPinRule pin_rule = strata::ink_pin_rule(kWindows, (uint64_t)bytes, avail, std::getenv("STRATA_INK_PIN_GB"));
@@ -1784,20 +1750,14 @@ struct InkHybridEngine {
                          (double)bytes / 1e9, pin_rule.why, (double)avail / 1e9);
         }
         sec4_is_pinned = false;
-#ifdef _WIN32
-        h_sec4_pageable = (uint8_t*)VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
         void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
 #ifdef MADV_HUGEPAGE
             madvise(p, bytes, MADV_HUGEPAGE);
 #endif
-#if defined(__linux__)
             if (numa_mask) syscall(SYS_mbind, p, bytes, 3 /*MPOL_INTERLEAVE*/, &numa_mask, (unsigned long)(numa_max + 1), 0u);   // before any page is touched
-#endif
             h_sec4_pageable = (uint8_t*)p;
         }
-#endif
         std::fprintf(stderr, "[InkHybrid] host expert arena %.2f GB allocated as pageable RAM + pinned bounce ring (avail=%.1f GB)\n",
                      (double)bytes / 1e9, (double)avail / 1e9);
         return h_sec4_pageable;
@@ -1884,11 +1844,7 @@ struct InkHybridEngine {
                 vp1_left[gi].fetch_sub(1, std::memory_order_release);
             } else {
                 while (vp1_left[gi].load(std::memory_order_acquire) > 0) {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
                     __builtin_ia32_pause();
-#else
-                    std::this_thread::yield();
-#endif
                 }
                 host_eval::eval_verify_phase2_multi(hm, hm.body, v_act_ptr[gi], grp.count, tk.begin, tk.end, v_ys[gi]);
             }
@@ -1980,11 +1936,7 @@ struct InkHybridEngine {
                 p1_left[tk.job].fetch_sub(1, std::memory_order_release);
             } else {
                 while (p1_left[tk.job].load(std::memory_order_acquire) > 0) {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
                     __builtin_ia32_pause();
-#else
-                    std::this_thread::yield();
-#endif
                 }
                 if (rtx5060ti_opt && (hm.dn_code == FMT_SF4 || hm.dn_code == FMT_MX8)) {
                     float* y1[1] = {ydst};
@@ -2139,7 +2091,6 @@ struct InkHybridEngine {
         if (active) return;
         const int hw = ink_logical_cpus();
         int eff_hw = hw;
-#ifndef _WIN32
         if (rtx5060ti_opt) {
             // Respect container cgroup v1/v2 CPU quota so spin-wait workers NEVER trigger CFS throttling stalls!
             long long q_us = -1, p_us = 100000;
@@ -2163,7 +2114,6 @@ struct InkHybridEngine {
                 eff_hw = std::min(eff_hw, std::max(2, quota_cpus - 1));
             }
         }
-#endif
         n_threads = (num_threads > 0) ? num_threads : (rtx5060ti_opt ? std::min(24, std::max(2, eff_hw)) : std::min(16, std::max(2, hw / 2)));
         // every card: the pool stays below the container's CPU quota (one CPU is left for the main thread), as the 5060 Ti rule above does; no quota (a PC) changes nothing
         if (num_threads <= 0 && !rtx5060ti_opt && !std::getenv("STRATA_INK_THREADS")) {
@@ -2242,9 +2192,7 @@ struct InkHybridEngine {
                                         const size_t len = host_meta[key].body_bytes;
                                         for (size_t o = 0; o < len; o += 64) {
                                             if ((o & 16383u) == 0 && work_gen.load(std::memory_order_acquire) != seen) break;
-#if defined(__GNUC__) || defined(__clang__)
                                             __builtin_prefetch(ptr + o, 0, 2);
-#endif
                                         }
                                     }
                                 }
@@ -2910,11 +2858,7 @@ struct InkHybridEngine {
         if (h_bell) { cudaFreeHost(h_bell); h_bell = nullptr; d_bell = nullptr; }
         if (h_sec4_pinned) { cudaFreeHost(h_sec4_pinned); h_sec4_pinned = nullptr; h_sec4_bytes = 0; }
         if (h_sec4_pageable) {
-#ifdef _WIN32
-            VirtualFree(h_sec4_pageable, 0, MEM_RELEASE);
-#else
             munmap(h_sec4_pageable, h_sec4_bytes);
-#endif
             h_sec4_pageable = nullptr;
             h_sec4_bytes = 0;
         }

@@ -14,34 +14,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#if defined(_WIN32)
-#include <intrin.h>
-#endif
 
 namespace strata::core {
 
 inline uint32_t flag_load(uint32_t* flag) {
-#if defined(_WIN32)
-    return (uint32_t) _InterlockedCompareExchange((volatile long*) flag, 0, 0);
-#else
     return __atomic_load_n(flag, __ATOMIC_SEQ_CST);
-#endif
 }
 
 /// Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
 inline void flag_raise_max(uint32_t* flag, uint32_t value) {
-#if defined(_WIN32)
-    volatile long* f = (volatile long*) flag;
-    long cur = *f;
-    while ((uint32_t) cur < value) {
-        const long prev = _InterlockedCompareExchange(f, (long) value, cur);
-        if (prev == cur) break;
-        cur = prev;
-    }
-#else
     uint32_t cur = __atomic_load_n(flag, __ATOMIC_SEQ_CST);
     while (cur < value && !__atomic_compare_exchange_n(flag, &cur, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-#endif
 }
 
 /// The argument of the host function (it must outlive the call: it lives in the Verifier's table).
@@ -51,18 +34,13 @@ struct FlagRaise {
 };
 
 inline bool flag_b_memop_enabled() {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FLAGB_MEMOP");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
-#else
-    return false;
-#endif
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 inline std::atomic<int>& flag_b_memop_state_slot(int dev) {
     static std::atomic<int> states[64]{};
     return states[dev];
@@ -86,11 +64,7 @@ inline bool flag_b_memop_try_write(cudaStream_t copy, uint32_t* host_flag, uint3
     std::atomic<int>& st = flag_b_memop_state_slot(dev);
     if (st.load(std::memory_order_relaxed) < 0) return false;
     if (host_flag != nullptr && flag_load(host_flag) >= value) return true;
-#if defined(_WIN32) && !defined(_WIN64)
-    using WriteVal32Fn = int(__stdcall*)(void*, unsigned long long, uint32_t, unsigned int);
-#else
     using WriteVal32Fn = int (*)(void*, unsigned long long, uint32_t, unsigned int);
-#endif
     static const WriteVal32Fn fn = []() -> WriteVal32Fn {
         void* p = nullptr;
         cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
@@ -122,7 +96,6 @@ inline bool flag_b_memop_try_write(cudaStream_t copy, uint32_t* host_flag, uint3
     }
     return false;
 }
-#endif
 
 /// Raise `flag` to `value` once every copy queued so far on `copy` has landed.  `copies_queued` is false when nothing was
 /// queued on the stream since it was last drained: then there is nothing to wait for and the flag rises at once.
@@ -137,11 +110,7 @@ inline cudaError_t raise_flag_b_ordered(bool copies_queued, cudaStream_t copy, F
         flag_raise_max(flag, value);
         return cudaSuccess;
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (flag_b_memop_enabled() && flag_b_memop_try_write(copy, flag, dev_flag, value)) return cudaSuccess;
-#else
-    (void) dev_flag;
-#endif
     slot->flag = flag;
     slot->value = value;
     return cudaLaunchHostFunc(copy, [](void* p) {

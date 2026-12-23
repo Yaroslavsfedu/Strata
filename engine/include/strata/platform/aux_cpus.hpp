@@ -31,12 +31,10 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace strata::aux_cpus {
 
@@ -148,7 +146,6 @@ inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
     return true;
 }
 
-#if defined(__linux__)
 
 namespace detail {
 
@@ -404,23 +401,5 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
             : plan.empty() ? " (nothing to do)" : " (on; " + std::to_string(moved) + " threads placed so far)");
 }
 
-#else  // not Linux: the same names, doing nothing
-
-inline bool configure(const std::string& spec, std::string& err) {
-    Config cfg;
-    return parse_spec(spec, cfg, err);
-}
-inline void note_owned_thread() {}
-inline int sweep() { return 0; }
-inline void pin_current_thread() {}
-inline int restore() { return 0; }
-inline void set_enabled(bool) {}
-inline bool enabled() { return false; }
-inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
-inline int release_host_inheritors() { return 0; }
-inline std::vector<int> plan() { return {}; }
-inline std::string set_topology(int, const std::vector<int>&) { return "strata aux cpus: not available on this system"; }
-
-#endif
 
 }  // namespace strata::aux_cpus

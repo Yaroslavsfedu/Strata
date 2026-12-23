@@ -15,10 +15,6 @@
 #include <string>
 #include <vector>
 
-#if defined(_MSC_VER)
-#include <cstring>
-#define strtok_r strtok_s
-#endif
 namespace strata::ds4 {
 namespace {
 
@@ -135,13 +131,8 @@ int pack_info(const std::string& dir, std::FILE* out) {
             ++missing;
             continue;
         }
-#if defined(_WIN32)
-        _fseeki64(f, 0, SEEK_END);   // (long is 32 bits there: the weights are far past 2 GB)
-        const long long sz = _ftelli64(f);
-#else
         std::fseek(f, 0, SEEK_END);
         const long long sz = std::ftell(f);
-#endif
         std::fclose(f);
         if ((double) sz + 0.5 < n) {
             std::fprintf(out, "  SHORT %s: %.2f GB there, %.2f GB wanted\n", path.c_str(), (double) sz / 1e9, n / 1e9);

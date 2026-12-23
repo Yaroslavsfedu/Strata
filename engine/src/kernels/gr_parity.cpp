@@ -25,9 +25,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
-#endif
 
 #include <cuda_runtime.h>
 
@@ -483,12 +481,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         const char* prev_ts = std::getenv("STRATA_TSUM");
         const std::string saved_ts = prev_ts ? prev_ts : "";
         auto set_ts = [](const char* val) {
-#if defined(_WIN32)
-            _putenv_s("STRATA_TSUM", val ? val : "");
-#else
             if (val) setenv("STRATA_TSUM", val, 1);
             else unsetenv("STRATA_TSUM");
-#endif
         };
         std::vector<float> inj_bf16_rows;   // qinj 0 (w_inject, BF16 rows): the reference for the q8_inject rows
         double inj_worst = 0.0;
@@ -559,12 +553,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             const char* prev_fast = std::getenv("STRATA_HC_Q8_FAST");
             const std::string saved_fast = prev_fast ? prev_fast : "";
             auto set_fast = [](const char* val) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
-#else
                 if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
                 else unsetenv("STRATA_HC_Q8_FAST");
-#endif
             };
             // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
             for (int tt = 1; tt <= T; ++tt) {
@@ -622,10 +612,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 }
             }
             set_fast(prev_fast ? saved_fast.c_str() : nullptr);
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
             const bool prev_pdl = strata::kernels::pdl_scope();
             strata::kernels::pdl_scope() = true;
-#endif
             for (int tt = 1; tt <= T && !q8g_bad; ++tt) {
                 std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
                 for (int t = 0; t < tt; ++t) {
@@ -685,13 +673,10 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 check(cudaGraphExecDestroy(qx), "q8g xdest");
                 check(cudaGraphDestroy(qg), "q8g gdest");
             }
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
             strata::kernels::pdl_scope() = prev_pdl;
-#endif
             std::printf("  fused GR Q8_0 multi PDL+graph replay+DSM q8_1, T 1..8: %s\n", q8g_bad ? "FAIL" : "pass");
             bad += q8g_bad;
         }
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
         // Default AoS path (STRATA_HC_SOA128=0, STRATA_HC_Q8_FAST=0): the T=1 serial read must be bit-identical to
         // token 0 of every T=2..8 window. Each token of a window is computed independently, so any per-field diff
         // here is contraction drift between gr_down_q8_fast_kernel<1, 1, true> and the <T, 4, true> instantiations
@@ -704,20 +689,12 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             const char* prev_fast_x = std::getenv("STRATA_HC_Q8_FAST");
             const std::string saved_fast_x = prev_fast_x ? prev_fast_x : "";
             auto set_soa_x = [](const char* val) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_HC_SOA128", val ? val : "");
-#else
                 if (val) setenv("STRATA_HC_SOA128", val, 1);
                 else unsetenv("STRATA_HC_SOA128");
-#endif
             };
             auto set_fast_x = [](const char* val) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
-#else
                 if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
                 else unsetenv("STRATA_HC_Q8_FAST");
-#endif
             };
             set_soa_x("0");
             set_fast_x("0");
@@ -776,7 +753,6 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             std::printf("  fused GR AoS default T=1 vs T=2..8 token 0, both qinj: %s\n", t1_bad ? "FAIL" : "pass");
             bad += t1_bad;
         }
-#endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
         // Opt-in STRATA_HC_SOA128=1 parity:
         //   1. fused_gr_dequant_q8_0 bijection (0-ULP vs AoS for both q8_down and q8_up)
@@ -1001,75 +977,6 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         }
 #endif
         cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
-#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && !defined(STRATA_HIP_GFX906)
-        // Counter-free q8_mixed path (q8_cnt == nullptr, used by MTP when STRATA_QFUSE_HC_LOCAL=1 on wave32 HIP where
-        // STRATA_GR_FAST_BUILD == 0): must return true and write identical q8_1 bytes across T=1..8 and graph replays,
-        // and must return false without writing when STRATA_QFUSE_HC_LOCAL=0 and q8_cnt == nullptr.
-        if (!v3) {
-            int cf_bad = 0;
-            const char* prev_loc = std::getenv("STRATA_QFUSE_HC_LOCAL");
-            const std::string saved_loc = prev_loc ? prev_loc : "";
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", "1");
-#else
-            setenv("STRATA_QFUSE_HC_LOCAL", "1", 1);
-#endif
-            for (int tt = 1; tt <= T && !cf_bad; ++tt) {
-                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
-                for (int t = 0; t < tt; ++t) { qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36; qa[t].q8_cnt = nullptr; }
-                for (int rep = 0; rep < 2 && !cf_bad; ++rep) {
-                    check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "cf R");
-                    check(cudaMemsetAsync(d_q, 0xff, qbytes, stream), "cf poison");
-                    bool wrote = false;
-                    cudaGraph_t qg = nullptr;
-                    cudaGraphExec_t qx = nullptr;
-                    if (rep == 0) {
-                        wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
-                    } else {
-                        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cf begin");
-                        wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
-                        check(cudaStreamEndCapture(stream, &qg), "cf end");
-                        check(cudaGraphInstantiate(&qx, qg, nullptr, nullptr, 0), "cf inst");
-                        check(cudaGraphLaunch(qx, stream), "cf replay 1");
-                        check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "cf poison 2");
-                        check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "cf R2");
-                        check(cudaGraphLaunch(qx, stream), "cf replay 2");
-                    }
-                    strata::kernels::native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
-                    check(cudaStreamSynchronize(stream), "cf sync");
-                    if (qx) { cudaGraphExecDestroy(qx); cudaGraphDestroy(qg); }
-                    check(cudaMemcpy(hq.data(), d_q, (size_t) tt * (N / 32) * 36, cudaMemcpyDeviceToHost), "cf read");
-                    check(cudaMemcpy(hr.data(), d_ref, (size_t) tt * (N / 32) * 36, cudaMemcpyDeviceToHost), "cf ref");
-                    if (!wrote || std::memcmp(hq.data(), hr.data(), (size_t) tt * (N / 32) * 36) != 0) ++cf_bad;
-                }
-            }
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", "0");
-#else
-            setenv("STRATA_QFUSE_HC_LOCAL", "0", 1);
-#endif
-            {
-                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + 2);
-                for (int t = 0; t < 2; ++t) { qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36; qa[t].q8_cnt = nullptr; }
-                check(cudaMemsetAsync(d_q, 0xa5, qbytes, stream), "cf off poison");
-                const bool wrote = fused_gr_read_multi(qa.data(), 2, d_xn, stream);
-                check(cudaStreamSynchronize(stream), "cf off sync");
-                check(cudaMemcpy(hq.data(), d_q, (size_t) 2 * (N / 32) * 36, cudaMemcpyDeviceToHost), "cf off read");
-                bool untouched = true;
-                for (size_t i = 0; i < (size_t) 2 * (N / 32) * 36; ++i) untouched = untouched && (hq[i] == 0xa5);
-                if (wrote || !untouched) ++cf_bad;
-            }
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", prev_loc ? saved_loc.c_str() : "");
-#else
-            if (prev_loc) setenv("STRATA_QFUSE_HC_LOCAL", saved_loc.c_str(), 1);
-            else unsetenv("STRATA_QFUSE_HC_LOCAL");
-#endif
-            std::printf("  fused GR counter-free q8_1 (q8_cnt == nullptr), T 1..8, direct/graph + LOCAL=0 guard: %s\n",
-                        cf_bad ? "FAIL" : "pass");
-            bad += cf_bad;
-        }
-#endif
         cudaFree(d_q); cudaFree(d_ref); cudaFree(d_cnt);
     }
 
@@ -1553,11 +1460,7 @@ int fused_wide_hc_parity(const float* d_norm, const uint16_t* d_down, const uint
 
 int main(int argc, char** argv) {
     // this test compares the default kernels bit for bit; the split read (a default on a 12.0 card since 0.2.7) is STRATA_GR_V3=1 below
-#if defined(_WIN32)
-    if (std::getenv("STRATA_GR_V3") == nullptr) _putenv_s("STRATA_GR_V3", "0");
-#else
     if (std::getenv("STRATA_GR_V3") == nullptr) setenv("STRATA_GR_V3", "0", 1);
-#endif
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;

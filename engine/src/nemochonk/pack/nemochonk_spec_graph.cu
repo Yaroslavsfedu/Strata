@@ -23,18 +23,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#define STRATA_NC_CPU_PAUSE() _mm_pause()
-#else
 #define STRATA_NC_CPU_PAUSE() __builtin_ia32_pause()
-#endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define STRATA_NC_CPU_PAUSE() asm volatile("yield" ::: "memory")
-#else
-#define STRATA_NC_CPU_PAUSE() std::this_thread::yield()
-#endif
 
 #if !defined(NEMOCHONK_SIM_GPU) && (defined(__CUDACC__) || defined(__HIPCC__))
 #define STRATA_NC_SPEC_GPU 1

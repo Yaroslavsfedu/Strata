@@ -25,11 +25,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include <mma.h>
-#else
-#include "strata/kernels/gfx_arch.hpp"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -456,7 +452,6 @@ k_q4s_grouped_act(const unsigned long long* __restrict__ grp_ptr,
     }
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // -----------------------------------------------------------------------------
 // Cleanroom zero-I2F dp4a (0x4B400000) Q4S Decode / Verify Kernels (CUDA sm_61+)
 // 2 rows/warp (8 rows/CTA), cooperative SMEM int8 activation staging, fused
@@ -742,7 +737,6 @@ k_q4s_grouped_act_dp4a(const unsigned long long* __restrict__ grp_ptr,
         }
     }
 }
-#endif  // !STRATA_USE_HIP && !__HIPCC__
 
 // -----------------------------------------------------------------------------
 // Prefill kernels: tile builder, parallel Stage 2, 0-ULP scalar tiled fallback,
@@ -983,7 +977,6 @@ k_q4s_scalar_tile(const unsigned long long* __restrict__ grp_ptr,
 // -----------------------------------------------------------------------------
 // CUDA sm_70+ Exact-Integer FP16 Tensor-Core Prefill Kernels (hi + lo split)
 // -----------------------------------------------------------------------------
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -1728,9 +1721,6 @@ k_q4s_tc_i8(const unsigned long long* __restrict__ grp_ptr,
 }  // namespace
 #include "strata_hmma_grouped_experts.cuh"
 namespace {
-#else  // STRATA_USE_HIP || __HIPCC__: the gfx11 / gfx12 WMMA prompt tile
-#include "q4s_expert_hip_wmma.inc"
-#endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 // -----------------------------------------------------------------------------
 // Host-side per-device lookup tables and prefill workspace
@@ -1808,9 +1798,7 @@ struct Q4sPrefillWork {
 
     // Cached cudaFuncSetAttribute max dynamic SMEM set per (code 1..8, dn 0..1)
     std::atomic<int> smem_set[9][2]{};
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     std::atomic<int> smem_hmma_set[9][2]{};
-#endif
 #if defined(STRATA_RTX30_CUDA) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
     // INT8 TC / Wave32 INT8 WMMA prefill activation buffers (4x smaller than xh+xl)
     int8_t* xq_gu = nullptr;
@@ -1977,7 +1965,6 @@ struct Q4sPrefillWork {
 
 Q4sPrefillWork g_pf_work[kMaxDevices];
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #ifdef STRATA_RTX30_CUDA
 inline bool q4s_prefill_i8_tc_enabled(int dev) {
     if (q4s_force_exact_env()) return false;
@@ -2086,7 +2073,6 @@ void launch_tc_code(Q4sPrefillWork& w, int cc,
         w.tile_g + C * tile_stride, w.tile_j + C * tile_stride, w.code_ntiles + C,
         ent_dst, ent_tok, xh, xl, xs, out, rows, K, e8p, trit);
 }
-#endif
 
 }  // namespace
 
@@ -2142,7 +2128,6 @@ bool q4s_init(int device) {
 
     if (ok) {
         int maj = 0, mnr = 0, max_sm = 49152;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
         int optin = 0;
@@ -2155,7 +2140,6 @@ bool q4s_init(int device) {
                 max_sm = base_sm;
             }
         }
-#endif
         g_dev[slot].cc.store(maj * 10 + mnr, std::memory_order_relaxed);
         g_dev[slot].max_smem.store(max_sm, std::memory_order_relaxed);
         g_dev[slot].e8p.store(d_e8p, std::memory_order_release);
@@ -2171,19 +2155,6 @@ bool q4s_init(int device) {
 }
 
 bool q4s_prefill_tc_available(int device) {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    // HIP: the gfx11 / gfx12 WMMA tile (q4s_expert_hip_wmma.inc); STRATA_Q4S_EXACT=1 or STRATA_Q4S_WMMA=0 keep the scalar tile
-    if (q4s_force_exact_env() || q4s_hw_env_off()) return false;
-    int dev = device;
-    if (dev < 0) {
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-    }
-    if (!q4s_init(dev)) return false;
-    return q4s_hw_arch_ok(dev);
-#else
     if (q4s_force_exact_env()) return false;
     int dev = device;
     if (dev < 0) {
@@ -2199,7 +2170,6 @@ bool q4s_prefill_tc_available(int device) {
     // sm_70+ with at least 56 KiB dynamic SMEM (covers all codes 1..8 including S8_K = 52.8 KiB;
     // Volta sm_70 has 96 KiB, Turing sm_75 has 64 KiB, Ampere+ has >= 100 KiB).
     return cc >= 70 && max_sm >= static_cast<int>(tc_smem_bytes<8>(cc == 70 ? kVoltaCwBytes : 0));
-#endif
 }
 
 size_t q4s_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff) noexcept {
@@ -2257,31 +2227,6 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_st
     }
 #endif
 
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    // RDNA4 (gfx12) dedicated HIP-Graph-capturable TB=8 LDS sdot4 decode/verify path (strictly isolated from gfx11/gfx103x).
-    if (!q4s_force_exact_env() && q4s_r97_sdot4_env_enabled() && q4s_hw_arch_mode(dev) == 3 &&
-        n_embd <= 2048 && n_ff <= 2048 && (n_embd & 255) == 0 && (n_ff & 127) == 0) {
-        const size_t dn_xs_off = ((static_cast<size_t>(cap_entries) * static_cast<size_t>(n_ff)) + 255u) & ~size_t(255);
-        {
-            const dim3 grid((2 * n_ff + 7) / 8, gy);
-            k_q4s_grouped_sdot4_r97<false><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok,
-                xr_f32, 0, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
-        }
-        {
-            const int nwarps = std::min(8, std::max(1, n_ff / 128));
-            k_q4s_grouped_act_i8_r97<<<gy, nwarps * 32, 0, s>>>(
-                grp_ptr, grp_start, n_groups_dev, cap_g, gu_scratch, act_scratch, dn_xs_off, n_ff);
-        }
-        {
-            const dim3 grid((n_embd + 7) / 8, gy);
-            k_q4s_grouped_sdot4_r97<true><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok,
-                act_scratch, dn_xs_off, out_f32, n_embd, n_ff, e8p, trit);
-        }
-        return;
-    }
-#endif
 
     // Stage 1: gu = W_gu . xr_f32
     {
@@ -2319,32 +2264,6 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_st
 }
 
 void q4s_prefill_prep_x(const float* xr_f32, int n_tok, int n_embd, void* stream) {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    if (n_tok <= 0 || n_embd <= 0) return;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return;
-    if (!q4s_prefill_tc_available(dev)) return;
-    const int hw_mode = q4s_hw_arch_mode(dev);
-    Q4sPrefillWork& w = g_pf_work[dev & (kMaxDevices - 1)];
-    std::lock_guard<std::mutex> lk(w.mu);
-    const size_t elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
-    const size_t n_groups = elems / 64;
-    const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
-    if (((hw_mode == 1 || hw_mode == 3) && q4s_hw_i8_enabled()) || (hw_mode == 2 && q4s_rdna2_sdot4_enabled())) {
-        if (!w.ensure_i8_gu(elems)) return;
-        k_q4s_hw_quant_i8<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            xr_f32, n_groups, w.xq_gu, w.xqs_gu);
-        return;
-    }
-    if (!w.ensure_split_gu(elems)) return;
-    if (hw_mode == 2) {
-        k_q4s_rdna2_act_f16<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            xr_f32, n_groups, w.xh_gu, w.xs_gu);
-    } else {
-        k_q4s_hw_split_act<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            xr_f32, n_groups, w.xh_gu, w.xl_gu, w.xs_gu);
-    }
-#else
     if (n_tok <= 0 || n_embd <= 0) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
@@ -2369,7 +2288,6 @@ void q4s_prefill_prep_x(const float* xr_f32, int n_tok, int n_embd, void* stream
 #endif  // STRATA_RTX30_CUDA
     k_q4s_split_act<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         xr_f32, n_groups, w.xh_gu, w.xl_gu, w.xs_gu);
-#endif
 }
 
 void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -2405,13 +2323,10 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
     const uint32_t dm = (dn_code_mask & kAllCodesMask) ? (dn_code_mask & kAllCodesMask) : kAllCodesMask;
 
     bool use_tc = false;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     bool use_hmma_4p8c = false;
-#endif
 #ifdef STRATA_RTX30_CUDA
     bool use_i8_tc = false;
 #endif  // STRATA_RTX30_CUDA
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     const int cc = g_dev[slot].cc.load(std::memory_order_acquire);
     if (!force_exact && !q4s_force_exact_env() && n_entries >= 64 && q4s_hmma_4p8c_enabled(dev) &&
         (n_embd % hmma_grouped::kKS == 0) && (n_ff % hmma_grouped::kKS == 0)) {
@@ -2441,50 +2356,6 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             }
         }
     }
-#else
-    // HIP: gfx12 (RDNA4, mode 3) dedicated 128x64 INT8 WMMA; gfx11 (RDNA3/3.5, mode 1) 64x64/64x32 INT8 WMMA;
-    //      gfx1030/1031/1032 (RDNA2, mode 2) INT8 sdot4 (or fdot2 if STRATA_Q4S_RDNA2_SDOT4=0).
-    int hip_hw_mode = 0;
-    bool hip_use_i8 = false;
-    bool hip_use_r2_sdot4 = false;
-    if (!force_exact && n_entries >= 32 && q4s_prefill_tc_available(dev)) {
-        hip_hw_mode = q4s_hw_arch_mode(dev);
-        const size_t gu_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(n_embd);
-        const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
-        if ((hip_hw_mode == 1 || hip_hw_mode == 3) && q4s_hw_i8_enabled() && w.ensure_i8_gu(gu_elems) && w.ensure_i8_dn(dn_elems)) {
-            use_tc = true;
-            hip_use_i8 = true;
-            if (prep_x) {
-                const size_t ng = gu_elems / 64;
-                k_q4s_hw_quant_i8<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                    xr_f32, ng, w.xq_gu, w.xqs_gu);
-            }
-        } else if (hip_hw_mode == 2 && q4s_rdna2_sdot4_enabled() && w.ensure_i8_gu(gu_elems) && w.ensure_i8_dn(dn_elems)) {
-            use_tc = true;
-            hip_use_r2_sdot4 = true;
-            if (prep_x) {
-                const size_t ng = gu_elems / 64;
-                k_q4s_hw_quant_i8<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                    xr_f32, ng, w.xq_gu, w.xqs_gu);
-            }
-        } else if (w.ensure_split_gu(gu_elems) && w.ensure_split_dn(dn_elems)) {
-            use_tc = true;
-            if (prep_x) {
-                const size_t ng = gu_elems / 64;
-                if (hip_hw_mode == 2) {
-                    k_q4s_rdna2_act_f16<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                        xr_f32, ng, w.xh_gu, w.xs_gu);
-                } else {
-                    k_q4s_hw_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                        xr_f32, ng, w.xh_gu, w.xl_gu, w.xs_gu);
-                }
-            }
-        }
-    }
-#ifdef STRATA_RTX30_CUDA
-    (void) use_i8_tc;
-#endif  // STRATA_RTX30_CUDA
-#endif
 
     // ---------------- Stage 1: Gate/Up ----------------
     if (!use_tc) {
@@ -2496,7 +2367,6 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles,
             ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
     } else {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (use_hmma_4p8c) {
             k_q4s_build_tiles<<<1, 256, 0, s>>>(
                 grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/3,
@@ -2546,56 +2416,9 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             if (gm & (1u << 8)) launch_tc_code<8, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
 #endif  // STRATA_RTX30_CUDA
         }
-#else
-        const int hip_tn = (hip_use_i8 && n_entries >= (hip_hw_mode == 3 ? 512 : 2048)) ? 64 : kTcN;
-        k_q4s_build_tiles<<<1, 256, 0, s>>>(
-            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/1,
-            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp, hip_tn);
-        const int max_tiles_tc = n_entries / hip_tn + n_groups + 1;
-        if (hip_use_i8 && hip_hw_mode == 3) {
-#define Q4S_HWI8_R97_GU(CC) \
-            if (gm & (1u << CC)) launch_hw_i8_r97_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, hip_tn, ent_dst, ent_tok, w.xq_gu, w.xqs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
-            Q4S_HWI8_R97_GU(1) Q4S_HWI8_R97_GU(3) Q4S_HWI8_R97_GU(4) Q4S_HWI8_R97_GU(5) Q4S_HWI8_R97_GU(6) Q4S_HWI8_R97_GU(7) Q4S_HWI8_R97_GU(8)
-#undef Q4S_HWI8_R97_GU
-        } else if (hip_use_i8) {
-#define Q4S_HWI8_GU(CC) \
-            if (gm & (1u << CC)) launch_hw_i8_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, hip_tn, ent_dst, ent_tok, w.xq_gu, w.xqs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
-            Q4S_HWI8_GU(1) Q4S_HWI8_GU(3) Q4S_HWI8_GU(4) Q4S_HWI8_GU(5) Q4S_HWI8_GU(6) Q4S_HWI8_GU(7) Q4S_HWI8_GU(8)
-#undef Q4S_HWI8_GU
-        } else if (hip_use_r2_sdot4) {
-#define Q4S_R2I8_GU(CC) \
-            if (gm & (1u << CC)) launch_rdna2_sdot4_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_gu, w.xqs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
-            Q4S_R2I8_GU(1) Q4S_R2I8_GU(3) Q4S_R2I8_GU(4) Q4S_R2I8_GU(5) Q4S_R2I8_GU(6) Q4S_R2I8_GU(7) Q4S_R2I8_GU(8)
-#undef Q4S_R2I8_GU
-        } else if (hip_hw_mode == 2) {
-#define Q4S_R2_GU(CC) \
-            if (gm & (1u << CC)) launch_rdna2_fdot2_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
-            Q4S_R2_GU(1) Q4S_R2_GU(3) Q4S_R2_GU(4) Q4S_R2_GU(5) Q4S_R2_GU(6) Q4S_R2_GU(7) Q4S_R2_GU(8)
-#undef Q4S_R2_GU
-        } else {
-#define Q4S_HW_GU(CC) \
-            if (gm & (1u << CC)) launch_hw_code<CC, false>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
-            Q4S_HW_GU(1) Q4S_HW_GU(3) Q4S_HW_GU(4) Q4S_HW_GU(5) Q4S_HW_GU(6) Q4S_HW_GU(7) Q4S_HW_GU(8)
-#undef Q4S_HW_GU
-        }
-        if (gm & (1u << 2)) {
-            const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
-            k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
-                ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
-        }
-#endif
     }
 
     // ---------------- Stage 2: SwiGLU / S_xd + FWHT-128 (+ fused INT8 quant on HIP when code 2 absent) ----------------
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    const bool hip_fused_act_i8 = use_tc && (hip_use_i8 || hip_use_r2_sdot4) && ((dm & (1u << 2)) == 0);
-    if (hip_fused_act_i8) {
-        const int nwarps = std::min(8, std::max(1, n_ff / 128));
-        k_q4s_prefill_act_i8<<<n_entries, nwarps * 32, 0, s>>>(
-            grp_ptr, w.ent_grp, n_entries, gu_scratch, w.xq_dn, w.xqs_dn, n_ff);
-    } else
-#endif
     {
         const int nwarps = std::min(8, std::max(1, n_ff / 128));
         k_q4s_prefill_act<<<n_entries, nwarps * 32, 0, s>>>(
@@ -2609,7 +2432,6 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles,
             ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
     } else {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (use_hmma_4p8c) {
             k_q4s_build_tiles<<<1, 256, 0, s>>>(
                 grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/3,
@@ -2673,59 +2495,6 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             if (dm & (1u << 8)) launch_tc_code<8, true>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
 #endif  // STRATA_RTX30_CUDA
         }
-#else
-        if (!hip_fused_act_i8) {
-            const size_t dn_elems = static_cast<size_t>(n_entries) * static_cast<size_t>(n_ff);
-            const size_t ng = dn_elems / 64;
-            if (hip_use_i8 || hip_use_r2_sdot4) {
-                k_q4s_hw_quant_i8<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                    act_scratch, ng, w.xq_dn, w.xqs_dn);
-            } else if (hip_hw_mode == 2) {
-                k_q4s_rdna2_act_f16<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                    act_scratch, ng, w.xh_dn, w.xs_dn);
-            } else {
-                k_q4s_hw_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
-                    act_scratch, ng, w.xh_dn, w.xl_dn, w.xs_dn);
-            }
-        }
-        const int hip_tn = (hip_use_i8 && n_entries >= (hip_hw_mode == 3 ? 512 : 2048)) ? 64 : kTcN;
-        k_q4s_build_tiles<<<1, 256, 0, s>>>(
-            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/1,
-            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr, hip_tn);
-        const int max_tiles_tc = n_entries / hip_tn + n_groups + 1;
-        if (hip_use_i8 && hip_hw_mode == 3) {
-#define Q4S_HWI8_R97_DN(CC) \
-            if (dm & (1u << CC)) launch_hw_i8_r97_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, hip_tn, ent_dst, ent_tok, w.xq_dn, w.xqs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
-            Q4S_HWI8_R97_DN(1) Q4S_HWI8_R97_DN(3) Q4S_HWI8_R97_DN(4) Q4S_HWI8_R97_DN(5) Q4S_HWI8_R97_DN(6) Q4S_HWI8_R97_DN(7) Q4S_HWI8_R97_DN(8)
-#undef Q4S_HWI8_R97_DN
-        } else if (hip_use_i8) {
-#define Q4S_HWI8_DN(CC) \
-            if (dm & (1u << CC)) launch_hw_i8_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, hip_tn, ent_dst, ent_tok, w.xq_dn, w.xqs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
-            Q4S_HWI8_DN(1) Q4S_HWI8_DN(3) Q4S_HWI8_DN(4) Q4S_HWI8_DN(5) Q4S_HWI8_DN(6) Q4S_HWI8_DN(7) Q4S_HWI8_DN(8)
-#undef Q4S_HWI8_DN
-        } else if (hip_use_r2_sdot4) {
-#define Q4S_R2I8_DN(CC) \
-            if (dm & (1u << CC)) launch_rdna2_sdot4_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xq_dn, w.xqs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
-            Q4S_R2I8_DN(1) Q4S_R2I8_DN(3) Q4S_R2I8_DN(4) Q4S_R2I8_DN(5) Q4S_R2I8_DN(6) Q4S_R2I8_DN(7) Q4S_R2I8_DN(8)
-#undef Q4S_R2I8_DN
-        } else if (hip_hw_mode == 2) {
-#define Q4S_R2_DN(CC) \
-            if (dm & (1u << CC)) launch_rdna2_fdot2_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
-            Q4S_R2_DN(1) Q4S_R2_DN(3) Q4S_R2_DN(4) Q4S_R2_DN(5) Q4S_R2_DN(6) Q4S_R2_DN(7) Q4S_R2_DN(8)
-#undef Q4S_R2_DN
-        } else {
-#define Q4S_HW_DN(CC) \
-            if (dm & (1u << CC)) launch_hw_code<CC, true>(grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_dn, w.xl_dn, w.xs_dn, out_f32, n_embd, n_ff, e8p, trit, s);
-            Q4S_HW_DN(1) Q4S_HW_DN(3) Q4S_HW_DN(4) Q4S_HW_DN(5) Q4S_HW_DN(6) Q4S_HW_DN(7) Q4S_HW_DN(8)
-#undef Q4S_HW_DN
-        }
-        if (dm & (1u << 2)) {
-            const dim3 grid((n_embd + 3) / 4, max_tiles_s);
-            k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(
-                grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
-                ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
-        }
-#endif
     }
 }
 

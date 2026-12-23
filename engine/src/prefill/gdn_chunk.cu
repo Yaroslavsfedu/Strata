@@ -15,10 +15,8 @@
 #include "strata/kernels/gdn_pairing.hpp"
 
 #include <cuda_runtime.h>
-#if !defined(__HIPCC__)
 #include <cuda_fp16.h>
 #include <mma.h>
-#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -237,7 +235,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
 //
 // Precision: the FP16 staging is the reference's "f32 -> f16 暂存" (10-bit mantissa on the operands);
 // accumulations, the solve and the state are f32.  FP32-level, not bit-exact - see gdn_chunk_parity.
-#if !defined(__HIPCC__)
 
 __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__ state, float* __restrict__ oc,
                                                              const float* __restrict__ h,
@@ -456,7 +453,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     }
 #endif
 }
-#endif  // !HIPCC
 
 // The grow-only workspace, one per (thread, device): a layer split runs the chunked recurrence on more than
 // one card, and each card's pointers are only valid on that card - a single per-thread buffer would hand a
@@ -559,13 +555,9 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaGetLastError();
         dev = 0;
     }
-#if !defined(__HIPCC__)
     const int cc = gdn_chunk_cc_of(dev);
     const bool wmma_ok = cc == 70;
     const bool kkt_swizzled = strata::prefill::gdn_kkt_cuda_layout(cc) == strata::prefill::GdnKktLayout::Swizzled;
-#else
-    const bool wmma_ok = false;
-#endif
     // The shared-memory opt-in is a property of the DEVICE's context, not the process: a layer split runs
     // this call on more than one card, and each card needs its own cudaFuncSetAttribute before that card's
     // past-48KB launches (a process-global std::call_once left the second card at the 48 KB default, and its
@@ -577,23 +569,13 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
-#if defined(__HIPCC__)
-            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel<true>,
-                                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                        KKT_SMEM_SWIZZLED_BYTES);
-#else
             const cudaError_t ek = kkt_swizzled
                 ? cudaFuncSetAttribute(gdn_chunk_kkt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        KKT_SMEM_SWIZZLED_BYTES)
                 : cudaFuncSetAttribute(gdn_chunk_kkt_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        KKT_SMEM_PADDED_BYTES);
-#endif
-#if !defined(__HIPCC__)
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
-#else
-            const cudaError_t ew = cudaErrorInvalidValue;   // no wmma variant on HIP
-#endif
             cudaGetLastError();
             (void) ek;   // a refused opt-in leaves the FMA path's own launch to report it
             wmma_attr[dev] = ew == cudaSuccess;
@@ -623,23 +605,16 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             cudaEventRecord(pe0, cs);
         }
         if (use_wmma) {
-#if !defined(__HIPCC__)
             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("wmma");
-#endif
         } else {
-#if defined(__HIPCC__)
-            gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_SWIZZLED_BYTES, cs>>>(
-                w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
-#else
             if (kkt_swizzled)
                 gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_SWIZZLED_BYTES, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             else
                 gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_PADDED_BYTES, cs>>>(
                     w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
-#endif
             check("kkt");
         }
         if (prof) {

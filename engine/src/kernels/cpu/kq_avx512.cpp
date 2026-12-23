@@ -313,11 +313,7 @@ inline void q5k_tile(const Q5KExp* e, int nb, const void* const* act, const __m1
             const __m128i prod = _mm_madd_epi16(b.mins, q8s);
             const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
             const int mtot = _mm_extract_epi32(hsum, 0);
-#if defined(_MSC_VER) && !defined(__clang__)
-            summs[t] = summs[t] + dmin * (float) mtot;
-#else
             summs[t] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), mtot), _mm_set_ss(summs[t])));
-#endif
             const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
             const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
             const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));

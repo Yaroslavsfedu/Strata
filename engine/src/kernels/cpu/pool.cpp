@@ -12,9 +12,6 @@
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
-#if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
-#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,11 +21,6 @@
 #include <thread>
 #include <unordered_map>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include "pool_affinity_win.hpp"
-#else
 #include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
@@ -39,7 +31,6 @@
 #include <sys/syscall.h>
 #endif
 #include "pool_affinity_linux.hpp"
-#endif
 
 namespace strata::kernels::cpu {
 
@@ -124,29 +115,6 @@ const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
 
 std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<LogicalCpuInfo> out;
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return out;
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return out;
-    // a `start /affinity` or a job limit on a PC with one processor group: only those processors are the process's
-    DWORD_PTR proc_mask = 0, sys_mask = 0;
-    const bool limited = GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
-    long core = 0;
-    for (const char* p = buf.data(); p < buf.data() + len; p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship != RelationProcessorCore) continue;
-        for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
-            const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
-            for (int bit = 0; bit < 64; ++bit)
-                if ((g.Mask & (KAFFINITY(1) << bit)) && (!limited || (proc_mask & (DWORD_PTR(1) << bit))))
-                    out.push_back({(int) (g.Group * 64 + bit), core});
-        }
-        ++core;
-    }
-#elif defined(__linux__)
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
@@ -164,9 +132,6 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
         const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
         out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
     }
-#else
-    for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) out.push_back({(int) i, -1});
-#endif
     return out;
 }
 
@@ -175,71 +140,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
 // The fields the default worker count needs (pool_plan.hpp): the logical processors the process may use, the CPU
 // package of the host core and of every worker core, whether the OS told physical cores from SMT siblings, the
 // container CPU quota.  On a multi-socket CPU (not hybrid) the host package comes first in `worker_cores`.
-#if defined(_WIN32)
-// #6523: map a Windows encoded logical CPU (group * 64 + bit) to its NUMA node across ALL processor groups.
-static int cpu_numa_node_win(int cpu) {
-    if (cpu < 0) return -1;
-    static const std::vector<int> map = [] {
-        std::vector<int> m;
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(RelationNumaNode, nullptr, &len);
-        if (len == 0) return m;
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationNumaNode,
-                                              reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                                              &len))
-            return m;
-        for (DWORD off = 0; off < len;) {
-            const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-            if (e->Size == 0 || off + e->Size > len) break;
-            if (e->Relationship == RelationNumaNode) {
-                const int node = (int) e->NumaNode.NodeNumber;
-                const GROUP_AFFINITY& g = e->NumaNode.GroupMask;
-                const int base = (int) g.Group * 64;
-                if (g.Mask != 0 && base + 64 > (int) m.size()) m.resize((size_t) (base + 64), -1);
-                for (int bit = 0; bit < 64; ++bit)
-                    if (g.Mask & (KAFFINITY(1) << bit)) m[(size_t) (base + bit)] = node;
-            }
-            off += e->Size;
-        }
-        return m;
-    }();
-    return cpu < (int) map.size() ? map[(size_t) cpu] : -1;
-}
-#endif
 
 static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     topo.cpu_quota = container_cpu_quota();
     topo.worker_package.assign(topo.worker_cores.size(), -1);
-#if defined(_WIN32)
-    topo.logical = (int) GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    // #6523: populate NUMA node / package per physical core across all processor groups so multi-socket servers
-    // (>64 logical CPUs) plan workers across both sockets instead of collapsing into a single group.
-    bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
-    if (topo.host_core >= 0) {
-        topo.host_package = cpu_numa_node_win(topo.host_core);
-        if (topo.host_package < 0) known = false;
-    }
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
-        topo.worker_package[i] = cpu_numa_node_win(topo.worker_cores[i]);
-        if (topo.worker_package[i] < 0) known = false;
-    }
-    if (known && skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
-        std::vector<size_t> order(topo.worker_cores.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::stable_partition(order.begin(), order.end(),
-                              [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
-        std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
-        topo.worker_cores = std::move(cores);
-        topo.worker_package = std::move(pkgs);
-    }
-    return;
-#elif defined(__APPLE__)
-    (void) skip_first;
-    topo.logical = (int) std::thread::hardware_concurrency();
-    return;   // no SMT on Apple silicon and no sysfs: the cores are the processors
-#else
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     topo.logical = detail::get_thread_affinity(mask, &allowed) == 0 ? (int) allowed.size()
@@ -275,7 +179,6 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
     }
-#endif
 }
 
 CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
@@ -300,7 +203,6 @@ CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
 }
 
 double container_cpu_quota() {
-#if defined(__linux__)
     // the smallest cgroup CPU quota from this process's group up to the mount's root (cgroup v2 cpu.max, v1 cfs quota); see cgroup_cpu.hpp
     std::string self;
     if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
@@ -310,9 +212,6 @@ double container_cpu_quota() {
         std::fclose(f);
     }
     return cgroup_cpu_quota_at("/sys/fs/cgroup", self);
-#else
-    return 0.0;
-#endif
 }
 
 PoolPlanInput pool_plan_input(const CpuTopology& topo) {
@@ -343,139 +242,6 @@ int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, 
 
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo;
-#if defined(_WIN32)
-    // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
-    // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
-    // workers on each physical core and halve the bandwidth the expert kernel is bound by.
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        // Preserve group identity even when detailed core topology is unavailable.
-        const WORD groups = GetActiveProcessorGroupCount();
-        for (WORD group = 0; group < groups; ++group) {
-            const DWORD count = GetActiveProcessorCount(group);
-            if (count == 0 || count == (DWORD) -1 || count > 64) continue;
-            for (DWORD i = 0; i < count; ++i) topo.worker_cores.push_back((int) group * 64 + (int) i);
-        }
-        if (skip_first && !topo.worker_cores.empty()) {
-            topo.host_core = topo.worker_cores.front();
-            topo.worker_cores.erase(topo.worker_cores.begin());
-        }
-        // The OS did not say which logical processors share a core, and every one is listed as a core above: the default
-        // worker count must not count them as cores (30 workers on a 16c/32t PC would sit two to a core).  With the layout
-        // unknown the plan takes half the logical processors (pool_plan.hpp), as on Linux without sysfs.
-        topo.layout_known = false;
-        return topo;
-    }
-    std::vector<char> buf(len);
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                         (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
-        const char* p = buf.data();
-        const char* end = p + len;
-        struct CoreDesc {
-            uint8_t efficiency = 0;
-            bool has_smt = false;
-            std::vector<int> lps;
-        };
-        std::vector<CoreDesc> descs;
-        while (p < end) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            if (e->Relationship == RelationProcessorCore) {
-                CoreDesc cd;
-                cd.efficiency = e->Processor.EfficiencyClass;
-                cd.has_smt = (e->Processor.Flags & LTP_PC_SMT) != 0;
-                for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
-                    const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
-                    for (int bit = 0; bit < 64; ++bit) {
-                        if (g.Mask & (KAFFINITY(1) << bit)) {
-                            cd.lps.push_back((int) (g.Group * 64 + bit));
-                        }
-                    }
-                }
-                if (!cd.lps.empty()) {
-                    descs.push_back(std::move(cd));
-                }
-            }
-            p += e->Size;
-        }
-
-        uint8_t min_eff = 255, max_eff = 0;
-        for (const auto& c : descs) {
-            min_eff = (std::min)(min_eff, c.efficiency);
-            max_eff = (std::max)(max_eff, c.efficiency);
-        }
-
-        topo.is_hybrid = (max_eff > min_eff);
-        if (topo.is_hybrid) {
-            for (const auto& c : descs) {
-                if (c.efficiency == max_eff) {
-                    topo.p_cores++;
-                    topo.p_threads += (int) c.lps.size();
-                } else {
-                    topo.e_cores++;
-                }
-            }
-        } else {
-            topo.p_cores = (int) descs.size();
-            for (const auto& c : descs) topo.p_threads += (int) c.lps.size();
-        }
-
-        if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-            // #642 (from Hardin22's fork): on a hybrid CPU the P-cores first (the host takes the first of them), so a
-            // pool smaller than the core count (setup's --pool-workers for a hybrid CPU) runs on the P-cores and the
-            // first E-cores rather than on whatever the OS numbered first.  All cores alike: the order is unchanged.
-            if (topo.is_hybrid)
-                std::stable_sort(descs.begin(), descs.end(),
-                                 [](const CoreDesc& x, const CoreDesc& y) { return x.efficiency > y.efficiency; });
-            for (const auto& c : descs) topo.worker_cores.push_back(c.lps[0]);
-            if (skip_first && !topo.worker_cores.empty()) {
-                topo.host_core = topo.worker_cores.front();
-                topo.worker_cores.erase(topo.worker_cores.begin());
-                if (descs.front().lps.size() > 1) topo.host_sibling = descs.front().lps[1];
-            }
-            return topo;
-        }
-
-        // Hybrid CPU with Auto or PCores affinity:
-        // Prioritize Performance cores:
-        // 1. Primary logical processor of each P-core (avoids SMT resource contention)
-        // 2. SMT sibling logical processors of P-cores
-        // 3. E-cores (only as overflow in Auto mode)
-        std::vector<int> p_primaries;
-        std::vector<int> p_siblings;
-        std::vector<int> e_cores;
-
-        for (const auto& c : descs) {
-            if (c.efficiency == max_eff) {
-                p_primaries.push_back(c.lps[0]);
-                for (size_t s = 1; s < c.lps.size(); ++s) {
-                    p_siblings.push_back(c.lps[s]);
-                }
-            } else {
-                for (int lp : c.lps) e_cores.push_back(lp);
-            }
-        }
-
-        if (skip_first && !p_primaries.empty()) {
-            topo.host_core = p_primaries.front();
-            p_primaries.erase(p_primaries.begin());
-            for (const auto& c : descs)
-                if (c.lps[0] == topo.host_core) {
-                    if (c.lps.size() > 1) topo.host_sibling = c.lps[1];
-                    break;
-                }
-        }
-
-        for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        // In Auto mode, prefer physical E-cores (dedicated L1D + AVX2/FMA units) over P-core SMT siblings
-        // to avoid L1D/port contention when worker count exceeds p_cores - 1 (e.g., i7-13700H 6P+8E).
-        if (affinity != PoolAffinity::PCores) {
-            for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-        }
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-        return topo;
-    }
-#else
     // The logical CPUs this process may run on, ONE PER PHYSICAL CORE (issue #40): SMT siblings share a core's
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
@@ -645,7 +411,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
     for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     return topo;
-#endif
     return topo;
 }
 
@@ -657,18 +422,13 @@ namespace {
 
 bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
     if (core < 0) return false;
-#if defined(_WIN32)
-    return detail::set_thread_group_affinity(core, worker);
-#else
     const int error = detail::pin_thread_to_cpu(core);
     if (error != 0)
         std::fprintf(stderr, "strata cpu pool: affinity for worker %d (CPU %d) failed: %d; previous affinity kept\n",
                      worker, core, error);
     return error == 0;
-#endif
 }
 
-#if defined(__linux__)
 // Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
 // so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
 std::string sysfs_root() {
@@ -687,63 +447,26 @@ int cpu_numa_node(int cpu) {
     }
     return -1;
 }
-#endif
 
 // The NUMA nodes with CPUs this machine has (0.2.2: the split is tried by itself from 2 on).  Linux: the sysfs node folder
 // (numa_pool.hpp); Windows: GetNumaHighestNodeNumber; any other system, or a sandbox that hides the folder: 1.
 int numa_node_count() {
-#if defined(__linux__)
     return (std::max)(1, numa_cpu_node_count_at(sysfs_root() + "/devices/system/node"));
-#elif defined(_WIN32)
-    ULONG highest = 0;
-    return GetNumaHighestNodeNumber(&highest) ? (int) highest + 1 : 1;
-#else
-    return 1;
-#endif
 }
 
 // The real-node split for threads on `thread_core` (numa_pool.hpp).  On Linux it runs whenever >=2 nodes exist;
 // on Windows (#6523/#6554) it runs across processor groups when STRATA_NUMA_ARENA=1 or explicit STRATA_NUMA_SPLIT=1.
 NumaSplitDecision decide_real_numa_split([[maybe_unused]] const std::vector<int>& thread_core, [[maybe_unused]] int n_workers,
                                          [[maybe_unused]] bool pinned) {
-#if defined(__linux__)
     // the expert source's own reading of it (expert_source.cpp): exactly "1"
     const char* rotate = std::getenv("STRATA_EXCHANGE_ROTATE");
     return decide_numa_split(thread_core, n_workers, pinned, rotate != nullptr && std::strcmp(rotate, "1") == 0, cpu_numa_node);
-#elif defined(_WIN32)
-    const char* arena = std::getenv("STRATA_NUMA_ARENA");
-    const char* split = std::getenv("STRATA_NUMA_SPLIT");
-    const bool win_numa_opt = (arena != nullptr && arena[0] == '1') || (split != nullptr && std::strcmp(split, "1") == 0);
-    if (!win_numa_opt) {
-        NumaSplitDecision d;
-        d.why = "on Windows, set STRATA_NUMA_ARENA=1 (or STRATA_NUMA_SPLIT=1) to enable multi-node pool split";
-        return d;
-    }
-    const char* rotate = std::getenv("STRATA_EXCHANGE_ROTATE");
-    return decide_numa_split(thread_core, n_workers, pinned, rotate != nullptr && std::strcmp(rotate, "1") == 0, cpu_numa_node_win);
-#else
-    NumaSplitDecision d;
-    d.why = "the split needs Linux or Windows";
-    return d;
-#endif
 }
 
 }  // namespace
 
 ThreadAffinity pin_current_thread(int core) {
     if (core < 0) return {};
-#if defined(_WIN32)
-    ThreadAffinity previous;
-    ULONG target = 0;
-    if (!detail::get_thread_cpu_sets(previous.cpu_sets) || !detail::cpu_set_for_core(core, target) ||
-        !SetThreadSelectedCpuSets(GetCurrentThread(), &target, 1)) {
-        std::fprintf(stderr, "strata cpu pool: host CPU Set selection for processor %d failed: %lu; previous placement kept\n",
-                     core, (unsigned long) GetLastError());
-        return {};
-    }
-    previous.valid = true;
-    return previous;
-#else
     ThreadAffinity previous;
     int error = detail::get_thread_affinity(previous.mask);
     if (error == 0) error = detail::pin_thread_to_cpu(core);
@@ -753,23 +476,13 @@ ThreadAffinity pin_current_thread(int core) {
     }
     previous.valid = true;
     return previous;
-#endif
 }
 
 void restore_thread_affinity(const ThreadAffinity& previous) {
     if (!previous.valid) return;
-#if defined(_WIN32)
-    // Clearing an originally empty selection restores process-default/all-group eligibility without
-    // turning the caller's implicit Windows 11 affinity into an explicit single-group hard mask.
-    if (!SetThreadSelectedCpuSets(GetCurrentThread(), previous.cpu_sets.empty() ? nullptr : previous.cpu_sets.data(),
-                                 (ULONG) previous.cpu_sets.size()))
-        std::fprintf(stderr, "strata cpu pool: host CPU Set restoration failed: %lu\n",
-                     (unsigned long) GetLastError());
-#else
     const int error = detail::set_thread_affinity(previous.mask);
     if (error != 0)
         std::fprintf(stderr, "strata cpu pool: host affinity restoration failed: %d\n", error);
-#endif
 }
 
 namespace {
@@ -794,14 +507,12 @@ bool diag_pool_on() {
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
 NumaSplitPlan g_numa_plan;
 const ExpertPool* g_numa_owner = nullptr;
-#if defined(__linux__)
 // Per-pool initial Linux CPU affinity mask captured in ExpertPool::ExpertPool BEFORE the host thread
 // pins itself to one core (session.cpp:1050).  With lazy=true, start_workers() runs on that 1-core-pinned
 // host thread, so pthread_create inherits the 1-core mask.  Unpinned workers (core < 0, e.g. --pool-workers >
 // physical cores, or failed pins) restore this mask so they do not pile onto the host's single core (#10772, #10726).
 std::mutex g_pool_init_aff_mu;
 std::unordered_map<const ExpertPool*, std::vector<unsigned long>> g_pool_init_aff;
-#endif
 }  // namespace
 
 const NumaSplitPlan& active_numa_split() { return g_numa_plan; }
@@ -844,7 +555,6 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "; host %s", hn);
     if (hs >= 0) std::fprintf(f, " %d", hs);
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
-#if defined(__linux__)
     // the kernel's view of every thread of the process (no debugger needed): tid, name, run state (R running, S sleeping, D disk wait), the CPU it last ran on and what
     // it waits in: a worker that spins shows R, one in the futex of the sleep shows S / futex_wait_queue (issue #35, the pool_tasks_test stall)
     if (DIR* d = opendir("/proc/self/task")) {
@@ -874,7 +584,6 @@ void ExpertPool::diag(std::FILE* f) const {
         std::fprintf(f, "\n");
         closedir(d);
     }
-#endif
 }
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks, bool lazy)
@@ -882,7 +591,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
-#if defined(__linux__)
     {
         std::vector<unsigned long> init_mask;
         if (detail::get_thread_affinity(init_mask) == 0 && !init_mask.empty()) {
@@ -890,7 +598,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             g_pool_init_aff[this] = std::move(init_mask);
         }
     }
-#endif
     const char* gov_env = std::getenv("STRATA_CPU_GOVERNOR");
     const bool cpu_gov = gov_env != nullptr && gov_env[0] != '\0' && std::strcmp(gov_env, "0") != 0;
     cpu_gov_ = cpu_gov;
@@ -936,15 +643,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         if (explicit_cores_) return;   // --pool-cores: the person's order stays
         if (topo_.worker_package.size() != topo_.worker_cores.size()) return;
         std::vector<int> key = topo_.worker_package;
-#if defined(__linux__)
         std::vector<int> by_node;
         for (int c : topo_.worker_cores) by_node.push_back(cpu_numa_node(c));
         if (std::none_of(by_node.begin(), by_node.end(), [](int n) { return n < 0; })) key = by_node;
-#elif defined(_WIN32)
-        std::vector<int> by_node;
-        for (int c : topo_.worker_cores) by_node.push_back(cpu_numa_node_win(c));
-        if (std::none_of(by_node.begin(), by_node.end(), [](int n) { return n < 0; })) key = by_node;
-#endif
         std::vector<int> cores, pkgs;
         for (size_t i : interleave_packages(key)) {
             cores.push_back(topo_.worker_cores[i]);
@@ -1130,40 +831,27 @@ void ExpertPool::start_workers() {
     threads_.reserve((size_t) n_);
     const bool pin = pinned_;
     const bool cpu_gov = cpu_gov_;
-#if defined(__linux__)
     std::vector<unsigned long> init_mask;
     {
         std::lock_guard<std::mutex> lk(g_pool_init_aff_mu);
         const auto it = g_pool_init_aff.find(this);
         if (it != g_pool_init_aff.end()) init_mask = it->second;
     }
-#endif
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
-#if defined(__linux__)
         threads_.emplace_back([this, i, core, cpu_gov, init_mask] {
-#else
-        threads_.emplace_back([this, i, core, cpu_gov] {
-#endif
             strata::platform::name_this_thread("strata-pool", i);
-#if defined(_WIN32)
-            if (cpu_gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (core >= 0) {
                 if (!pin_this_thread(core, i)) {
-#if defined(__linux__)
                     if (!init_mask.empty()) (void) detail::set_thread_affinity(init_mask);
-#endif
                     if (numa_n_ > 0)
                         std::fprintf(stderr, "strata cpu pool: NUMA split: worker %d not pinned to CPU %d, its slice's rows may "
                                              "be read remotely\n", i, core);
                 }
             } else {
-#if defined(__linux__)
                 if (!init_mask.empty()) (void) detail::set_thread_affinity(init_mask);
-#endif
             }
             worker(i);
         });
@@ -1214,12 +902,10 @@ ExpertPool::~ExpertPool() {
         publish();
         for (auto& t : threads_) t.join();
     }
-#if defined(__linux__)
     {
         std::lock_guard<std::mutex> lk(g_pool_init_aff_mu);
         g_pool_init_aff.erase(this);
     }
-#endif
 }
 
 void ExpertPool::publish() {
@@ -2143,22 +1829,3 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
 
 }  // namespace strata::kernels::cpu
 
-#if defined(_WIN32)
-// strata/platform/thread_name.hpp: the Windows half lives here, where <windows.h> is already included.  SetThreadDescription
-// (Windows 10 1607 and later) is looked up, not linked: older SDKs and toolchains lack the import.
-namespace strata::platform {
-void name_this_thread(const char* base, int index) {
-    char name[64];
-    if (index >= 0) std::snprintf(name, sizeof name, "%s-%d", base, index);
-    else std::snprintf(name, sizeof name, "%s", base);
-    using SetDesc = HRESULT(WINAPI*)(HANDLE, PCWSTR);
-    static const SetDesc fn = (SetDesc) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
-    if (fn == nullptr) return;
-    wchar_t wide[64];
-    int i = 0;
-    for (; name[i] != '\0' && i < 63; ++i) wide[i] = (wchar_t) (unsigned char) name[i];
-    wide[i] = L'\0';
-    (void) fn(GetCurrentThread(), wide);
-}
-}  // namespace strata::platform
-#endif

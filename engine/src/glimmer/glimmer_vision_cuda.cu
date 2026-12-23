@@ -42,13 +42,8 @@ size_t g_kcap = 0;
 size_t g_vcap = 0;
 size_t g_ocap = 0;
 
-#ifdef _WIN32
-constexpr size_t kStreamReserveBytes  = 384ull << 20;
-constexpr size_t kPersistReserveBytes = 1536ull << 20;
-#else
 constexpr size_t kStreamReserveBytes  = 192ull << 20;
 constexpr size_t kPersistReserveBytes = 1024ull << 20;
-#endif
 
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
     return __uint_as_float(static_cast<uint32_t>(h) << 16);

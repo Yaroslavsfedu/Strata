@@ -38,11 +38,6 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
-#if defined(__HIPCC__)
-#include "moe_f16_common.cuh"
-#include "moe_f16_kq.hpp"
-#include "moe_p1a.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -95,13 +90,8 @@ void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_
     if (!sync_debug()) return;
     std::vector<int> kind;   // the blobs' memory kinds are asked before the synchronize: after a fault the context answers nothing
     for (int i = b.e0; i < b.e1; ++i) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        hipPointerAttribute_t pa{};   // the HIP build has no mapping for the CUDA names (fnx_hip.h maps the same two)
-        if (hipPointerGetAttributes(&pa, b.blob[i - b.e0]) == hipSuccess) kind.push_back((int) pa.type);
-#else
         cudaPointerAttributes pa{};
         if (cudaPointerGetAttributes(&pa, b.blob[i - b.e0]) == cudaSuccess) kind.push_back((int) pa.type);
-#endif
         else { cudaGetLastError(); kind.push_back(-1); }
     }
     const cudaError_t e = cudaStreamSynchronize(s);
@@ -215,11 +205,7 @@ __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q2_K ? 10 : t == T_Q3_K ? 18 : t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
 }
 __host__ __device__ constexpr bool per16(int t) {
-#if defined(__HIPCC__)
-    return t == T_IQ1_M || t == T_IQ2_XS || t == T_IQ2_S || t == T_Q2_K || t == T_Q3_K || t == T_Q6_K || t == T_NVFP4;
-#else
     return t == T_IQ1_M || t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4;
-#endif
 }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
@@ -235,15 +221,10 @@ __host__ __device__ constexpr int grid_bytes(int t) {
 constexpr int kSwAst = 3;               // the staged instances' activation stages (the ring needs SPB >= AST - 1; 4 stages would not fit the ring beside it)
 constexpr size_t kSmemOptIn = 101376;   // 99 KB: the opt-in shared memory a block gets on sm_86 / sm_89 / sm_120 / sm_121
 __host__ __device__ constexpr bool sw_on(int t, bool gu) {
-#if defined(__HIPCC__)
-    (void) t; (void) gu;
-    return false;
-#else
     // (the K-quant downs: Q5_K / Q6_K rows of 256-value super-blocks, i.e. a K that is a multiple of 256 - Qwen3.6's n_ff 512; the Flash-Next geometry (640) has none; the K-quant gate/up Q4_K / Q5_K:
     // their K is the model width, 2,560 / 2,048 = 10 / 8 super-blocks)
     return gu ? (t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q2_K || t == T_Q3_K || t == T_Q4_K || t == T_Q5_K)
               : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q2_K || t == T_Q3_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0));
-#endif
 }
 // Card-selection / tile-rule staging predicate (excludes T_IQ2_S so non-sm_121 default/tile rules stay unchanged).
 __host__ __device__ constexpr bool sw_rule_on(int t, bool gu) { return sw_on(t, gu) && !(gu && t == T_IQ2_S); }

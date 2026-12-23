@@ -705,11 +705,7 @@ DevInfo& dev_info() {
     return d;
 }
 
-#if defined(STRATA_USE_HIP)
-constexpr bool kTcCompiled = false;   // the mma.sync kernels are PTX: not built for AMD, the scalar fp32 kernels serve every precision
-#else
 constexpr bool kTcCompiled = true;
-#endif
 enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5, kVarWmma = 6 };
 
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
@@ -741,9 +737,7 @@ cudaError_t validate(const MlaLatentArgs& a) {
     if (!a.q_abs || !a.q_rope || !a.lat) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kF16x2) {   // the WMMA kernel: AMD only, R = 512, P = 64, interleaved k_pe, dense visibility, 16 B aligned rows
-#if !defined(STRATA_USE_HIP)
         return cudaErrorInvalidValue;
-#endif
         if (a.R != 512 || a.P != 64 || a.pe || a.kv_pos || a.sel || a.sel_mask || a.page_table || a.lat_stride != 1152 || (reinterpret_cast<uintptr_t>(a.lat) & 15u)) return cudaErrorInvalidValue;
     }
     if (a.page_table && a.page_size <= 0) return cudaErrorInvalidValue;
@@ -827,11 +821,6 @@ Chosen choose(const MlaLatentArgs& a) {
 
 template <typename Kern, typename... Args>
 cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool pdl, Args... args) {
-#if defined(STRATA_USE_HIP)
-    (void)pdl;   // no programmatic dependent launch on AMD
-    hipLaunchKernelGGL(k, g, b, smem, st, args...);
-    return hipGetLastError();
-#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = g; cfg.blockDim = b; cfg.dynamicSmemBytes = smem; cfg.stream = st;
     cudaLaunchAttribute at[1];
@@ -839,7 +828,6 @@ cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool 
     at[0].val.programmaticStreamSerializationAllowed = 1;
     if (pdl && dev_info().cc >= 90) { cfg.attrs = at; cfg.numAttrs = 1; }
     return cudaLaunchKernelEx(&cfg, k, args...);
-#endif
 }
 
 // The attribute is set once per (kernel, device) so that a launch inside a captured graph does no host-side configuration after the first call.
@@ -854,9 +842,6 @@ void set_smem(K kernel, size_t bytes) {
     std::lock_guard<std::mutex> lk(mu);
     for (auto& p : done) if (p.first == key && p.second == dev) return;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
-#if defined(STRATA_USE_HIP)
-    (void)hipGetLastError();   // a refused attribute must not become the error of the next launch
-#endif
     done.emplace_back(key, dev);
 }
 

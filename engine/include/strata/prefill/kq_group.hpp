@@ -48,11 +48,7 @@ constexpr bool gate(bool battlemage, bool xmx_sg16_built, int xmx_mode, int kq_e
 
 /// This build's per-expert FP16 GEMM is the engine's own XMX kernel (compiled without oneMKL).
 constexpr bool gemm_own_xmx_build() noexcept {
-#if defined(STRATA_SYCL_NO_ONEMKL)
-    return true;
-#else
     return false;
-#endif
 }
 
 /// The whole decision for one layer: the grouped XMX product (true) or the path the layer had before (false).

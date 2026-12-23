@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if !defined(__HIPCC__)
 #include <cuda_fp16.h>
 
 #include "strata/core/geometry.hpp"
@@ -165,11 +164,3 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
 }
 
 }  // namespace strata::q4lite
-#else   // HIP: the FP32 chunk scan stays
-namespace strata::q4lite {
-bool gdn_tc_scan(float*, const float*, const float*, const float*, float*, int64_t, cudaStream_t, const float*, const float*, float, float*, bool* norm_done) {
-    if (norm_done) *norm_done = false;
-    return false;
-}
-}  // namespace strata::q4lite
-#endif

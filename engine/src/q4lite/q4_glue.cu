@@ -6,11 +6,7 @@
 
 #include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"
-#if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
-#else
-#include <hip/hip_fp16.h>
-#endif
 
 namespace strata::q4lite::gpu {
 

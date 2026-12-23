@@ -20,11 +20,7 @@ __device__ __forceinline__ uint32_t ord_u32(float f) {
 __device__ __forceinline__ uint32_t warp_inc_scan(uint32_t v, int lane) {
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-#if defined(STRATA_USE_HIP)
-        const uint32_t n = __shfl_up(v, off, 32);
-#else
         const uint32_t n = __shfl_up_sync(0xffffffffu, v, off);
-#endif
         if (lane >= off) v += n;
     }
     return v;
@@ -297,7 +293,6 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
     }
 }
 
-#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ void mqa_mma_bf16(float* x, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile(
@@ -591,7 +586,6 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
     (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
 #endif
 }
-#endif  // !STRATA_USE_HIP
 
 // Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
 __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
@@ -672,7 +666,6 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
 static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                 const __nv_bfloat16* idx_k_cache, float* scores,
                                                 int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
-#if !defined(STRATA_USE_HIP)
     if (sm_ver >= 80 && T >= 32 && idx_dim == 128 && idx_heads <= 8) {
         const int max_kv = pos_start + T;
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
@@ -680,10 +673,6 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
         k_dsa_indexer_scores_fast<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
         return true;
     }
-#else
-    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
-    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
-#endif
     return false;
 }
 
@@ -695,7 +684,6 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
                                               const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                               int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
     if (T <= 8 || n_heads != 16) return false;
-#if !defined(STRATA_USE_HIP)
     if (sm_ver >= 80) {
         if (sparse_idx != nullptr) {
             k_mqa_prefill_tc_w4<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
@@ -705,9 +693,6 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
             return true;
         }
     }
-#else
-    (void)sm_ver;
-#endif
     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
     return true;
 }

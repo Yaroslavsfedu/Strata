@@ -4,7 +4,6 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
 
-#if !defined(STRATA_USE_HIP)
 namespace pptrunk {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -524,9 +523,3 @@ void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
         }
     }
 }
-#else
-bool pp_trunk_init(int, int, int) { return false; }
-bool pp_trunk_ready(int, int) { return false; }
-int pp_trunk_tile_rows(int, int) { return 0; }
-void launch_pp_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, cudaStream_t) {}
-#endif

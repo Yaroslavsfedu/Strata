@@ -272,15 +272,11 @@ using ExpertFn = std::function<void(const BenchExpert&, int nt)>;
 
 // the core clock right now: a chain of dependent adds runs at one per cycle (GCC / Clang on x86-64; 0 elsewhere)
 double core_ghz() {
-#if defined(__GNUC__) && defined(__x86_64__)
     uint64_t x = 0;
     const long n = 1000000;
     const double t0 = now_us();
     for (long i = 0; i < n; ++i) __asm__ volatile("add $1, %0\n\tadd $1, %0\n\tadd $1, %0\n\tadd $1, %0" : "+r"(x));
     return 4.0 * n / ((now_us() - t0) * 1e3);
-#else
-    return 0.0;
-#endif
 }
 
 constexpr double kBlocksPerExpert = 2.0 * FF * (H / 128) + (double) H * (FF / 128);   // 128-weight blocks

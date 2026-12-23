@@ -9,21 +9,9 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
 #include <dlfcn.h>
-#if defined(__linux__)
 #include <climits>
 #include <unistd.h>
-#endif
-#endif
 
 namespace strata::mgpu {
 
@@ -47,14 +35,12 @@ std::string lower(std::string s) {
     return s;
 }
 
-#if defined(__linux__)
 bool read_text(const std::string& path, std::string& out) {
     std::ifstream f(path);
     if (!f) return false;
     std::getline(f, out);
     return !out.empty();
 }
-#endif
 
 // NVML, loaded at run time (the driver ships it; nothing links to it)
 struct Nvml {
@@ -68,11 +54,7 @@ struct Nvml {
 };
 
 void* sym(void* lib, const char* name) {
-#if defined(_WIN32)
-    return (void*) GetProcAddress((HMODULE) lib, name);
-#else
     return dlsym(lib, name);
-#endif
 }
 
 const Nvml* nvml() {
@@ -80,11 +62,7 @@ const Nvml* nvml() {
     static bool tried = false;
     if (tried) return n.lib != nullptr ? &n : nullptr;
     tried = true;
-#if defined(_WIN32)
-    n.lib = (void*) LoadLibraryA("nvml.dll");
-#else
     n.lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-#endif
     if (n.lib == nullptr) return nullptr;
     n.init = (int (*)()) sym(n.lib, "nvmlInit_v2");
     n.by_pci = (int (*)(const char*, void**)) sym(n.lib, "nvmlDeviceGetHandleByPciBusId_v2");
@@ -102,7 +80,6 @@ PcieLink read_pcie_link(const std::string& bdf_in) {
     PcieLink r;
     const std::string bdf = lower(bdf_in);
     if (bdf.empty()) return r;
-#if defined(__linux__)
     {
         const std::string base = "/sys/bus/pci/devices/" + bdf + "/";
         std::string s;
@@ -112,7 +89,6 @@ PcieLink read_pcie_link(const std::string& bdf_in) {
         if (read_text(base + "max_link_width", s)) r.width_max = std::atoi(s.c_str());
         if (r.gen > 0 && r.width > 0) { r.ok = true; return r; }
     }
-#endif
     if (const Nvml* n = nvml()) {
         void* h = nullptr;
         if (n->by_pci(bdf.c_str(), &h) == 0 && h != nullptr) {
@@ -153,7 +129,6 @@ int common_bridges_of_paths(const std::string& path_a, const std::string& path_b
 }
 
 int common_bridges(const std::string& bdf_a, const std::string& bdf_b) {
-#if defined(__linux__)
     auto resolve = [](const std::string& bdf, std::string& out) {
         char resolved[PATH_MAX] = {};
         const std::string sys = "/sys/bus/pci/devices/" + lower(bdf);
@@ -164,11 +139,6 @@ int common_bridges(const std::string& bdf_a, const std::string& bdf_b) {
     std::string pa, pb;
     if (!resolve(bdf_a, pa) || !resolve(bdf_b, pb)) return -1;
     return common_bridges_of_paths(pa, pb);
-#else
-    (void) bdf_a;
-    (void) bdf_b;
-    return -1;
-#endif
 }
 
 }  // namespace strata::mgpu

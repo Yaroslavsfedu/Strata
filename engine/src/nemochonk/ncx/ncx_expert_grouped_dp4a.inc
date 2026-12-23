@@ -2,7 +2,6 @@
 // NCX_GROUPED_DP4A=1 (X8) or 2 (X16), enabled by default on ArchClass::PASCAL.
 // Included inside ncx_expert_grouped.inc after the grouped scratch.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
-#if !defined(STRATA_USE_HIP)
 struct Dp4aWork {
     const ExpDesc* tab;
     const int *order, *expert, *start, *count, *ng;
@@ -150,8 +149,3 @@ static bool launch_grouped_dp4a(const ExpDesc* tab, const int* ids, const int* p
     else launch_dp4a_chain<false>(work, groups, ids, pairs, np, K10, clamp_scale, sc, st);
     return true;
 }
-#else
-static bool launch_grouped_dp4a(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, const GroupedScratch&, int, cudaStream_t) {
-    return false;
-}
-#endif

@@ -7,13 +7,8 @@
 #include <cstdlib>
 #include <string>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#endif
 
 namespace strata::hy4_flash {
 

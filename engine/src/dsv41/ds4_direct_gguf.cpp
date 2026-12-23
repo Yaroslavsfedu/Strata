@@ -138,20 +138,12 @@ struct BinReader {
 
     bool skip(uint64_t n) {
         if (!ok) return false;
-#if defined(_WIN32)
-        if (_fseeki64(f, static_cast<long long>(n), SEEK_CUR) != 0) { ok = false; return false; }
-#else
         if (std::fseek(f, static_cast<long>(n), SEEK_CUR) != 0) { ok = false; return false; }
-#endif
         return true;
     }
 
     uint64_t tell() const {
-#if defined(_WIN32)
-        return static_cast<uint64_t>(_ftelli64(f));
-#else
         return static_cast<uint64_t>(std::ftell(f));
-#endif
     }
 };
 
@@ -222,15 +214,9 @@ bool parse_gguf_header(const std::string& path, GgufHeader& h, std::string& err,
         err = path + ": cannot open";
         return false;
     }
-#if defined(_WIN32)
-    _fseeki64(f, 0, SEEK_END);
-    h.file_size = static_cast<uint64_t>(_ftelli64(f));
-    _fseeki64(f, 0, SEEK_SET);
-#else
     std::fseek(f, 0, SEEK_END);
     h.file_size = static_cast<uint64_t>(std::ftell(f));
     std::fseek(f, 0, SEEK_SET);
-#endif
     BinReader r{f, true};
     uint32_t magic = 0;
     uint64_t n_tensors = 0, n_kv = 0;
@@ -401,15 +387,9 @@ bool parse_safetensors_header(const std::string& path, uint64_t& data_base, uint
         err = path + ": cannot open safetensors file";
         return false;
     }
-#if defined(_WIN32)
-    _fseeki64(f, 0, SEEK_END);
-    file_size = static_cast<uint64_t>(_ftelli64(f));
-    _fseeki64(f, 0, SEEK_SET);
-#else
     std::fseek(f, 0, SEEK_END);
     file_size = static_cast<uint64_t>(std::ftell(f));
     std::fseek(f, 0, SEEK_SET);
-#endif
     uint64_t hdr_len = 0;
     if (std::fread(&hdr_len, 1, 8, f) != 8 || hdr_len == 0 || hdr_len > (128ull << 20) || 8 + hdr_len > file_size) {
         std::fclose(f);
@@ -643,11 +623,7 @@ void int_tensors_to_engram(const std::vector<GgufHeader>& gs, std::unordered_map
             for (uint64_t d : t.dims) nel *= d;
             std::FILE* f = std::fopen(g.path.c_str(), "rb");
             if (!f) continue;
-#if defined(_WIN32)
-            _fseeki64(f, static_cast<long long>(g.data_start + t.off), SEEK_SET);
-#else
             std::fseek(f, static_cast<long>(g.data_start + t.off), SEEK_SET);
-#endif
             GgufVal v;
             v.type = ValType::ARRAY;
             v.elem_type = it->second.is_i32 ? ValType::I32 : ValType::I64;

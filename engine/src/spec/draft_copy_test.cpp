@@ -274,17 +274,9 @@ void test_flags_and_contracts() {
         // Explicit STRATA_DRAFT_COPY=0 must override set_draft_copy_default(true).
         SuffixDrafter::set_draft_copy_default(true);
         check(SuffixDrafter::draft_copy_default(), "set_draft_copy_default(true) enables when env unset");
-#if defined(_WIN32)
-        _putenv_s("STRATA_DRAFT_COPY", "0");
-#else
         setenv("STRATA_DRAFT_COPY", "0", 1);
-#endif
         check(!SuffixDrafter::draft_copy_default(), "explicit STRATA_DRAFT_COPY=0 overrides set_draft_copy_default(true)");
-#if defined(_WIN32)
-        _putenv_s("STRATA_DRAFT_COPY", "");
-#else
         unsetenv("STRATA_DRAFT_COPY");
-#endif
         SuffixDrafter::set_draft_copy_default(false);
         check(!SuffixDrafter::draft_copy_default(), "restored draft_copy_default() == false");
     }

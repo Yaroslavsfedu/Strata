@@ -205,26 +205,13 @@ struct FileCloser {
 using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
 
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
-#if defined(_WIN32)
-    return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
-#else
     return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
-#endif
 }
 
 uint64_t query_file_size(std::FILE* fp) noexcept {
     if (!fp) {
         return 0ull;
     }
-#if defined(_WIN32)
-    const __int64 cur = _ftelli64(fp);
-    if (cur < 0 || _fseeki64(fp, 0, SEEK_END) != 0) {
-        return 0ull;
-    }
-    const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, cur, SEEK_SET);
-    return (end > 0) ? static_cast<uint64_t>(end) : 0ull;
-#else
     const off_t cur = ftello(fp);
     if (cur < 0 || fseeko(fp, 0, SEEK_END) != 0) {
         return 0ull;
@@ -232,7 +219,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     const off_t end = ftello(fp);
     fseeko(fp, cur, SEEK_SET);
     return (end > 0) ? static_cast<uint64_t>(end) : 0ull;
-#endif
 }
 
 bool read_exact_at(

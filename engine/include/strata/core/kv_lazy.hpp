@@ -25,10 +25,8 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 
@@ -37,15 +35,11 @@ constexpr int64_t kKvLazyFirstCells = 16384;
 
 /// Host OS virtual-memory page size in bytes (4096 on x86_64 Linux, 16384 on macOS ARM64, 65536 on 64K ARM64 Linux).
 inline uint64_t kv_lazy_page_size() {
-#ifndef _WIN32
     static const uint64_t pg = [] {
         const long v = sysconf(_SC_PAGESIZE);
         return v > 0 ? static_cast<uint64_t>(v) : 4096ull;
     }();
     return pg;
-#else
-    return 4096ull;
-#endif
 }
 
 struct KvLazy {
@@ -139,7 +133,6 @@ inline int64_t kv_lazy_keep(const KvLazy& l, int64_t cells, uint64_t page_bytes 
 /// range leaks. Only call on pages held by no GPU registration. Returns 0, or the first errno on MAP_FAILED.
 inline int kv_lazy_drop(const KvLazy& l, int64_t b, int64_t e, uint64_t page_bytes = kv_lazy_page_size()) {
     int err = 0;
-#ifndef _WIN32
     if (b >= e) return 0;
     const uintptr_t pg = static_cast<uintptr_t>(page_bytes > 0 ? page_bytes : kv_lazy_page_size());
 #ifdef MAP_NORESERVE
@@ -158,12 +151,6 @@ inline int kv_lazy_drop(const KvLazy& l, int64_t b, int64_t e, uint64_t page_byt
         void* m = mmap(reinterpret_cast<void*>(lo), static_cast<size_t>(hi - lo), PROT_READ | PROT_WRITE, kFlags, -1, 0);
         if (m == MAP_FAILED && err == 0) err = errno;
     }
-#else
-    (void) l;
-    (void) b;
-    (void) e;
-    (void) page_bytes;
-#endif
     return err;
 }
 

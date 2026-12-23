@@ -9,7 +9,6 @@
 
 namespace strata::q4lite::gpu {
 
-#if !defined(STRATA_USE_HIP)
 namespace {
 
 // Refresh effective slab pointers from base_slab_ptrs + static VRAM flags, invalidating LRU slots
@@ -169,14 +168,9 @@ __global__ void __launch_bounds__(256, 4) k_bw_moe_pcie5_fill(
 }
 
 }  // namespace
-#endif  // !defined(STRATA_USE_HIP)
 
 bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::string& err) {
     destroy();
-#if defined(STRATA_USE_HIP)
-    (void)m; (void)device; (void)keep_free; (void)err;
-    return true;
-#else
     if (!bw::lru_on(device) || m.experts_host < 128 || m.experts.empty() || !m.d_slab_ptrs) return true;
     const auto& prof = bw::device_profile(device);
     device_ = device;
@@ -235,7 +229,6 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
                  n_slots_, slot_stride_ / 1048576.0, pool_bytes_ / 1048576.0, m.experts_host);
     (void)err;
     return true;
-#endif
 }
 
 void BwMoeLru::destroy() {
@@ -258,9 +251,6 @@ void BwMoeLru::destroy() {
 }
 
 void BwMoeLru::sync_residency(const GpuModel& m, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)m; (void)s;
-#else
     if (!active_ || m.expert_in_vram.empty() || !m.d_slab_ptrs) return;
     if (m.expert_in_vram == last_in_vram_) return;
     last_in_vram_ = m.expert_in_vram;
@@ -268,7 +258,6 @@ void BwMoeLru::sync_residency(const GpuModel& m, cudaStream_t s) {
     cudaMemcpyAsync(d_in_vram_, m.expert_in_vram.data(), static_cast<size_t>(total_keys), cudaMemcpyHostToDevice, s);
     k_bw_lru_sync_base<<<(total_keys + 255) / 256, 256, 0, s>>>(
         total_keys, m.d_slab_ptrs, d_in_vram_, d_key_to_slot_, d_slot_to_key_, d_pool_, slot_stride_, d_eff_slabs_);
-#endif
 }
 
 const uint8_t* const* BwMoeLru::admit_and_fill(
@@ -276,10 +265,6 @@ const uint8_t* const* BwMoeLru::admit_and_fill(
     const uint8_t* const* base_slab_ptrs,
     const ExpertDesc* d_experts,
     cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)il; (void)n_pairs; (void)d_ridx; (void)d_experts; (void)s;
-    return base_slab_ptrs;
-#else
     if (!active_ || !base_slab_ptrs) return base_slab_ptrs;
     k_bw_moe_lru_admit<<<1, 256, 0, s>>>(
         il, n_exp_, n_pairs, d_ridx, base_slab_ptrs, d_experts, d_in_vram_,
@@ -288,7 +273,6 @@ const uint8_t* const* BwMoeLru::admit_and_fill(
     const int fill_ctas = std::max(64, 2 * sm_count_);
     k_bw_moe_pcie5_fill<<<fill_ctas, 256, 0, s>>>(d_copies_, d_n_miss_, base_slab_ptrs, d_pool_, slot_stride_);
     return d_eff_slabs_;
-#endif
 }
 
 }  // namespace strata::q4lite::gpu

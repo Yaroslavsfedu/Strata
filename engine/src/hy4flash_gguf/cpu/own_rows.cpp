@@ -23,9 +23,6 @@
 #endif
 #endif
 
-#if defined(_MSC_VER)
-#pragma fp_contract(off)
-#endif
 
 namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;

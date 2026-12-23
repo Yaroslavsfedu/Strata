@@ -132,11 +132,7 @@ int test_mapped_multi(std::mt19937& rng, cudaStream_t s) {
     const char* prev = std::getenv("STRATA_MTP_MULTI_COPY");
     const std::string saved = prev ? prev : "";
     for (const char* mode : {"1", "0"}) {
-#if defined(_WIN32)
-        _putenv_s("STRATA_MTP_MULTI_COPY", mode);
-#else
         setenv("STRATA_MTP_MULTI_COPY", mode, 1);
-#endif
         for (int i = 0; i < 7; ++i) check(cudaMemsetAsync(d_out[i], 0x5a, (size_t) (words[i] + off[i]) * 4, s), "poison");
         copy_from_mapped_multi(mc, 7, s);
         check(cudaStreamSynchronize(s), "mapped_multi");
@@ -146,12 +142,8 @@ int test_mapped_multi(std::mt19937& rng, cudaStream_t s) {
             if (r != o) ++bad;
         }
     }
-#if defined(_WIN32)
-    _putenv_s("STRATA_MTP_MULTI_COPY", prev ? saved.c_str() : "");
-#else
     if (prev) setenv("STRATA_MTP_MULTI_COPY", saved.c_str(), 1);
     else unsetenv("STRATA_MTP_MULTI_COPY");
-#endif
     for (int i = 0; i < 7; ++i) {
         (void) cudaFreeHost(h_src[i]);
         (void) cudaFree(d_ref[i]);

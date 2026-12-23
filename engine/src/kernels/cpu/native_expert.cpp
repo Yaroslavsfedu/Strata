@@ -804,7 +804,6 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     static const bool cpu512 = cpu_vnni_ok();
     if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (singleton_iq) {
-#if defined(__x86_64__) || defined(_M_X64)
             if (avx512 && flavour_avx2() &&
                 (f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22) && iq512_reference_ok(f.gu_type)) {
                 iq512_reference_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
@@ -814,7 +813,6 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 iq256x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
-#endif
             // Otherwise use the singleton dot below, keeping its row-major weight reuse across tokens.
         } else {
             if (avx512 && iq512_supported(f.gu_type)) {
@@ -911,13 +909,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             float g = 0.f, u = 0.f;
             dot.dot(n, &g, gr, act[t]);
             dot.dot(n, &u, ur, act[t]);
-#if defined(__aarch64__) || defined(_M_ARM64)
-            const float gs = *static_cast<volatile const float*>(&g) * sg;
-            const float us = *static_cast<volatile const float*>(&u) * su;
-#else
             const float gs = g * sg;
             const float us = u * su;
-#endif
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
         }
     }
@@ -979,14 +972,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
-#if defined(__x86_64__) || defined(_M_X64)
         if (flavour_avx2() && iq4nl_reference_ok()) {
             iq4nl_reference_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
-#endif
     }
-#if defined(__x86_64__) || defined(_M_X64)
     // R18: AVX-512 VNNI multi-token IQ down rows (IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S).
     // STRATA_IQ512_DOWN=1: iq512x_rows (bit-exact with ggml-cpu dot at any nt >= STRATA_IQ512_DOWN_MIN, default 2).
     // STRATA_IQ512_DOWN=2: iq512_rows (16-lane AVX-512, nt >= STRATA_IQ512_DOWN_MIN, default 2).
@@ -1021,7 +1011,6 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             }
         }
     }
-#endif
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {

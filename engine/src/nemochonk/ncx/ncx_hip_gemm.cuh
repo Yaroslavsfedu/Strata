@@ -18,9 +18,6 @@
 #define NCX_HIP_HAVE_I8_WMMA 1
 #endif
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
-#define NCX_HIP_HAVE_FDOT2 1
-#endif
 
 namespace hipgemm {
 

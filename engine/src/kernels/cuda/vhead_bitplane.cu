@@ -28,9 +28,7 @@
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/emulate.hpp"
-#if !defined(__HIPCC__)
 #include "strata/cuda/blackwell_sm120_common.cuh"
-#endif
 #include "strata/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -51,11 +49,7 @@ struct BitplaneHeadHandle {
     int n_out = 0;
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static constexpr int kMaxT = 64;
-#else
     static constexpr int kMaxT = 16;
-#endif
     static constexpr int kRhoGroups = 8;
     int rows_cap = kMaxT;    // rows of one pass and of the scratch (vhead_rows_cap at create: 32 on HIP unless the KQP AMD switch is on)
     const void* raw_w = nullptr;
@@ -714,9 +708,6 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     (void) n_in; (void) n_out; (void) T; (void) d_max_lo; (void) d_tile_hi; (void) d_seed_best;
 #endif
 }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#include "vhead_bitplane_r9700.cuh"
-#endif
 
 // ---- Exact dot helpers for Seed & Stage 2 ----
 __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
@@ -780,17 +771,9 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
             const float d8 = __low2float(xb[bq8_offset + 2 * i].ds);
             sumf += d8 * (float) (STRATA_DP4A((int) vi, u, 0) * sc);
         }
-#if defined(__HIPCC__)
-        ps[sb & 3] += d_all * sumf;
-#else
         ps[0] += d_all * sumf;   // CUDA: the v0.2.31 single running sum (ps[1..3] stay 0, so the sum below is ps[0])
-#endif
     }
-#if defined(__HIPCC__)
-    float sum = ((ps[0] + ps[1]) + ps[2]) + ps[3];
-#else
     float sum = ps[0];
-#endif
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     return sum;
@@ -926,9 +909,6 @@ __global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict
 }
 
 int current_cc() {
-#if defined(__HIPCC__)
-    return 0;
-#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
     int mj = 0, mn = 0;
@@ -938,28 +918,19 @@ int current_cc() {
         return 0;
     }
     return strata::cc_of(mj, mn);
-#endif
 }
 
 // The rows one argmax pass takes and the scratch is sized for. HIP: the 64-row pass (kMaxT, the 4-tile stage 1) is the
 // STRATA_KQP_R9700 / STRATA_KQP_STRIX switch's; with both off a window above 32 rows is split into 32-row passes over 32-row
 // scratch, as in 0.2.33, so the default R9700 head runs the kernels and launch shapes it ran before.
 int vhead_rows_cap() {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return (strata::core::kqp_r9700_active() || strata::core::kqp_strix_active()) ? BitplaneHeadHandle::kMaxT : 32;
-#else
     return BitplaneHeadHandle::kMaxT;
-#endif
 }
 
 }  // namespace
 
 bool vhead_bitplane_supported() {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return strata::core::r9700_q4_active() || strata::core::kqp_r9700_active() || strata::core::kqp_strix_active();
-#else
     return current_cc() >= 80;
-#endif
 }
 
 bool vhead_bitplane_enabled() {
@@ -1048,21 +1019,6 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
                      scratch_xsum + scratch_maxlo + scratch_tilehi + scratch_seed + scratch_best;
 
     const unsigned grid = (unsigned) ((h->n_tiles + 7) / 8);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (ggml_type == kTypeQ8_0) {
-        repack_q8_0_r97_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
-                                              h->hi_tiled, h->d_tiled, h->rho_sb, n_in, n_out);
-    } else if (ggml_type == kTypeQ4_K) {
-        repack_q45_k_r97_kernel<false><<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
-                                                      h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, n_in, n_out);
-    } else if (ggml_type == kTypeQ5_K) {
-        repack_q45_k_r97_kernel<true><<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
-                                                     h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, n_in, n_out);
-    } else {
-        repack_q6_k_r97_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
-                                              h->hi_tiled, h->d_tiled, h->rho_sb, n_in, n_out);
-    }
-#elif !defined(__HIPCC__)
     if (ggml_type == kTypeQ8_0) {
         repack_q8_0_tiled_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
                                                 h->hi_tiled, h->d_tiled, h->rho_sb, n_in, n_out);
@@ -1076,7 +1032,6 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
         repack_q6_k_tiled_kernel<<<grid, 256>>>(reinterpret_cast<const uint8_t*>(d_weights),
                                                 h->hi_tiled, h->d_tiled, h->rho_sb, n_in, n_out);
     }
-#endif
     if (cudaDeviceSynchronize() != cudaSuccess) {
         (void) cudaGetLastError();
         vhead_bitplane_destroy(h);
@@ -1131,51 +1086,6 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
                                                    h->d_x_sum, h->d_max_lo, h->d_seed_best, h->d_best);
 
     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (T <= 16) {
-        if (is_q6k) {
-            vhead_stage1_r97_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else if (has_off) {
-            vhead_stage1_r97_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else {
-            vhead_stage1_r97_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        }
-    } else if (T <= 32) {
-        if (is_q6k) {
-            vhead_stage1_r97_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else if (has_off) {
-            vhead_stage1_r97_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else {
-            vhead_stage1_r97_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        }
-    } else {
-        if (is_q6k) {
-            vhead_stage1_r97_kernel<1, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else if (has_off) {
-            vhead_stage1_r97_kernel<2, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        } else {
-            vhead_stage1_r97_kernel<0, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        }
-    }
-#elif !defined(__HIPCC__)
     const int ntiles = T <= 8 ? 1 : 2;
     if (is_q6k) {
         if (ntiles == 1)
@@ -1205,7 +1115,6 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
     }
-#endif
 
     const dim3 grid_s2(32u, (unsigned) T);
     if (h->type == kTypeQ6_K) {

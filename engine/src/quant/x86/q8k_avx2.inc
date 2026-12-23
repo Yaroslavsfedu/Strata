@@ -5,13 +5,7 @@
 // Matches quantize_q8_K_ref byte-for-byte on all inputs including exact ties and degenerate scales.
 
 static inline int q8k_ctz32_avx2(unsigned int m) {
-#if defined(_MSC_VER)
-    unsigned long idx = 0;
-    _BitScanForward(&idx, m);
-    return (int) idx;
-#else
     return __builtin_ctz(m);
-#endif
 }
 
 void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
@@ -75,10 +69,8 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
             __m256i v[4];
             for (int q = 0; q < 4; ++q) {
                 __m256 p = _mm256_mul_ps(vis, _mm256_loadu_ps(x + j + 8 * q));
-#if defined(__GNUC__)
                 // Keep multiply rounded before add to match scalar nearest_int(iscale * x) bit-for-bit
                 __asm__("" : "+x"(p));
-#endif
                 const __m256 t = _mm256_add_ps(p, magic);
                 v[q] = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(t), mant), off), c127);
                 // Sign-extend low byte so even degenerate inf/NaN iscale matches int8_t truncation in q8_K_ref

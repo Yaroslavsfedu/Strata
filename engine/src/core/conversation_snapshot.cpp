@@ -300,22 +300,13 @@ struct ParkAsync {
 ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
-#else
     static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
-#endif
 }
 bool on_device(const void* p) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    (void) p;   // (no pointer-attribute query in the shims: the slot takes no part, as when the query fails)
-    return false;
-#else
     cudaPointerAttributes at{};
     if (cudaPointerGetAttributes(&at, p) != cudaSuccess) { cudaGetLastError(); return false; }
     return at.type == cudaMemoryTypeDevice;
-#endif
 }
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
@@ -1080,11 +1071,6 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& ss, const ModelGeometry& g,
                                   const QsaState* draft, int64_t active_tokens, std::string& error) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    (void) plan; (void) incoming; (void) ss; (void) g; (void) draft; (void) active_tokens;
-    error = "conversation swap: host mapping is not verified on this backend";
-    return false;
-#else
     const size_t main_layers = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
     if (!main_layers || incoming.kv.size() != main_layers + (draft ? 1 : 0)) {
         error = "conversation swap: incompatible layer count";
@@ -1144,7 +1130,6 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         plan.layers.push_back(std::move(layer));
     }
     return swap_ranges_valid(plan, nullptr, 0, error);
-#endif
 }
 
 bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,

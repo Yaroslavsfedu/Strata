@@ -18,21 +18,11 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace strata::glimmer {
 
@@ -162,34 +152,10 @@ inline bool is_supported_weight_qtype(int qtype) noexcept {
 
 namespace detail {
 
-#ifdef _WIN32
-inline std::wstring utf8_to_wide(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    const int need = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (need <= 0) {
-        const int need_acp = MultiByteToWideChar(CP_ACP, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-        if (need_acp <= 0) return {};
-        std::wstring out(static_cast<size_t>(need_acp), L'\0');
-        MultiByteToWideChar(CP_ACP, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), need_acp);
-        return out;
-    }
-    std::wstring out(static_cast<size_t>(need), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), need);
-    return out;
-}
-
-inline bool file_exists_utf8(const std::string& path) {
-    const std::wstring wp = utf8_to_wide(path);
-    if (wp.empty()) return false;
-    const DWORD attrs = GetFileAttributesW(wp.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-#else
 inline bool file_exists_utf8(const std::string& path) {
     struct stat st{};
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
-#endif
 
 // Cross-platform read-only file mapping with positional read fallback.
 class MappedFile {
@@ -208,47 +174,11 @@ public:
         std::swap(data_, o.data_);
         std::swap(size_, o.size_);
         std::swap(mapped_, o.mapped_);
-#ifdef _WIN32
-        std::swap(file_, o.file_);
-        std::swap(mapping_, o.mapping_);
-#else
         std::swap(fd_, o.fd_);
-#endif
     }
 
     bool open(const std::string& path, bool try_mmap, std::string& err) {
         close();
-#ifdef _WIN32
-        const std::wstring wp = utf8_to_wide(path);
-        if (wp.empty()) { err = "invalid path: " + path; return false; }
-        file_ = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file_ == INVALID_HANDLE_VALUE) {
-            err = "cannot open GGUF file: " + path;
-            return false;
-        }
-        LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(file_, &fsz) || fsz.QuadPart < 0) {
-            err = "cannot stat GGUF file: " + path;
-            close();
-            return false;
-        }
-        size_ = static_cast<uint64_t>(fsz.QuadPart);
-        if (try_mmap && size_ > 0) {
-            mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-            if (mapping_ != nullptr) {
-                void* p = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
-                if (p != nullptr) {
-                    data_ = static_cast<const uint8_t*>(p);
-                    mapped_ = true;
-                } else {
-                    CloseHandle(mapping_);
-                    mapping_ = nullptr;
-                }
-            }
-        }
-        return true;
-#else
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) {
             err = "cannot open GGUF file: " + path;
@@ -269,21 +199,12 @@ public:
             }
         }
         return true;
-#endif
     }
 
     void close() noexcept {
-#ifdef _WIN32
-        if (mapped_ && data_) UnmapViewOfFile(data_);
-        if (mapping_) CloseHandle(mapping_);
-        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-        file_ = INVALID_HANDLE_VALUE;
-        mapping_ = nullptr;
-#else
         if (mapped_ && data_) ::munmap(const_cast<uint8_t*>(data_), static_cast<size_t>(size_));
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
-#endif
         data_ = nullptr;
         size_ = 0;
         mapped_ = false;
@@ -296,21 +217,6 @@ public:
             std::memcpy(dst, data_ + offset, nbytes);
             return true;
         }
-#ifdef _WIN32
-        uint8_t* out = static_cast<uint8_t*>(dst);
-        size_t done = 0;
-        while (done < nbytes) {
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 1u << 28));
-            const uint64_t cur = offset + done;
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFull);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD got = 0;
-            if (!ReadFile(file_, out + done, chunk, &got, &ov) || got == 0) return false;
-            done += got;
-        }
-        return true;
-#else
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {
@@ -323,7 +229,6 @@ public:
             done += static_cast<size_t>(got);
         }
         return true;
-#endif
     }
 
     const uint8_t* data() const noexcept { return data_; }
@@ -334,12 +239,7 @@ private:
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
     bool mapped_ = false;
-#ifdef _WIN32
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-    HANDLE mapping_ = nullptr;
-#else
     int fd_ = -1;
-#endif
 };
 
 } // namespace detail

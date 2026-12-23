@@ -6,9 +6,7 @@
 #include "strata/kernels/qsa.hpp"
 
 #include <cuda_fp16.h>
-#if !defined(STRATA_USE_HIP)
 #include <cuda_fp8.h>
-#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -17,7 +15,6 @@
 
 namespace strata::q4lite::gpu {
 
-#if !defined(STRATA_USE_HIP)
 namespace {
 
 namespace K = strata::kernels;
@@ -451,29 +448,19 @@ std::map<int, BwQsaWs>& bw_qsa_map() {
 }
 
 }  // namespace
-#endif  // !defined(STRATA_USE_HIP)
 
 bool bw_qsa_block_topk_256k(const float* scores, const int32_t* steps, int nq, int64_t max_blocks,
                             int64_t cap, int64_t active_blocks, int32_t* ids, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)scores; (void)steps; (void)nq; (void)max_blocks; (void)cap; (void)active_blocks; (void)ids; (void)s;
-    return false;
-#else
     const int64_t nb = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
     // Engage for long contexts exceeding stock TK_PER_MAX=33 (33,792 blocks = 135,168 tokens) up to 270K+
     if (nq <= 0 || nb <= 33 * 1024) return false;
     k_bw_block_topk_256k<<<static_cast<unsigned>(nq), kTkThreads, 0, s>>>(scores, steps, max_blocks, cap, ids);
     return true;
-#endif
 }
 
 bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float* q_idx,
                             const int32_t* steps, int nq, int64_t max_blocks, int64_t active_blocks,
                             float* out_scores, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    (void)pooled; (void)dead; (void)q_idx; (void)steps; (void)nq; (void)max_blocks; (void)active_blocks; (void)out_scores; (void)s;
-    return false;
-#else
     const int64_t nb = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
     // Engage Two-Pass Hierarchical 16-Block Envelope Scorer only once context >= 64K tokens (16384+ blocks)
     // where TC qsa_block_scores_tc becomes DRAM-bound and envelope pruning yields genuine speedup.
@@ -535,11 +522,9 @@ bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float*
     k_bw_score_fine_top<<<dim3(kTopEnv * 2 + 1, static_cast<unsigned>(nq)), 256, 0, s>>>(
         pooled, dead, q_idx, steps, ws->top_env_ids, ws->top_env_cnt, max_blocks, out_scores);
     return true;
-#endif
 }
 
 void bw_qsa_release() {
-#if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
     if (!bw_qsa_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_qsa_map()) {
@@ -552,7 +537,6 @@ void bw_qsa_release() {
         if (ws.top_env_cnt) cudaFree(ws.top_env_cnt);
     }
     bw_qsa_map().clear();
-#endif
 }
 
 }  // namespace strata::q4lite::gpu

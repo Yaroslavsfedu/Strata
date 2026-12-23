@@ -21,32 +21,14 @@
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
-#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
-static inline float _cvtsh_ss(unsigned short h) {
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
-}
-#endif
 #define HY4_RELAX() _mm_pause()
-#elif defined(__aarch64__)
-#define HY4_RELAX() __asm__ __volatile__("yield" ::: "memory")
-#else
-#define HY4_RELAX() std::this_thread::yield()
-#endif
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 #include <cerrno>
 #include <deque>
 #include <unordered_map>
@@ -113,9 +95,6 @@ static inline float _cvtsh_ss(unsigned short h) {
 #if HY4_KERNELS && !defined(_MSC_VER)
 #include <cpuid.h>
 #endif
-#if HY4_KERNELS && defined(_MSC_VER)
-#include <intrin.h>
-#endif
 
 namespace hy4 {
 namespace {
@@ -142,21 +121,13 @@ inline double now_s() {
 void* aligned_alloc64(size_t bytes) {
     bytes = (bytes + 63) & ~(size_t)63;
     if (bytes == 0) bytes = 64;
-#ifdef _WIN32
-    void* p = _aligned_malloc(bytes, 64);
-#else
     void* p = nullptr;
     if (posix_memalign(&p, 64, bytes) != 0) p = nullptr;
-#endif
     if (p) std::memset(p, 0, bytes);
     return p;
 }
 void aligned_free64(void* p) {
-#ifdef _WIN32
-    _aligned_free(p);
-#else
     free(p);
-#endif
 }
 
 template <class T>
@@ -1306,11 +1277,7 @@ struct ColdStore {
         int pin = 0;       // > 0: needed by the wave being computed / in flight
         int io_active = 0; // > 0: reader thread currently writing into this slot
     };
-#ifdef _WIN32
-    HANDLE h = INVALID_HANDLE_VALUE;
-#else
     int fd = -1;
-#endif
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
@@ -1332,40 +1299,6 @@ struct ColdStore {
 
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
         size_t got = 0;
-#ifdef _WIN32
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        bool ok = true;
-        while (got < len) {
-            OVERLAPPED ov{};
-            const uint64_t o = off + got;
-            ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
-            ov.OffsetHigh = (DWORD)(o >> 32);
-            ov.hEvent = ev;
-            if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
-            DWORD n = 0;
-            if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
-                const DWORD le = GetLastError();
-                if (le == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(h, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
-                        ok = false;
-                        break;
-                    }
-                } else if (le == ERROR_HANDLE_EOF) {
-                    break;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if (n == 0) break;
-            got += (size_t)n;
-        }
-        if (ev) CloseHandle(ev);
-        if (!ok) { err.store(true); return false; }
-        if (got < len) std::memset(dst + got, 0, len - got);
-#else
         while (got < len) {
             const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
             if (n < 0) {
@@ -1378,7 +1311,6 @@ struct ColdStore {
         }
         if (got < len) std::memset(dst + got, 0, len - got);
         if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
-#endif
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1389,31 +1321,6 @@ struct ColdStore {
         slot_bytes = slot_bytes_;
         nslots = nslots_;
         io_mode = mode;
-#ifdef _WIN32
-        if (mode == 2) io_mode = 0;
-        DWORD fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (io_mode == 0 ? FILE_FLAG_NO_BUFFERING : 0);
-        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
-        if (h == INVALID_HANDLE_VALUE && io_mode == 0) {
-            std::fprintf(stderr, "[cpuexp] cold: FILE_FLAG_NO_BUFFERING open failed, using buffered overlapped reads\n");
-            io_mode = 1;
-            fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
-        }
-        if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
-        {
-            FILE_STORAGE_INFO fsi{};
-            if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
-                const size_t phys = fsi.PhysicalBytesPerSectorForPerformance ? (size_t)fsi.PhysicalBytesPerSectorForPerformance
-                                                                             : (size_t)fsi.LogicalBytesPerSector;
-                sector_align = strata::platform::round_up_sector_alignment(phys);
-            }
-            if (sector_align > 4096) {
-                slot_bytes = (slot_bytes + sector_align - 1u) & ~(sector_align - 1u);
-            }
-        }
-        mem = (uint8_t*)VirtualAlloc(nullptr, slot_bytes * (size_t)nslots, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!mem) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot allocate the cold-expert cache"; return false; }
-#else
         if (mode == 0) {
             fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
             if (fd < 0) {
@@ -1425,7 +1332,6 @@ struct ColdStore {
         if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
         if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
         std::memset(mem, 0, slot_bytes * (size_t)nslots);
-#endif
         slots.assign(nslots, Slot());
         sched.start(
             std::max(1, nreaders), nslots,
@@ -1489,13 +1395,8 @@ struct ColdStore {
 
     ~ColdStore() {
         sched.stop();
-#ifdef _WIN32
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
-#else
         if (fd >= 0) ::close(fd);
         free(mem);
-#endif
     }
 };
 
@@ -1573,11 +1474,7 @@ struct CpuExperts::Impl {
         }
         cv_work.notify_all();
         for (auto& t : threads) t.join();
-#ifdef _WIN32
-        if (arena) VirtualFree(arena, 0, MEM_RELEASE);
-#else
         if (arena_base) munmap(arena_base, arena_map_size);
-#endif
     }
 
     // ------------------------------------------------------------------------------------------------ load
@@ -1594,11 +1491,6 @@ struct CpuExperts::Impl {
         if (!mlock_env) {
             // Only lock RAM pages when there is generous free RAM headroom (>= 16 GiB above arena) so
             // tight 32-64 GB hosts (and Windows WDDM commit limits) never suffer swap pressure or working-set faults.
-#ifdef _WIN32
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof(ms);
-            if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > (uint64_t)bytes + (16ull << 30)) want_lock = true;
-#else
             unsigned long long avail_kb = 0;
             if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
                 char ln[256];
@@ -1607,14 +1499,7 @@ struct CpuExperts::Impl {
                 std::fclose(f);
             }
             if (avail_kb * 1024ull > (unsigned long long)bytes + (16ull << 30)) want_lock = true;
-#endif
         }
-#ifdef _WIN32
-        arena = (uint8_t*)VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        arena_map_size = bytes;
-        if (!arena) { err = "VirtualAlloc failed for expert arena"; return false; }
-        if (want_lock) locked = VirtualLock(arena, bytes) != 0;
-#else
         const size_t HP = 2u << 20;
         arena_map_size = bytes + HP;
         void* p = mmap(nullptr, arena_map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1626,7 +1511,6 @@ struct CpuExperts::Impl {
 #endif
         arena = a;
         if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
-#endif
         return true;
     }
 
@@ -1659,11 +1543,7 @@ static bool read_dir(const std::string& path, std::vector<DirE>& dir, uint64_t& 
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "cannot open " + path; return false; }
     auto seek = [&](uint64_t off) {
-#ifdef _WIN32
-        return _fseeki64(fp, (__int64)off, SEEK_SET) == 0;
-#else
         return fseeko(fp, (off_t)off, SEEK_SET) == 0;
-#endif
     };
     uint8_t frame[4096];
     if (std::fread(frame, 1, 4096, fp) != 4096 || std::memcmp(frame, "STRATA\0\1", 8) != 0) {
@@ -1791,7 +1671,6 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         r.gu_sb = (uint32_t)superblock_bytes((SkCode)d.gu);
         r.dn_sb = (uint32_t)superblock_bytes((SkCode)d.dn);
     }
-#ifndef _WIN32
     {   // transparent huge pages: report how much of the arena is backed by 2 MiB pages; STRATA_CPUEXP_COLLAPSE=1 asks the kernel
         // (MADV_COLLAPSE, Linux >= 6.1) to collapse the populated arena into huge pages now (fewer TLB misses on the streaming reads)
 #ifndef MADV_COLLAPSE
@@ -1823,7 +1702,6 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
                      before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
     }
-#endif
     t_load = now_s() - t0;
     kern = 0;
 #if HY4_KERNELS
@@ -1878,35 +1756,20 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
 // ==================================================================================================== pool
 namespace {
 static inline int total_logical_cpus() {
-#ifdef _WIN32
-    const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (n > 0) return (int)n;
-#endif
     return (int)std::max(1u, std::thread::hardware_concurrency());
 }
 
 static inline void pin_native_thread(std::thread::native_handle_type h, const CpuTarget& t) {
-#ifdef _WIN32
-    GROUP_AFFINITY ga{};
-    ga.Group = t.group;
-    ga.Mask = (KAFFINITY)1ull << t.cpu;
-    SetThreadGroupAffinity((HANDLE)h, &ga, nullptr);
-#else
     cpu_set_t cs;
     CPU_ZERO(&cs);
     if (t.cpu >= 0 && t.cpu < CPU_SETSIZE) {
         CPU_SET(t.cpu, &cs);
         pthread_setaffinity_np(h, sizeof(cs), &cs);
     }
-#endif
 }
 
 void pin_current_thread(const CpuTarget& t) {
-#ifdef _WIN32
-    pin_native_thread((std::thread::native_handle_type)GetCurrentThread(), t);
-#else
     pin_native_thread(pthread_self(), t);
-#endif
 }
 
 // physical-core-first list of logical CPU targets to pin to, spread round-robin across L3/CCD/NUMA domains
@@ -1915,57 +1778,6 @@ std::vector<CpuTarget> pin_list(int want) {
     const char* pe = std::getenv("STRATA_CPUEXP_PIN");
     const bool linear = pe && !std::strcmp(pe, "linear");
     std::vector<std::vector<CpuTarget>> prim_g, sec_g;
-#ifdef _WIN32
-    auto get_ex = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<uint8_t>& buf) -> bool {
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(rel, nullptr, &len);
-        if (!len) return false;
-        buf.resize(len);
-        return GetLogicalProcessorInformationEx(rel, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len) != FALSE;
-    };
-    struct L3Dom { uint16_t group; KAFFINITY mask; };
-    std::vector<L3Dom> l3_doms;
-    std::vector<uint8_t> cbuf, pbuf;
-    if (!linear && get_ex(RelationCache, cbuf)) {
-        size_t off = 0;
-        while (off < cbuf.size()) {
-            auto* ex = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(cbuf.data() + off);
-            if (ex->Size == 0) break;
-            if (ex->Relationship == RelationCache && ex->Cache.Level == 3) {
-                l3_doms.push_back({ex->Cache.GroupMask.Group, ex->Cache.GroupMask.Mask});
-            }
-            off += ex->Size;
-        }
-    }
-    if (get_ex(RelationProcessorCore, pbuf)) {
-        const size_t ng = std::max<size_t>(1, l3_doms.size());
-        prim_g.resize(ng);
-        sec_g.resize(ng);
-        size_t off = 0;
-        while (off < pbuf.size()) {
-            auto* ex = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(pbuf.data() + off);
-            if (ex->Size == 0) break;
-            if (ex->Relationship == RelationProcessorCore) {
-                const uint16_t gc = std::max<uint16_t>(1, ex->Processor.GroupCount);
-                for (uint16_t gi = 0; gi < gc; ++gi) {
-                    const GROUP_AFFINITY& gm = ex->Processor.GroupMask[gi];
-                    size_t g = 0;
-                    for (size_t k = 0; k < l3_doms.size(); ++k) {
-                        if (l3_doms[k].group == gm.Group && (l3_doms[k].mask & gm.Mask)) { g = k; break; }
-                    }
-                    bool first = true;
-                    for (int b = 0; b < (int)(8 * sizeof(KAFFINITY)); ++b) {
-                        if ((gm.Mask >> b) & 1ull) {
-                            (first ? prim_g[g] : sec_g[g]).push_back({gm.Group, b});
-                            first = false;
-                        }
-                    }
-                }
-            }
-            off += ex->Size;
-        }
-    }
-#else
     cpu_set_t cs;
     CPU_ZERO(&cs);
     if (sched_getaffinity(0, sizeof(cs), &cs) != 0) return {};
@@ -2009,7 +1821,6 @@ std::vector<CpuTarget> pin_list(int want) {
         const size_t g = domain_of(c);
         (first == c ? prim_g[g] : sec_g[g]).push_back({0, c});
     }
-#endif
     std::vector<CpuTarget> all;
     auto spread = [&](const std::vector<std::vector<CpuTarget>>& groups) {
         if (linear) {
@@ -2029,9 +1840,6 @@ std::vector<CpuTarget> pin_list(int want) {
 }
 // Linux cgroup CPU quota in cores (> 0 when limited, else 0.0)
 static double cgroup_cpu_limit() {
-#ifdef _WIN32
-    return 0.0;
-#else
     double lim = 0.0;
     if (std::FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
         char qbuf[64] = {0};
@@ -2055,7 +1863,6 @@ static double cgroup_cpu_limit() {
         if (quota > 0 && period > 0) lim = (double)quota / (double)period;
     }
     return lim;
-#endif
 }
 }  // namespace
 
@@ -2129,11 +1936,7 @@ void CpuExperts::Impl::do_l3_prefetch(int, uint64_t seen) {
             rem -= nstripes;
         }
         if (!ptr) return;
-#if defined(__x86_64__) || defined(_M_X64)
         for (size_t o = 0; o < len; o += 64) _mm_prefetch((const char*)(ptr + o), _MM_HINT_T1);
-#elif defined(__GNUC__) || defined(__clang__)
-        for (size_t o = 0; o < len; o += 64) __builtin_prefetch((const char*)(ptr + o), 0, 2);
-#endif
     }
 }
 
@@ -2747,11 +2550,7 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
             if (r.cold) r = Rec();
         return false;
     }
-#ifdef _WIN32
-    const char* iostr = cs->io_mode == 0 ? "NO_BUFFERING+OVERLAPPED" : "buffered+OVERLAPPED";
-#else
     const char* iostr = cs->io_mode == 0 ? "O_DIRECT" : (cs->io_mode == 1 ? "buffered" : "buffered+fadvise");
-#endif
     std::fprintf(stderr, "[cpuexp] cold experts: %llu (slot %.2f MB, %d slots = %.0f MB cache, %d readers, io=%s)\n", (unsigned long long)n, maxsz / 1048576.0, nslots,
                  nslots * (double)maxsz / 1048576.0, readers, iostr);
     return true;
@@ -2766,11 +2565,6 @@ bool CpuExperts::cold_expert(int layer, int e) const {
     return layer >= 0 && layer < p_->nlayers && e >= 0 && e < E && p_->recs[(size_t)layer * E + e].cold;
 }
 uint64_t CpuExperts::ram_budget_bytes() {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullTotalPhys : 0;
-#else
     uint64_t total = 0;
     if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -2787,15 +2581,9 @@ uint64_t CpuExperts::ram_budget_bytes() {
         return (total == 0) ? cg.limit_bytes : std::min(total, cg.limit_bytes);
     }
     return total;
-#endif
 }
 
 uint64_t CpuExperts::ram_available_bytes() {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
-#else
     uint64_t avail = 0, mfree = 0, mbuf = 0, mcache = 0;
     if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -2858,7 +2646,6 @@ uint64_t CpuExperts::ram_available_bytes() {
         std::fclose(fm);
     }
     return avail;
-#endif
 }
 
 int CpuExperts::default_threads() {

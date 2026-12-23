@@ -4,26 +4,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#if !defined(_WIN32)
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
-#if !defined(_WIN32)
 static void touch(const std::string& p) {
     FILE* f = std::fopen(p.c_str(), "wb");
     if (f) { std::fputs("x", f); std::fclose(f); }
 }
-#endif
 
 int main() {
-#if defined(_WIN32)
-    CHECK(strata::core::kpack_path::list_for("C:\\nothing").empty());
-    CHECK(strata::core::kpack_path::apply("C:\\nothing").empty());
-#else
     namespace kp = strata::core::kpack_path;
     char tmpl[] = "/tmp/kpack_path_test_XXXXXX";
     const char* made = mkdtemp(tmpl);
@@ -71,7 +63,6 @@ int main() {
     rmdir((dir + "/sub.kpack").c_str());
     rmdir(dir.c_str());
     rmdir(root.c_str());
-#endif
     if (fails == 0) std::printf("kpack_path_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

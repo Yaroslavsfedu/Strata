@@ -43,11 +43,7 @@
 #include "q4_r9700_draft.hpp"
 #include "q4_r9700_pf.hpp"
 
-#ifdef _WIN32
-#include <io.h>
-#else
 #include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -93,11 +89,7 @@ struct Opts {
     double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
-#if defined(STRATA_USE_HIP)
-    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
-#else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
-#endif
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
@@ -310,17 +302,11 @@ int encode_image_mode(const Opts& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if !defined(STRATA_USE_HIP)
     // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
     // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
     if (!std::getenv("CUDA_MODULE_LOADING") && !std::getenv("STRATA_Q4_LAZY_MODULES")) {
-#ifdef _WIN32
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
-#else
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
-#endif
     }
-#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
@@ -352,27 +338,8 @@ int main(int argc, char** argv) {
         const uint64_t want_mb = (!o.jobs.empty() || o.capture) ? 1200 : (o.max_tokens >= 512 ? 960 : 640);
         if (o.vram_reserve_mb < want_mb) o.vram_reserve_mb = want_mb;
     }
-#if defined(STRATA_USE_HIP)
-    // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
-    // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
-    // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
-    // STRATA_RDNA23 uses stream-ordered eager verify windows + concurrent 2-stream + hybrid CPU-GPU MoE, so do not force STRATA_Q4_GRAPH / STRATA_Q4_ONE_STREAM there.
-    if (o.serve && !o.mtp.empty() && o.spec > 0 && !gpu::rdna23_mtp_on(o.device)) {
-#ifdef _WIN32
-        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!strata::core::q4_arch_enabled() && !std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
-#else
-        setenv("STRATA_Q4_GRAPH", "1", 0);
-        if (!strata::core::q4_arch_enabled()) setenv("STRATA_Q4_ONE_STREAM", "1", 0);
-#endif
-    }
-#endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
-#if defined(STRATA_USE_HIP)
-    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1%s version=%s\n", r9700_df2_on(o.device) ? " dflash2=1" : "", Q4LITE_VERSION); return 0; }
-#else
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
-#endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
@@ -382,30 +349,12 @@ int main(int argc, char** argv) {
     const bool halo_pack = halo && halo_q4_env_sub("STRATA_HALO_Q4_PACK", false);   // keep the packed S8_K copies (A/B)
     const int r9700_pf = r9700_pf_mode(o.device);
     const bool r9700_nopack = r9700_pf != 0 && r9700_pf_env_sub("STRATA_R9700_Q4_PF_NOPACK", true);
-#if defined(STRATA_USE_HIP)
-    // halo: every decode step (plain decode too, not only the drafter's windows) on hipGraphs on ONE stream (the two-stream fork / join breaks hipGraph); an explicit setting wins,
-    // STRATA_HALO_Q4_GRAPH=0 leaves both alone
-    if ((halo && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true)) || (r9700_draft_on(o.device) && r9700_mtp_graph_on(o.device))) {
-#ifdef _WIN32
-        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
-#else
-        setenv("STRATA_Q4_GRAPH", "1", 0);
-        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
-#endif
-    }
-#endif
     if (halo) std::fprintf(stderr, "strata-q4-lite: STRATA_HALO_Q4 on (%s form): one-stream decode graphs, %s, device argmax for greedy requests%s\n", halo == 1 ? "exact" : "fast",
                            halo_pack ? "packed S8_K copies kept" : "no packed S8_K copies (file-form kernels)", halo == 2 ? ", Q8_1 expert activations" : "");
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
         std::fflush(stdout);
-#ifdef _WIN32
-        serve_detail::g_out = _fdopen(_dup(1), "w");
-        _dup2(2, 1);
-#else
         serve_detail::g_out = fdopen(dup(1), "w");
         dup2(2, 1);
-#endif
     }
     if (!o.ids_file.empty()) {   // --ids-file: one argv is capped (128 KB), a 32K-token prompt does not fit --ids
         std::ifstream idf(o.ids_file);
@@ -414,7 +363,6 @@ int main(int argc, char** argv) {
         buf << idf.rdbuf();
         o.ids_csv = buf.str();
     }
-#if !defined(STRATA_USE_HIP)
     if (!o.chunk_set) {
         // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
         // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
@@ -438,9 +386,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-#else
-    if (halo == 2 && !o.chunk_set && halo_q4_env_sub("STRATA_HALO_Q4_CHUNK4K", true)) o.max_tokens = 4096;
-#endif
     constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
     const int eff_max_chunk = (r9700_pf != 0 && r9700_pf_env_sub("STRATA_R9700_Q4_PF_UNCLAMP", true)) ? 16384 : kMaxChunk;
     if (r9700_pf != 0 && !o.chunk_set) {
@@ -717,11 +662,7 @@ int main(int argc, char** argv) {
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
         const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
-#ifdef _WIN32
-                                   phys < (48ull << 30);
-#else
                                    false;
-#endif
         if (o.ple_io == "ram" || o.ple_io == "mmap" || halo_mmap_ple || (cap > 0 && need + (1ull << 30) <= room)) {
             strata::kernels::PleIoOptions rio;
             rio.mode = strata::kernels::PleIo::Mmap;
@@ -773,11 +714,7 @@ int main(int argc, char** argv) {
         else if ((halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true)) || (r9700_draft_on(o.device) && o.mtp_tail == 0)) { if (!mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; } }
         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
         const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
-#if defined(STRATA_USE_HIP)
-        const bool auto_screen_dflt = false;
-#else
         const bool auto_screen_dflt = (model.head.code != 8);
-#endif
         const bool auto_screen = (strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
                                      ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
                                      : (strata::core::q4_arch_fast() && auto_screen_dflt)) && !no_screen_env;

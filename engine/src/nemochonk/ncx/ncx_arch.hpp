@@ -131,18 +131,6 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.name = p.name;
     a.integrated = p.integrated != 0;
     a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
-#if defined(STRATA_USE_HIP)
-    // AMD: HIP reports gfx1201 as compute capability 12.0 and gfx1100 as 11.0, which the NVIDIA classes above would claim: classify by the gfx name
-    {
-        const std::string g = p.gcnArchName;  // "gfx1201:sramecc-:xnack-"
-        if (g.rfind("gfx1201", 0) == 0 || g.rfind("gfx1200", 0) == 0) a.cls = ArchClass::RDNA4;
-        else if (g.rfind("gfx1151", 0) == 0 || g.rfind("gfx1150", 0) == 0) a.cls = ArchClass::RDNA35;
-        else if (g.rfind("gfx110", 0) == 0) a.cls = ArchClass::RDNA3;
-        else if (g.rfind("gfx103", 0) == 0) a.cls = ArchClass::RDNA2;
-        else a.cls = ArchClass::UNKNOWN;
-        a.name += std::string(" (") + g.substr(0, g.find(':')) + ")";
-    }
-#endif
     if (const char* f = std::getenv("NCX_ARCH_CLASS")) {  // force a class (testing a table entry on another card)
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
@@ -425,12 +413,10 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DIRECT_PIN")) k.direct_pin = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
-#if !defined(STRATA_USE_HIP)
     if (const char* v = std::getenv("NCX_GROUPED_DP4A"))
         k.grouped_dp4a = !std::strcmp(v, "1") ? 1 : !std::strcmp(v, "2") ? 2 : 0;
     if (const char* v = std::getenv("NCX_PP_DP4A")) k.pp_dp4a = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_BF16_F32")) k.bf16_f32 = std::atoi(v) != 0;
-#endif
     k.grouped_i8 = env_int("NCX_GROUPED_I8", k.grouped_i8);
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;

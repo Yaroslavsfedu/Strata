@@ -18,9 +18,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 #include <atomic>
 #include <immintrin.h>
 #include <memory>
@@ -28,10 +25,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <sched.h>
 #include <sys/mman.h>
-#endif
 
 namespace cpu = strata::kernels::cpu;
 
@@ -74,11 +69,7 @@ void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
         }
 }
 
-#if defined(__GNUC__) && !defined(_MSC_VER)
 #define BWG_AVX2 __attribute__((target("avx2")))
-#else
-#define BWG_AVX2
-#endif
 BWG_AVX2 uint32_t read_expert(const uint8_t* blob, size_t gu, size_t dn, size_t up_off, size_t down_off, int n_ff, int n_embd) {
     __m256i acc = _mm256_setzero_si256();
     for (int row = 0; row < n_ff; ++row) {
@@ -147,17 +138,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "format %d/%d: expert %zu bytes (gate/up row %zu, down row %zu), arena %zu experts = %.0f MiB, workers %d host %d tasks %d\n", gu, down,
                  f.bytes, f.gu_row, f.d_row, E, (double) (E * ebytes) / 1048576.0, workers, host, tasks);
     const size_t arena_bytes = ((E * ebytes) + (2u << 20) - 1) & ~(size_t) ((2u << 20) - 1);
-#if defined(_WIN32)
-    uint8_t* arena = (uint8_t*) _aligned_malloc(arena_bytes, 2 * 1024 * 1024);
-#else
     uint8_t* arena = (uint8_t*) std::aligned_alloc(2 * 1024 * 1024, arena_bytes);
-#endif
     if (arena == nullptr) { std::fprintf(stderr, "no memory\n"); return 1; }
-#if defined(__linux__)
     if (thp) madvise(arena, E * ebytes, MADV_HUGEPAGE);
-#else
-    (void) thp;
-#endif
     {
         Rng r(seed);
         uint64_t* w = (uint64_t*) arena;
@@ -217,14 +200,12 @@ int main(int argc, char** argv) {
         const int per = calls;
         for (int i = 0; i < mt; ++i)
             th.emplace_back([&, i] {
-#if defined(__linux__)
                 if (pin) {
                     cpu_set_t s;
                     CPU_ZERO(&s);
                     CPU_SET(1 + i, &s);
                     sched_setaffinity(0, sizeof s, &s);
                 }
-#endif
                 std::vector<uint8_t> a0(cpu::kNativeActBytes), a1(cpu::kNativeActBytes);
                 std::memcpy(a0.data(), act[0].data(), a0.size());
                 std::vector<float> ffv((size_t) cpu::FF), ov((size_t) cpu::H);

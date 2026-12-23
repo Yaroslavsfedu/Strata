@@ -186,16 +186,7 @@ bool run(const Case& c, int64_t stride) {
 }  // namespace
 
 int main() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    // AMD: the two-pass scorer is CUDA-only (qsa_select.cu builds stubs under HIP), so the engine keeps today's scorer
-    std::puts("SKIP: the two-pass scorer is CUDA-only");
-    return 77;
-#endif
-#if defined(_WIN32)
-    if (std::getenv("STRATA_SELECT_TWO_PASS") == nullptr) _putenv_s("STRATA_SELECT_TWO_PASS", "1");
-#else
     setenv("STRATA_SELECT_TWO_PASS", "1", 0);   // read once, at the first call
-#endif
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");

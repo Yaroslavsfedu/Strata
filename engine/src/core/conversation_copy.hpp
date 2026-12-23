@@ -18,9 +18,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__linux__)
 #include <sched.h>
-#endif
 
 namespace strata::core {
 bool conversation_checkpoint_join(const void* only);
@@ -43,9 +41,6 @@ struct CopyHandlePool {
     std::mutex mu;
     std::vector<std::vector<cudaStream_t>> streams;   // free ones, by device
     std::vector<std::vector<cudaEvent_t>> events;
-#if defined(STRATA_USE_HIP)
-    std::vector<void*> hip_bounces;                   // pooled 2 MiB pinned bounce buffers for pageable host <-> GPU copies (#10402)
-#endif
     long streams_created = 0, events_created = 0;
 };
 inline CopyHandlePool& copy_handle_pool() {
@@ -67,9 +62,6 @@ inline long copy_events_created() {
 struct ThreadCopyHandles {
     std::vector<cudaStream_t> streams;   // by device, nullptr = none yet
     std::vector<cudaEvent_t> events;
-#if defined(STRATA_USE_HIP)
-    void* hip_bounce = nullptr;
-#endif
     ThreadCopyHandles() = default;
     ThreadCopyHandles(const ThreadCopyHandles&) = delete;
     ThreadCopyHandles& operator=(const ThreadCopyHandles&) = delete;
@@ -82,9 +74,6 @@ struct ThreadCopyHandles {
             if (streams[d]) p.streams[d].push_back(streams[d]);
         for (size_t d = 0; d < events.size(); ++d)
             if (events[d]) p.events[d].push_back(events[d]);
-#if defined(STRATA_USE_HIP)
-        if (hip_bounce) p.hip_bounces.push_back(hip_bounce);
-#endif
     }
 };
 inline ThreadCopyHandles& thread_copy_handles() {
@@ -147,35 +136,10 @@ inline long test_copy_fail_at() {
 /// (strata/platform/home_cpus.hpp: every CPU unless the engine placed itself on the card's NUMA node).  No output
 /// depends on where a thread runs.
 inline void background_thread_placement() {
-#if defined(__linux__)
     strata::platform::widen_to_home();               // the kernel keeps the CPUs the cgroup allows
     strata::aux_cpus::pin_current_thread();          // (a no-op while the feature is off)
-#endif
 }
 
-#if defined(STRATA_USE_HIP)
-/// #10402: ROCm 7.x multi-GPU SDMA1 faults (PERMISSION_FAULTS: 0x3) when hipMemcpyAsync(..., hipMemcpyDefault)
-/// copies directly between unregistered pageable host memory (e.g. parked ConversationBuffer mmap/heap) and a
-/// non-zero GPU (or across 2 MiB VMM elastic KV chunks). Stage pageable host <-> device transfers through a
-/// pooled 2 MiB pinned bounce buffer split at 2 MiB device boundaries.
-inline cudaError_t hip_bounce_buffer(void*& out) {
-    constexpr size_t kHipBounceBytes = 2u << 20;
-    void*& slot = thread_copy_handles().hip_bounce;
-    if (!slot) {
-        CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        if (!p.hip_bounces.empty()) {
-            slot = p.hip_bounces.back();
-            p.hip_bounces.pop_back();
-        } else {
-            const hipError_t e = hipHostMalloc(&slot, kHipBounceBytes, hipHostMallocDefault);
-            if (e != hipSuccess) { slot = nullptr; return e; }
-        }
-    }
-    out = slot;
-    return cudaSuccess;
-}
-#endif
 
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
 /// later launch after it with order_after_queued) before anything reads the target or writes the source.
@@ -187,51 +151,6 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
-#if defined(STRATA_USE_HIP)
-    if (bytes > 0) {
-        hipPointerAttribute_t da{}, sa{};
-        const hipError_t drc = hipPointerGetAttributes(&da, dst);
-        if (drc != hipSuccess) (void) hipGetLastError();
-        const hipError_t src_rc = hipPointerGetAttributes(&sa, src);
-        if (src_rc != hipSuccess) (void) hipGetLastError();
-        const bool dst_dev = (drc == hipSuccess && da.type == hipMemoryTypeDevice);
-        const bool src_dev = (src_rc == hipSuccess && sa.type == hipMemoryTypeDevice);
-        const bool dst_pageable = (drc != hipSuccess || da.type == hipMemoryTypeUnregistered);
-        const bool src_pageable = (src_rc != hipSuccess || sa.type == hipMemoryTypeUnregistered);
-        if ((dst_dev && src_pageable) || (src_dev && dst_pageable)) {
-            void* bounce = nullptr;
-            if (hip_bounce_buffer(bounce) == cudaSuccess && bounce != nullptr) {
-                constexpr size_t kStep = 2u << 20;
-                auto* dp = static_cast<uint8_t*>(dst);
-                auto* sp = static_cast<const uint8_t*>(src);
-                size_t rem = bytes;
-                while (rem > 0) {
-                    const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(dst_dev ? static_cast<const void*>(dp) : static_cast<const void*>(sp));
-                    const size_t vmm_room = kStep - static_cast<size_t>(dev_addr & (kStep - 1u));
-                    const size_t n = (std::min)(rem, (std::min)(kStep, vmm_room));
-                    if (dst_dev) {
-                        std::memcpy(bounce, sp, n);
-                        e = hipMemcpyAsync(dp, bounce, n, hipMemcpyHostToDevice, s);
-                        if (e != hipSuccess) return e;
-                        e = hipStreamSynchronize(s);
-                        if (e != hipSuccess) return e;
-                    } else {
-                        e = hipMemcpyAsync(bounce, sp, n, hipMemcpyDeviceToHost, s);
-                        if (e != hipSuccess) return e;
-                        e = hipStreamSynchronize(s);
-                        if (e != hipSuccess) return e;
-                        std::memcpy(dp, bounce, n);
-                    }
-                    dp += n;
-                    sp += n;
-                    rem -= n;
-                    core::progress_beat();
-                }
-                return cudaSuccess;
-            }
-        }
-    }
-#endif
     e = core::copy_split_async(dst, src, bytes, s);   // a lazy KV host copy is pinned in pieces
     if (e != cudaSuccess || queued) return e;
     e = cudaStreamSynchronize(s);

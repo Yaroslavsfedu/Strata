@@ -21,12 +21,6 @@
 // start of the last user message, a point near the prompt's tail; ds4_marks.hpp, STRATA_DS4_RESTORE_POINTS of them at
 // most a conversation, 4; 0: none kept), where a prompt that leaves the conversation after one goes back to it instead
 // of further.  STRATA_DS4_REUSE=0 turns every reuse off (each request reads its whole prompt).
-#if defined(__APPLE__)
-#include <execinfo.h>
-#include <csignal>
-#include <unistd.h>
-#include <libproc.h>   // proc_pid_rusage: the bytes this process had the storage read (io_read_bytes)
-#endif
 #include "ds4_launch.h"   // ds4_dbg
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
@@ -60,12 +54,8 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(_WIN32)
-#include <io.h>
-#else
 #include <unistd.h>
 #include <cerrno>
-#endif
 
 namespace {
 
@@ -76,7 +66,6 @@ double now_ms() {
 // the bytes this process had the storage read for it (Linux's /proc/self/io, macOS's rusage; -1 where there is none): the
 // Monitor's disk reads a token, the experts read in place from the model's files included
 long long io_read_bytes() {
-#ifdef __linux__
     std::FILE* f = std::fopen("/proc/self/io", "r");
     if (f == nullptr) return -1;
     char line[128];
@@ -85,17 +74,6 @@ long long io_read_bytes() {
         if (std::sscanf(line, "read_bytes: %lld", &v) == 1) break;
     std::fclose(f);
     return v;
-#elif defined(__APPLE__)
-    // (the same number `iotop`/Activity Monitor's "Bytes read" shows: every read the storage did for this process, the
-    // page cache's misses of the experts read in place included; a page-cache hit counts no storage read, which is what
-    // the 60 tps go/no-go needs)
-    struct rusage_info_v4 ri;
-    std::memset(&ri, 0, sizeof ri);
-    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t*) &ri) != 0) return -1;
-    return (long long) ri.ri_diskio_bytesread;
-#else
-    return -1;
-#endif
 }
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -165,12 +143,8 @@ struct Lines {
                         buf.erase(0, nlpos + 1);
                         return true;
                     }
-#if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
-#else
                     const ssize_t n = ::read(0, chunk, sizeof chunk);
                     if (n < 0 && errno == EINTR) continue;
-#endif
                     if (n <= 0) {
                         if (buf.empty()) return false;
                         out.swap(buf);
@@ -260,24 +234,10 @@ struct RoundTimes {   // DS4_ROUND_TIMES: where a decode round's time goes (ms, 
             std::fprintf(stderr, "dispatches a round: draft %.0f, verify %.0f, plain step %.0f\n", spec_rounds ? (double) draft_d / (double) spec_rounds : 0.0, spec_rounds ? (double) verify_d / (double) spec_rounds : 0.0, steps ? (double) step_d / (double) steps : 0.0);
     }
 } g_rt;
-#if defined(STRATA_METAL)
-extern "C" unsigned long long ds4_dispatch_seq();
-#endif
-#if defined(STRATA_METAL)
-extern "C" void ds4_timeline_gate(int);
-#endif
 static void tl_gate(bool open) {
-#if defined(STRATA_METAL)
-    static const bool only_draft = std::getenv("DS4_TL_DRAFT") != nullptr;
-    if (only_draft) ds4_timeline_gate(open ? 1 : 0);
-#endif
 }
 static unsigned long long rt_seq() {
-#if defined(STRATA_METAL)
-    return ds4_dispatch_seq();
-#else
     return 0;
-#endif
 }
 static double rt_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // Zero-VRAM Suffix / N-gram Lookahead (100% lossless bit-exact via Model::verify, 0 bytes VRAM, ~2 us lookup).
@@ -1055,14 +1015,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
     }
     if (slot_max > 0) {
-#if !defined(_WIN32)
         // (the server ends the engine with QUIT and waits for it; a SIGTERM to the whole process group - systemd
         // stopping a service, a supervisor killing the server's group - must not end it mid-write, and a server that
         // is already gone must not end it with SIGPIPE when it writes its last lines)
         std::signal(SIGTERM, SIG_IGN);
         std::signal(SIGINT, SIG_IGN);
         std::signal(SIGPIPE, SIG_IGN);
-#endif
     }
     // WP-8's option (1): the post-prompt cache settle runs in the gaps between requests and gives way the moment one arrives
     // (DS4_SETTLE_IDLE=0 turns it off).  An agent's turn ends, its tool runs, and the swaps the next answer wants go in during
@@ -2604,22 +2562,9 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
 #define DS4_BUILD_ID "unknown"
 #endif
 
-#if defined(STRATA_METAL)
-#include "sampler_stat.inc"
-#endif
 int main(int argc, char** argv) {
     strata::ds4::os::fine_timer();
     strata::platform::restore_normal_io_priority();   // #4733
-#if defined(STRATA_METAL)
-    if (argc > 1 && std::string(argv[1]) == "--sampler-test") return sampler_stat::run(argc - 1, argv + 1);   // (the sampler's statistics harness)
-#endif
-#if defined(__APPLE__)
-    if (std::getenv("DS4_BT")) {   // a crash prints where it was (no debugger on the Mac box)
-        signal(SIGSEGV, [](int) { void* fr[40]; const int n = backtrace(fr, 40); backtrace_symbols_fd(fr, n, 2); _exit(139); });
-        signal(SIGBUS, [](int) { void* fr[40]; const int n = backtrace(fr, 40); backtrace_symbols_fd(fr, n, 2); _exit(138); });
-        signal(SIGABRT, [](int) { void* fr[40]; const int n = backtrace(fr, 40); backtrace_symbols_fd(fr, n, 2); _exit(134); });
-    }
-#endif
     strata::ds4::Options o;
     std::string ids_s, dump, eos = "1";
     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
@@ -2867,9 +2812,6 @@ int main(int argc, char** argv) {
     const double t1 = now_ms();
     std::fprintf(stderr, "prompt: %zu tokens in %.0f ms (%.2f tok/s, windows of %d)\n", ids.size(), t1 - t0,
                  1000.0 * (double) ids.size() / (t1 - t0), window);
-#if defined(STRATA_METAL)
-    if (ds4_dbg("DS4_SEQ_LOG")) std::fprintf(stderr, "dispatch seq after the prompt: %llu\n", ds4_dispatch_seq());
-#endif
     const strata::ds4::Stats s0 = m.stats();
     if (s0.eg_rows > 0)
         std::fprintf(stderr, "prompt's Engram rows: %lld, %.1f%% without a read (repeats and the row cache), %lld read\n",

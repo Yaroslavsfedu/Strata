@@ -12,18 +12,6 @@
 // On devices below sm_90, or with NCX_PDL=0, ncpdl::launch is a plain <<<>>> launch and wait()/trigger() compile to nothing.
 // Works inside stream capture (CUDA graphs keep the programmatic edge, CUDA >= 12.3).
 #pragma once
-#if defined(STRATA_USE_HIP)
-#include <hip/hip_runtime.h>
-namespace ncpdl {
-inline int g_on = 0;
-__device__ __forceinline__ void wait() {}
-__device__ __forceinline__ void trigger() {}
-template <typename... KArgs, typename... Args>
-inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t st, Args... args) {
-    kern<<<grid, block, smem, st>>>(static_cast<KArgs>(args)...);
-}
-}  // namespace ncpdl
-#else
 #include <cuda_runtime.h>
 
 namespace ncpdl {
@@ -61,4 +49,3 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, c
 }
 
 }  // namespace ncpdl
-#endif

@@ -7,11 +7,9 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
-#endif
 
 namespace strata::ds4 {
 
@@ -27,38 +25,15 @@ __device__ __forceinline__ uint16_t bf16_rn(float f) {
 
 /// An E4M3 code's value (exact in F32).
 __device__ __forceinline__ float e4m3_value(uint8_t q) {
-#if !defined(STRATA_USE_HIP)
     const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3);
     return __half2float(__half(h));
-#else
-    const uint32_t e = (q >> 3) & 15u, m = q & 7u;
-    float v;
-    if (e == 15u && m == 7u) v = __uint_as_float(0x7fc00000u);                         // NaN
-    else if (e == 0u) v = (float) m * 0.001953125f;                                      // m 2^-9
-    else v = __uint_as_float(((e + 120u) << 23) | (m << 20));                           // (1 + m / 8) 2^(e - 7)
-    return (q & 0x80u) ? -v : v;
-#endif
 }
 
 /// v rounded to the nearest E4M3 value (ties to even), saturated at +-448.
 __device__ __forceinline__ float e4m3_round(float v) {
-#if !defined(STRATA_USE_HIP)
     const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
     const __half_raw h = __nv_cvt_fp8_to_halfraw(q, __NV_E4M3);
     return __half2float(__half(h));
-#else
-    const float a = fabsf(v);
-    if (!(a == a)) return v;
-    float r;
-    if (a >= 448.0f) r = 448.0f;
-    else {
-        const int e = (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127;   // a's binade (a > 0)
-        const float step = e < -6 ? 0.001953125f : __uint_as_float((uint32_t) (e - 3 + 127) << 23);
-        r = a == 0.0f ? 0.0f : rintf(a / step) * step;                      // (a power of two: exact)
-        r = fminf(r, 448.0f);
-    }
-    return v < 0.0f ? -r : r;
-#endif
 }
 
 }  // namespace strata::ds4

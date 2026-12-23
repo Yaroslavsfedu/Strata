@@ -28,11 +28,6 @@
 #include <unistd.h>
 #endif
 #endif
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -225,13 +220,9 @@ struct RunOpts {
         if (regrow_opt >= 0) return regrow_opt > 0 && kv_init_rows() > 0 && chunk > decode_rows_opt;
         const char* e = std::getenv("STRATA_L32_REGROW");
         if (e && e[0]) return e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
-#if defined(STRATA_USE_HIP)
-        return false;   // AMD: opt-in until it has run on a Radeon
-#else
         // default ON on NVIDIA wherever the chunk is 2048 or more: the 1.2 GiB of chunk-sized activations are given back to the pool for decode (RTX 3090, quiet host: chunk 2048 with regrow 55.1 tok/s
         // against 52.3 without it and 53.3 at chunk 1024; prefill +13..15 %; ids identical; L32-SMALL's gate)
         return chunk >= 2048 && kv_init_rows() > 0 && chunk > decode_rows_opt;
-#endif
     }
     int kv_init_rows() const {
         const char* e = std::getenv("STRATA_L32_LAZY_KV");
@@ -257,16 +248,11 @@ std::vector<int> parse_ids(const std::string& s) {
 // ---- device defaults (the same rule for every backend; each flag stays an override)
 // MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
 int default_mla_prefill_kernel(int device) {
-#if defined(STRATA_USE_HIP)
-    (void)device;
-    return 1;
-#else
     int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
     cudaGetLastError();
     return (major > 7 || (major == 7 && minor >= 5)) ? 2 : 1;   // sm_75 (Turing: mma.sync m16n8k8 pairs) and up; Volta (sm_70) keeps the scalar kernel
-#endif
 }
 // Prefill chunk (tokens per forward): by the card's memory as before (the grouped-expert tiles fill better the more tokens a chunk holds, the activations cost ~0.6 MB per token), but never
 // more than the scratch of the AMD WMMA kernels is sized for (1024 tokens, ling32_wmma2.inc / w2_reserve) and, on a Windows integrated GPU, never more than the real allocatable memory
@@ -277,23 +263,10 @@ int default_prefill_chunk(int device) {
     if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
     cudaGetLastError();
     int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
-#if defined(STRATA_USE_HIP)
-    // gfx12 (R9700): 2048 (the wide expert tiles of the WMMA kernels fill from about 32 pairs per expert, i.e. from 2048 tokens: 4K prefill 918 -> 1,084 tok/s, 16K 918 -> 1,095, bit-identical; the
-    // planner takes the 1.8 GiB of activations from the expert pool: decode -4 % in a short measurement, --chunk 1024 gives it back).  Other AMD cards (gfx11 iGPUs) stay at 1024: not measured.
-    {
-        const bool g12 = std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
-        chunk = std::min(chunk, g12 ? 2048 : 1024);
-    }
-#endif
     return chunk;
 }
 
 uint64_t host_ram_available() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPhys) : 0;
-#else
     if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         unsigned long long kb = 0;
@@ -303,7 +276,6 @@ uint64_t host_ram_available() {
         return static_cast<uint64_t>(kb) * 1024ull;
     }
     return 0;
-#endif
 }
 
 // Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
@@ -316,16 +288,6 @@ uint64_t probe_gpu_alloc_cap(int device) {
         cudaMemGetInfo(&fr, &tot);
         l32::trace("probe: cudaMemGetInfo before the probe: free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
         if (const char* ov = std::getenv("STRATA_L32_GPU_CAP_GIB")) if (std::atof(ov) > 0) return static_cast<uint64_t>(std::atof(ov) * double(kGiB));
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // Windows integrated GPU (Strix Halo): DO NOT allocate and free the whole memory to find the cap.  Measured on the Strix with the 96 GB carve-out (2026-12-03): the probe "succeeded" with 111 GiB,
-        // more than the 107.87 GiB the runtime reports (the driver overcommits into shared system memory), and after the free cudaMemGetInfo said 0.00 GiB free; the next device allocation worked but its first
-        // copy then stalled for good (1 thread, 14 GB working set, no events).  Without the probe the same load takes 20 s.  The cap is what the runtime reports before anything is allocated; a single
-        // allocation that fails later falls back to chunked experts (ling32_model.cu).  STRATA_L32_PROBE_ALLOC=1 brings the old probe back.
-        cudaDeviceProp prop;
-        const char* pa = std::getenv("STRATA_L32_PROBE_ALLOC");
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.integrated && !(pa && pa[0] == '1') && fr > 0)
-            return static_cast<uint64_t>(std::min(fr, tot));
-#endif
     }
     std::vector<void*> v;
     for (int i = 0; i < 512; ++i) {
@@ -347,7 +309,6 @@ constexpr double kGiB = 1073741824.0;
 
 // Linux: a "Key: N kB" line of /proc/meminfo or /proc/self/status
 long long proc_kb(const char* path, const char* key) {
-#if defined(__linux__)
     if (FILE* f = std::fopen(path, "r")) {
         char line[256];
         const size_t kl = std::strlen(key);
@@ -357,9 +318,6 @@ long long proc_kb(const char* path, const char* key) {
         std::fclose(f);
         return kb;
     }
-#else
-    (void)path; (void)key;
-#endif
     return -1;
 }
 long long g_cached0_kb = -1;   // page cache (Cached) when the tier store was ready
@@ -1834,19 +1792,6 @@ int main(int argc, char** argv) {
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
         if (!(ev && ev[0] == '0')) { o.mla_expanded = true; o.mla_exp_min_n = 1024; }
     }
-#if defined(STRATA_USE_SYCL)
-    if (!o.mla_prefill_set && !o.mla_expanded) {   // Intel Battlemage (XMX): the expanded-form MLA prefill (joint_matrix, hi/lo fp16 splits, about fp32) for every prefill chunk; the absorbed original kernel is far slower there
-        const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
-        if (!(ev && ev[0] == '0') && gpu::mla_exp_ok(128, 64, 128, 512)) { o.mla_expanded = true; o.mla_exp_min_n = 32; }
-    }
-#endif
-#if defined(STRATA_USE_HIP)
-    {   // gfx12: the expanded-form WMMA MLA for prefill chunks is the default (owner decision 2026-12-02, after the R9700 goldens); gfx11 and the other AMD cards keep the absorbed kernel
-        cudaDeviceProp dpx{};
-        if (!o.no_hipx && cudaGetDeviceProperties(&dpx, o.device) == cudaSuccess && std::strncmp(dpx.gcnArchName, "gfx12", 5) == 0) o.mla_hipx = true;
-        cudaGetLastError();
-    }
-#endif
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {

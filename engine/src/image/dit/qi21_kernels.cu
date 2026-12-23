@@ -5,15 +5,8 @@
 // float maths); their reductions are fixed-order, so a run gives the same bytes every time.
 #include "qi21_kernels.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#define QI_HIP 1
-#include "strata/hip_compat/cuda_runtime.h"
-#include "strata/hip_compat/cuda_fp16.h"
-#include "strata/hip_compat/intrinsics.hpp"
-#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#endif
 
 #include "strata/kernels/f16_bits.hpp"
 

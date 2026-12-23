@@ -48,11 +48,7 @@ bool la_time_on() {
 bool la_inline() {
     static const bool v = [] {
         if (const char* e = std::getenv("STRATA_L32_LA_INLINE")) return e[0] == '1';
-#if defined(STRATA_USE_HIP)
-        return true;
-#else
         return false;
-#endif
     }();
     return v;
 }
@@ -543,17 +539,10 @@ struct Ling32Engine::StageCtx {
             if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));
             if (mla_ws_bytes && !alloc_bytes(&mla_ws, mla_ws_bytes, "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
-#if defined(STRATA_USE_HIP)
-        if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
-            hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
-            if (!alloc_bytes(&hx_ws, hx_ws_bytes, "cudaMalloc (expanded MLA workspace)", err)) return false;
-        }
-#else
         if (o.mla_expanded && o.latent == LatentFmt::F32 && o.age_recent == 0 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
             mla_exp_ws_bytes = gpu::mla_exp_workspace_bytes(static_cast<int>(N), c.H, o.mla_exp_slab);
             if (!alloc_bytes(&mla_exp_ws, mla_exp_ws_bytes, "cudaMalloc (expanded MLA workspace)", err)) return false;
         }
-#endif
         if (!alloc(ysh, N * D, err)) return false;
         if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
         if (o.lookahead) {
@@ -583,29 +572,7 @@ struct Ling32Engine::StageCtx {
         bool ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
         if (!ok) return false;
         if ((o.latent == LatentFmt::Q8 || o.latent == LatentFmt::F16X2) && o.mla_kernel <= 0) { err = "the Q8 / f16x2 latent caches need the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
-#if !defined(STRATA_USE_HIP)
         if (o.latent == LatentFmt::F16X2) { err = "--latent f16x2 is the AMD WMMA kernel's cache format (gfx11 / gfx12 builds only)"; return false; }
-#endif
-#if defined(STRATA_USE_HIP)
-        if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
-            hx_wk.assign(c.n_layers + 1, nullptr);   // + the MTP layer (index n_layers): its prefill chunks take the expanded form too (the NVIDIA build_mla_expanded does the same)
-            hx_wv.assign(c.n_layers + 1, nullptr);
-            const size_t nw = static_cast<size_t>(c.H) * c.nope * c.kv_lora, nv = static_cast<size_t>(c.H) * c.vhead * c.kv_lora;
-            for (int il = layer_first; il < layer_last; ++il) {
-                if (!c.is_mla(il)) continue;
-                if (!cu(cudaMalloc(reinterpret_cast<void**>(&hx_wk[il]), nw * 2), "cudaMalloc (wk16)", err) || !cu(cudaMalloc(reinterpret_cast<void**>(&hx_wv[il]), nv * 2), "cudaMalloc (wv16)", err)) return false;
-                gpu::mla_exph_convert_weights(m.layers[il].mla.wk_b, nw, hx_wk[il], st);
-                gpu::mla_exph_convert_weights(m.layers[il].mla.wv_b, nv, hx_wv[il], st);
-            }
-            if (m.mtp.loaded && layer_last == c.n_layers) {
-                if (!cu(cudaMalloc(reinterpret_cast<void**>(&hx_wk[c.n_layers]), nw * 2), "cudaMalloc (wk16, MTP)", err) || !cu(cudaMalloc(reinterpret_cast<void**>(&hx_wv[c.n_layers]), nv * 2), "cudaMalloc (wv16, MTP)", err)) return false;
-                gpu::mla_exph_convert_weights(m.mtp.layer.mla.wk_b, nw, hx_wk[c.n_layers], st);
-                gpu::mla_exph_convert_weights(m.mtp.layer.mla.wv_b, nv, hx_wv[c.n_layers], st);
-            }
-            cudaStreamSynchronize(st);
-        }
-#else
-#endif
         if (!alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         cudaMemset(d_rdelta, 0, sizeof(int));
         // the row-dependent scratch (see ScratchSet): decode_rows rows while scratch_regrow keeps a second, big set for the prompts, else max_tokens rows
@@ -850,16 +817,6 @@ struct Ling32Engine::StageCtx {
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
         if (E.opt.age_recent > 0)
             gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
-#if defined(STRATA_USE_HIP)
-        if (hx_ws && N > E.opt.kda_seq_max_n && il <= c.n_layers && hx_wk[il] && (E.opt.latent == LatentFmt::F32 || E.opt.latent == LatentFmt::F16X2) && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
-            gpu::mla_exph_prefill(q, cache[il], E.opt.latent == LatentFmt::F16X2 ? 2 * W : W, E.opt.latent == LatentFmt::F16X2 ? 3 : 0, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
-            mark(L_MLA_ATT);
-            Act o = make_act(av, N, H * c.vhead, false, 0);
-            gemv(M.dense, o, N, x, D, true);
-            mark(L_MLA_OUT);
-            return;
-        }
-#else
         if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && N >= E.opt.mla_exp_min_n && E.opt.age_recent == 0 && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
             gpu::mla_exp_prefill(q, static_cast<const float*>(cache[il]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
                                  E.opt.mla_exp_slab, st);
@@ -869,7 +826,6 @@ struct Ling32Engine::StageCtx {
             mark(L_MLA_OUT);
             return;
         }
-#endif
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
             gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
@@ -1272,39 +1228,6 @@ struct Ling32Engine::Impl {
 bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
     destroy();
     opt = o;
-#if defined(STRATA_USE_SYCL)
-    {   // Intel GPU (SYCL / Level Zero): what the SYCL kernel layer (src/ling32/sycl/) does not have yet is switched off here, loudly where the user asked for it
-        auto off = [](bool& f, const char* what) { if (f) { std::fprintf(stderr, "ling32: %s is not available on SYCL yet, ignored\n", what); f = false; } };
-        off(opt.cuda_graph, "--graph");
-        off(opt.pdl, "--pdl");
-        if (opt.mla_expanded && !gpu::mla_exp_ok(128, 64, 128, 512)) off(opt.mla_expanded, "--mla-prefill expanded (needs the XMX engines)");   // the joint_matrix kernel of sycl/ling32_sy_k_mla_exp.cpp
-        off(opt.fuse_experts, "--fuse-experts");
-        // --tc (the trunk GEMMs of prefill chunks, sycl/ling32_sy_k_moe_xmx.cpp trunk_xmx_try) and --tc-moe (grouped experts) stay: XMX tiles where the device has them, else the float kernels.
-        // STRATA_L32_TRUNK_XMX=0 keeps the scalar GEMV for the trunk (A/B).
-        if (opt.mla_kernel > 0 || opt.mla_prefill_kernel > 0) { std::fprintf(stderr, "ling32: --mla-kernel is not available on SYCL yet, using the original MLA kernel\n"); opt.mla_kernel = 0; opt.mla_prefill_kernel = 0; }
-        opt.fuse_router = false;   // router_fused_ok() decides per shape; the unfused kernels first
-    }
-#endif
-#if defined(STRATA_USE_HIP)
-    {   // the tensor-core kernels are wave32 WMMA (RDNA3 / 3.5 / 4: gfx11xx, gfx12xx); other AMD targets keep the dp4a / float kernels
-        hipDeviceProp_t prop;
-        const bool wmma = hipGetDeviceProperties(&prop, o.device) == hipSuccess && (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
-        if (!wmma && (o.tc_min_n > 0 || o.tc_moe_min_n > 0)) {
-            std::fprintf(stderr, "ling32: --tc / --tc-moe need WMMA (gfx11 / gfx12); %s has none, using the float kernels\n", prop.gcnArchName);
-            opt.tc_min_n = 0;
-            opt.tc_moe_min_n = 0;
-        }
-        // gfx12 (RDNA4): wider token tiles for the WMMA kernels, bit-identical to the narrow ones (a pair / token never shares an accumulator with another): 64 tokens per block of the trunk GEMM and
-        // 32 pairs per tile of the routed experts (an expert slab / weight fragment is decoded half as often).  +20 % prefill on the R9700.  gfx11 (16-half fragments) keeps the narrow tiles; the env switches win.
-        if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
-            if (gpu::g_w2_nt == 0) gpu::g_w2_nt = 4;     // 0 = not set by the env or a config part
-            if (gpu::g_w2_etn == 0) gpu::g_w2_etn = 2;
-            if (gpu::g_w2_pack < 0) gpu::g_w2_pack = 1;   // the packed trunk GEMM (bit-identical, +12 % prompt reading at 4K on the R9700); STRATA_L32_W2_PACK=0 / config part pack0 turns it off
-        } else {
-            gpu::g_w2_pack = 0;   // the packed kernel is written for the 8-half fragments of gfx12 only (gfx11 / Strix keep the unpacked kernel)
-        }
-    }
-#endif
     gpu::g_tc_min_n = opt.tc_min_n;
     gpu::g_tc_mode = o.tc_mode;
     m_ = &model;
@@ -1312,7 +1235,6 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
     p_->stages.emplace_back(new StageCtx(*this, model, o.device, 0, model.cfg.n_layers));
     for (auto& sp : p_->stages)
         if (!sp->init(err)) return false;
-#if !defined(STRATA_USE_HIP)
     {
         gpu::DeviceGuard dg(o.device);
         int ccmaj = 0;
@@ -1327,11 +1249,6 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         gpu::DeviceGuard dg(o.device);
         if (!model.build_packed_s8(2ull << 30, err)) return false;
     }
-#endif
-#if defined(STRATA_USE_HIP)
-    if (opt.tc_min_n > 0 || opt.tc_moe_min_n > 0)
-        for (auto& sp : p_->stages) { gpu::w2_reserve(sp->st); gpu::w2_reserve(sp->st2); }   // the WMMA paths split the activations in scratch memory; a graph capture must not allocate it
-#endif
     cap_.assign(model.cfg.n_layers, LayerCapture{});
     pos_ = ckpt_pos_ = 0;
     return true;
@@ -1682,9 +1599,6 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         // the cost model and its own acceptance and runs 42.1 tok/s (acceptance 0.633, ids exact); fixed K=1 / K=2 also run 41.4 / 42.1.  The synthetic calibration cycles there cost 141..146 ms per verify of
         // 2..5 rows (real: 43.5 ms for 2 rows) or do not run as that length at all.  Every other path (CUDA, every HIP tier-store run: tier B / C, e.g. the R9700 pool) keeps its calibration.
         bool hip_no_store = false;
-#if defined(STRATA_USE_HIP)
-        hip_no_store = provider_ == nullptr;
-#endif
         if (hip_no_store && p.adaptive && p.mtp_calibrate) {
             I.sp.mtp_calibrate = false;
             std::fprintf(stderr, "ling32: MTP: HIP, all experts resident (no tier store): the adaptive K starts from the cost model (no calibration)\n");

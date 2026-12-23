@@ -1307,21 +1307,13 @@ int main(int argc, char** argv) {
         if (const char* have = std::getenv("STRATA_INK_TAIL_SKIP"); have && have[0]) {
             fprintf(stderr, "[inkling] --%s ignored: STRATA_INK_TAIL_SKIP=%s is set and wins\n", turbo_preset.c_str(), have);
         } else {
-#ifdef _WIN32
-            _putenv_s("STRATA_INK_TAIL_SKIP", turbo_preset.c_str());
-#else
             setenv("STRATA_INK_TAIL_SKIP", turbo_preset.c_str(), 1);
-#endif
         }
     }
 
     // --fast-kernels: the card's opt-in fast kernel set, through the same environment switch as STRATA_INK_FAST_KERNELS=1 (a value the person set wins)
     if (fast_kernels_flag && !(std::getenv("STRATA_INK_FAST_KERNELS") && std::getenv("STRATA_INK_FAST_KERNELS")[0])) {
-#ifdef _WIN32
-        _putenv_s("STRATA_INK_FAST_KERNELS", "1");
-#else
         setenv("STRATA_INK_FAST_KERNELS", "1", 1);
-#endif
     }
 
     // `--kv auto` is decided by each backend (strata/core/ink_kv_rule.hpp): CUDA FP8, HIP the 0.2.23 rule (FP16; FP8 from 16 slots on a card of 36 GiB or less), Metal FP16, SYCL see its backend;

@@ -8,9 +8,6 @@
 //          to float32 BEFORE the rounding to an integer (never a fused multiply-add into the rounding step), bsums = sums of 16, d = 1 / iscale;
 //          an all-zero block gives d = 0 and zero quants.
 // Compiled with AVX-512 F / BW / VL (+ DQ, VNNI where the flags give them); the dispatcher calls these only behind Isa::Avx512.
-#if defined(_MSC_VER) && defined(__AVX512VL__) && !defined(__AVX512VNNI__)
-#define __AVX512VNNI__ 1   // an existing MSVC workaround: the intrinsics header wants the macro with /arch:AVX512
-#endif
 
 #include "tier_common.hpp"
 
@@ -22,22 +19,14 @@
 #endif
 
 // keeps a float vector value as it is, so that a following add cannot be fused with the multiply that produced it
-#if defined(__GNUC__) || defined(__clang__)
 #define A5_NOFUSE(v) __asm__("" : "+v"(v))
-#else
-#define A5_NOFUSE(v) (void)(v)
-#endif
 
 namespace strata::quant {
 namespace avx512 {
 
 namespace {
 
-#if defined(_MSC_VER)
-inline int ctz32(unsigned v) { unsigned long i; _BitScanForward(&i, v); return (int)i; }
-#else
 inline int ctz32(unsigned v) { return __builtin_ctz(v); }
-#endif
 
 inline __m512 abs512(__m512 v) { return _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32(0x7fffffff))); }
 

@@ -313,9 +313,6 @@ void launch_hw_code(const unsigned long long* grp_ptr, const int32_t* grp_start,
 // The runtime gate: gfx11 / gfx12 Wave32 INT8 WMMA (or FP16 split if STRATA_Q4S_I8_WMMA=0), and gfx1030/1031/1032
 // RDNA2 zero-spill fdot2 prefill. STRATA_Q4S_EXACT=1 or STRATA_Q4S_WMMA=0 keep the scalar tile.
 
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
-#define Q4S_HW_RDNA2 1
-#endif
 
 typedef int32_t q4s_i2_t __attribute__((ext_vector_type(2)));
 typedef int32_t q4s_i4_t __attribute__((ext_vector_type(4)));

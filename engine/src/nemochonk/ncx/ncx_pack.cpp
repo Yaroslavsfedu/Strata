@@ -10,20 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #include "zstd.h"
 
@@ -188,17 +178,9 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_IQ4_XS:  return n / 256 * 136;
         case C_Q4_K:    return n / 256 * 144;
         case C_Q8_0:    return n / 32 * 34;
-#if defined(STRATA_USE_HIP)
-        case C_R4_IQ3S:
-        case C_R4_IQ3XXS:
-        case C_R4_IQ2_32:
-        case C_R4_IQ2_16:
-        case C_R4_IQ1_16: return n / 256 * 144;
-#else
         case C_R4_IQ3S_32: case C_R4_IQ3XXS_32: case C_R4_IQ2_32:
         case C_R4_IQ1_32:  case C_R4_IQ2_16:    case C_R4_IQ1_16:
             return n / 256 * 144;
-#endif
         default: return 0;
     }
 }
@@ -207,27 +189,6 @@ static uint64_t rd64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retu
 static uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
-#if defined(_WIN32)
-// Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
-// CreateFileMapping / MapViewOfFile for the read-only view of the pack.
-bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
-    uint8_t* d = (uint8_t*)dst;
-    while (n > 0) {
-        const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
-        OVERLAPPED ov = {};
-        ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
-        ov.OffsetHigh = (DWORD)(off >> 32);
-        DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
-        d += got;
-        off += got;
-        n -= got;
-    }
-    return true;
-}
-static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
-static void anon_free(void* p, uint64_t) { if (p) ::VirtualFree(p, 0, MEM_RELEASE); }
-#else
 static void* anon_alloc(uint64_t n) {
     void* m = mmap(nullptr, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return m == MAP_FAILED ? nullptr : m;
@@ -244,7 +205,6 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     }
     return true;
 }
-#endif
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
@@ -290,39 +250,15 @@ void Pack::close() {
     release_sec1();
     synth_bufs.clear();
     is_gguf = false;
-#if defined(_WIN32)
-    if (map) ::UnmapViewOfFile(map);
-    map = nullptr;
-    if (win_map) ::CloseHandle((HANDLE)win_map);
-    win_map = nullptr;
-    if (win_file) ::CloseHandle((HANDLE)win_file);
-    win_file = nullptr;
-#else
     if (map) munmap((void*)map, size);
     map = nullptr;
     if (fd >= 0) ::close(fd);
     fd = -1;
-#endif
 }
 
 bool Pack::open(const std::string& p, std::string& err) {
     close();
     path = p;
-#if defined(_WIN32)
-    HANDLE hf = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) { err = "cannot open " + p; return false; }
-    win_file = hf;
-    LARGE_INTEGER li;
-    if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }
-    size = (uint64_t)li.QuadPart;
-    HANDLE hm = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (hm == nullptr) { err = "CreateFileMapping failed"; return false; }
-    win_map = hm;
-    void* m = ::MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
-    if (m == nullptr) { err = "MapViewOfFile failed"; return false; }
-    map = (const uint8_t*)m;
-#else
     fd = ::open(p.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + p; return false; }
     struct stat st;
@@ -332,7 +268,6 @@ bool Pack::open(const std::string& p, std::string& err) {
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
     if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
         return open_gguf(err);
     }

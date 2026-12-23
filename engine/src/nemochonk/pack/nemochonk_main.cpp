@@ -61,23 +61,11 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include <windows.h>
-#else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
 #  include <unistd.h>
-#endif
 
 namespace strata::nemochonk::cli {
 
@@ -98,14 +86,6 @@ struct HostMemoryInfo {
 
 inline HostMemoryInfo query_host_memory() noexcept {
     HostMemoryInfo info{};
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) {
-        info.total_bytes = static_cast<uint64_t>(ms.ullTotalPhys);
-        info.avail_bytes = static_cast<uint64_t>(ms.ullAvailPhys);
-    }
-#elif defined(__linux__)
     if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         unsigned long long kb_tot = 0, kb_avail = 0, kb_free = 0;
@@ -119,7 +99,6 @@ inline HostMemoryInfo query_host_memory() noexcept {
         info.total_bytes = kb_tot * 1024ull;
         info.avail_bytes = (kb_avail > 0 ? kb_avail : kb_free) * 1024ull;
     }
-#endif
     return info;
 }
 
@@ -1285,24 +1264,14 @@ struct ServeRuntimeState {
     }
 };
 
-#if defined(_WIN32)
-using SocketHandle = SOCKET;
-inline constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
-inline void close_socket(SocketHandle s) noexcept { if (s != INVALID_SOCKET) closesocket(s); }
-#else
 using SocketHandle = int;
 inline constexpr SocketHandle kInvalidSocket = -1;
 inline void close_socket(SocketHandle s) noexcept { if (s >= 0) ::close(s); }
-#endif
 
 inline bool send_all(SocketHandle fd, const std::string& data) noexcept {
     size_t sent = 0u;
     while (sent < data.size()) {
-#if defined(_WIN32)
-        const int n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), 0);
-#else
         const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-#endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -1370,11 +1339,7 @@ inline void handle_http_client(SocketHandle client, ServeRuntimeState& st) {
     size_t content_len = 0u;
 
     while (true) {
-#if defined(_WIN32)
-        const int n = ::recv(client, buf, static_cast<int>(sizeof(buf)), 0);
-#else
         const ssize_t n = ::recv(client, buf, sizeof(buf), 0);
-#endif
         if (n <= 0) break;
         raw.append(buf, static_cast<size_t>(n));
         if (hdr_end == std::string::npos) {
@@ -1539,11 +1504,7 @@ inline SocketHandle bind_listen_socket(const std::string& host, int port, int& o
     if (srv == kInvalidSocket) return kInvalidSocket;
 
     int yes = 1;
-#if defined(_WIN32)
-    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
-#else
     ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -1577,15 +1538,7 @@ inline void handle_sig(int) {
 }
 
 inline int cmd_serve(const ServeConfig& cfg) {
-#if defined(_WIN32)
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "strata-nemochonk serve: WSAStartup failed\n");
-        return 1;
-    }
-#else
     std::signal(SIGPIPE, SIG_IGN);
-#endif
 
     ServeRuntimeState st;
     st.cfg = cfg;
@@ -1705,9 +1658,6 @@ inline int cmd_serve(const ServeConfig& cfg) {
     if (web_srv != kInvalidSocket) close_socket(web_srv);
     if (web_thread.joinable()) web_thread.join();
     g_stop_signal_flag = nullptr;
-#if defined(_WIN32)
-    WSACleanup();
-#endif
     return 0;
 }
 

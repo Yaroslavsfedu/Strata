@@ -39,22 +39,11 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <psapi.h>
-#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#endif
 
 namespace strata::ink {
 
@@ -96,14 +85,6 @@ struct InkProcMemStats {
 
 inline InkProcMemStats ink_query_proc_mem_stats() noexcept {
     InkProcMemStats s{};
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS pmc{};
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-        s.vm_rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
-        s.vm_hwm_bytes = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
-        s.rss_anon_bytes = static_cast<uint64_t>(pmc.PagefileUsage);
-    }
-#else
     if (FILE* f = std::fopen("/proc/self/status", "r")) {
         char line[256];
         unsigned long long kb = 0;
@@ -116,7 +97,6 @@ inline InkProcMemStats ink_query_proc_mem_stats() noexcept {
         }
         std::fclose(f);
     }
-#endif
     return s;
 }
 
@@ -124,12 +104,10 @@ inline InkProcMemStats ink_query_proc_mem_stats() noexcept {
 inline uint64_t ink_elastic_avail_ram_bytes(uint64_t raw_avail, int dev = 0) noexcept {
     if (!ink_elastic_1m_enabled(dev) && ink_elastic_ram_cap_bytes() == 0ull) return raw_avail;
     uint64_t avail = raw_avail;
-#if defined(__linux__)
     const auto cg = strata::platform::cgroup_mem::probe_cgroup_room(0);
     if (cg.limited && cg.available_bytes != strata::platform::cgroup_mem::kUnlimited) {
         avail = (avail == 0) ? cg.available_bytes : std::min(avail, cg.available_bytes);
     }
-#endif
     const uint64_t cap = ink_elastic_ram_cap_bytes();
     if (cap > 0) {
         const auto ms = ink_query_proc_mem_stats();
@@ -471,11 +449,7 @@ struct InkElasticKvSsd {
 
     // Backing file (Linux fd or Windows HANDLE)
     std::string ssd_path;
-#ifdef _WIN32
-    HANDLE h_file = INVALID_HANDLE_VALUE;
-#else
     int fd = -1;
-#endif
 
     // Bounded Mapped Pinned Staging Buffers:
     //   - 8 active write-coalescing pages (1 per global visit): ~33 MiB FP8 / ~64 MiB FP16
@@ -723,19 +697,6 @@ struct InkElasticKvSsd {
     bool raw_write_page(int gv, int page, const uint8_t* src) noexcept {
         const uint64_t off = page_file_offset(gv, page);
         size_t done = 0;
-#ifdef _WIN32
-        while (done < page_bytes) {
-            OVERLAPPED ov{};
-            const uint64_t cur = off + done;
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFu);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD nw = 0;
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(page_bytes - done, 1u << 28));
-            if (!WriteFile(h_file, src + done, chunk, &nw, &ov)) return false;
-            if (nw == 0) return false;
-            done += nw;
-        }
-#else
         while (done < page_bytes) {
             const ssize_t n = ::pwrite(fd, src + done, page_bytes - done, static_cast<off_t>(off + done));
             if (n < 0) {
@@ -750,7 +711,6 @@ struct InkElasticKvSsd {
             (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(page_bytes), POSIX_FADV_DONTNEED);
 #endif
         }
-#endif
         pw_set(gv, page);
         ssd_bytes_written.fetch_add(page_bytes, std::memory_order_relaxed);
         ssd_pages_written.fetch_add(1, std::memory_order_relaxed);
@@ -764,19 +724,6 @@ struct InkElasticKvSsd {
         }
         const uint64_t off = page_file_offset(gv, page);
         size_t done = 0;
-#ifdef _WIN32
-        while (done < page_bytes) {
-            OVERLAPPED ov{};
-            const uint64_t cur = off + done;
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFu);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD nr = 0;
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(page_bytes - done, 1u << 28));
-            if (!ReadFile(h_file, dst + done, chunk, &nr, &ov)) return false;
-            if (nr == 0) break;
-            done += nr;
-        }
-#else
         while (done < page_bytes) {
             const ssize_t n = ::pread(fd, dst + done, page_bytes - done, static_cast<off_t>(off + done));
             if (n < 0) {
@@ -791,7 +738,6 @@ struct InkElasticKvSsd {
             (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(page_bytes), POSIX_FADV_DONTNEED);
 #endif
         }
-#endif
         if (done < page_bytes) std::memset(dst + done, 0, page_bytes - done);
         ssd_bytes_read.fetch_add(page_bytes, std::memory_order_relaxed);
         ssd_pages_read.fetch_add(1, std::memory_order_relaxed);
@@ -807,29 +753,10 @@ struct InkElasticKvSsd {
         if (const char* e = std::getenv("STRATA_INK_KV_SSD_DIR"); e && *e) {
             dir = e;
         } else {
-#ifdef _WIN32
-            const char* tmp = std::getenv("TEMP");
-            dir = std::string(tmp ? tmp : ".") + "\\strata_kv_ssd";
-#else
             struct stat st_w{};
             if (::stat("/workspace", &st_w) == 0 && S_ISDIR(st_w.st_mode)) dir = "/workspace/kv_ssd";
             else dir = "/tmp/strata_kv_ssd-" + std::to_string((unsigned long long)::getuid());   // one directory per user, not a shared name
-#endif
         }
-#ifdef _WIN32
-        CreateDirectoryA(dir.c_str(), nullptr);
-        ssd_path = dir + "\\kv_tier2_" + std::to_string(GetCurrentProcessId()) + ".bin";
-        h_file = CreateFileA(ssd_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_NO_BUFFERING, nullptr);
-        if (h_file != INVALID_HANDLE_VALUE) {
-            ssd_direct = true;
-        } else {
-            h_file = CreateFileA(ssd_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-            if (h_file == INVALID_HANDLE_VALUE) return false;
-            ssd_direct = false;
-        }
-#else
         (void)::mkdir(dir.c_str(), 0700);
         {
             // the directory must be ours, a real directory (not a link someone planted), and closed to other users
@@ -868,7 +795,6 @@ struct InkElasticKvSsd {
         if (fd < 0) return false;
         // Unlink immediately on Linux so file space is reclaimed cleanly even if process is killed!
         (void)::unlink(ssd_path.c_str());
-#endif
         // Allocate bounded mapped pinned staging buffers (8 write + 2 read = ~41 MiB FP8 / ~80 MiB FP16 total!)
         for (int g = 0; g < kNumGlobalVisits; ++g) {
             if (!alloc_page_buf(write_buf[g])) { free_ssd_only(); return false; }
@@ -1491,11 +1417,7 @@ struct InkElasticKvSsd {
             read_ev_pending[b] = false;
             free_page_buf(read_buf[b]);
         }
-#ifdef _WIN32
-        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
-#else
         if (fd >= 0) { ::close(fd); fd = -1; }
-#endif
         ssd_open = false;
         ssd_direct = false;
     }

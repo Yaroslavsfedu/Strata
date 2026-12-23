@@ -19,13 +19,8 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include "strata/hip_compat/cuda_runtime.h"   // the engine's CUDA -> HIP names (cuBLAS -> hipBLAS)
-#include "strata/hip_compat/cublas_v2.h"
-#else
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
-#endif
 
 #include <algorithm>
 #include <chrono>

@@ -19,20 +19,6 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  pragma comment(lib, "ws2_32.lib")
-using nc_sock_t = SOCKET;
-static constexpr nc_sock_t NC_INVALID_SOCK = INVALID_SOCKET;
-static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
-#else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
@@ -43,7 +29,6 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 using nc_sock_t = int;
 static constexpr nc_sock_t NC_INVALID_SOCK = -1;
 static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
-#endif
 
 namespace strata::nemochonk {
 
@@ -524,11 +509,7 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     char tmp[4096];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-#ifdef _WIN32
-        int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
-#else
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-#endif
         if (n <= 0) return false;
         buf.append(tmp, (size_t)n);
         if (buf.size() > 64 * 1024 * 1024) return false;
@@ -568,11 +549,7 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
 
     if (is_chunked) {
         while (rest.find("\r\n0\r\n\r\n") == std::string::npos && rest.rfind("0\r\n\r\n", 0) != 0) {
-#ifdef _WIN32
-            int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
-#else
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-#endif
             if (n <= 0) break;
             rest.append(tmp, (size_t)n);
             if (rest.size() > 64 * 1024 * 1024) return false;
@@ -590,11 +567,7 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
         if (content_len > 64 * 1024 * 1024) return false;
     }
     while (rest.size() < content_len) {
-#ifdef _WIN32
-        int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
-#else
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-#endif
         if (n <= 0) return false;
         rest.append(tmp, (size_t)n);
         if (rest.size() > 64 * 1024 * 1024) return false;
@@ -642,15 +615,7 @@ inline int run_openai_http_server(NcEngine& eng,
                                   const NcHttpServerConfig& scfg,
                                   const NcSampleFn& sample_fn) {
     using namespace http_detail;
-#ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "ERROR: WSAStartup failed\n");
-        return 1;
-    }
-#else
     ::signal(SIGPIPE, SIG_IGN);
-#endif
 
     nc_sock_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv == NC_INVALID_SOCK) {
@@ -711,24 +676,14 @@ inline int run_openai_http_server(NcEngine& eng,
 
     for (;;) {
         sockaddr_in cli_addr{};
-#ifdef _WIN32
-        int cli_len = sizeof(cli_addr);
-#else
         socklen_t cli_len = sizeof(cli_addr);
-#endif
         nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
         if (cli == NC_INVALID_SOCK) continue;
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-#ifdef _WIN32
-        DWORD rcv_to = 30000;
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-#else
         timeval rcv_to{30, 0};
         ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
         ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
-#endif
 
         HttpRequest req;
         if (!read_http_request(cli, req)) {
@@ -1283,9 +1238,6 @@ inline int run_openai_http_server(NcEngine& eng,
     }
 
     nc_close_sock(srv);
-#ifdef _WIN32
-    WSACleanup();
-#endif
     return 0;
 }
 

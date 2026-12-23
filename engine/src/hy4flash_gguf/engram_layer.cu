@@ -12,11 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-#include <hip/hip_runtime.h>
-#else
 #include <cuda_runtime.h>
-#endif
 
 namespace strata::hy4_flash {
 namespace {

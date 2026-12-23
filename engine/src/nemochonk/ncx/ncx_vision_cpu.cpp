@@ -13,20 +13,10 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define NCXV_X86 1
 #include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-#define NCXV_AVX2
-#define NCXV_AVX512
-#else
 #define NCXV_AVX2 __attribute__((target("avx2,fma")))
 #define NCXV_AVX512 __attribute__((target("avx512f")))
-#endif
-#else
-#define NCXV_X86 0
-#endif
 
 namespace ncxv {
 

@@ -24,11 +24,7 @@ bool off(const char* name) {
 }
 
 constexpr bool is_hip_build() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    return true;
-#else
     return false;
-#endif
 }
 
 bool icontains(const char* hay, const char* needle) {
@@ -438,11 +434,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     bool fetch_set = false, split_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
-#if defined(_WIN32)
-        _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
@@ -532,11 +524,7 @@ std::vector<std::string> apply_nv_kq_default(int min_major, int min_minor, bool 
     std::vector<std::string> set;
     for (const auto& kv : nv_kq_default_env(min_major, min_minor)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
-#if defined(_WIN32)
-        _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
         set.push_back(kv.first);
     }
     if (say && !set.empty())   // the engine passes say = false and prints the line after the expert layout is loaded, only for a set with K-quant experts (nv_kq_line_wanted)
@@ -558,11 +546,7 @@ void apply_spec_adapt_default(int major, int minor) {
     const std::pair<const char*, const char*> kv[2] = {{"STRATA_SPEC_ADAPT_EVERY", "2"}, {"STRATA_SPEC_ADAPT_WARM", "200"}};
     for (const auto& p : kv) {
         if (std::getenv(p.first) != nullptr) continue;
-#if defined(_WIN32)
-        _putenv_s(p.first, p.second);
-#else
         setenv(p.first, p.second, 0);
-#endif
     }
 }
 

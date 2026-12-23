@@ -180,12 +180,6 @@ static uint64_t ple_hist_bytes() {
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
                        const SharedKvSessionConfig* shared_kv) {
-#if defined(STRATA_GPU_METAL)
-    // The Metal window owns its KV, GDN, residual, and prompt scratch.  The common session buffer is
-    // metadata-only there; allocate one small aligned placeholder for callers that still cudaMalloc it.
-    (void) g; (void) max_cells; (void) k; (void) layer_lo; (void) layer_hi; (void) shared_kv;
-    return SESSION_STATE_ALIGN;
-#else
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -219,7 +213,6 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     }
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
-#endif
 }
 
 uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
@@ -238,47 +231,6 @@ uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
-#if defined(STRATA_GPU_METAL)
-    (void) shared_kv;
-    if (base == nullptr) return 0;
-    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
-    if (layer_lo < 0) layer_lo = 0;
-    s.max_cells = max_cells;
-    s.k = k;
-    s.layer_lo = layer_lo;
-    s.layer_hi = layer_hi;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    s.qsa_ord0 = layer_lo / I;
-    const int64_t q_n_range = layer_hi / I - s.qsa_ord0;
-#ifdef STRATA_WITH_LOOP
-    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
-#else
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
-#endif
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    const int64_t qsa_count = std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc);
-    s.qsa_states = qsa_count > 0 ? new QsaState[(size_t) qsa_count]() : nullptr;
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
-        q.max_cells = max_cells;
-        q.kv_int8 = true;
-        // Window::bind_session supplies the pooled/tail/dead buffers, but deliberately leaves this
-        // one scalar target alone. The Metal snapshot validator requires a non-null pointer; its
-        // checkpoint path reads/writes block_pos in Window, not through this placeholder.
-        q.idx_block_pos = static_cast<int32_t*>(base);
-    }
-    // The placeholder keeps SessionState's running-state presence contract for the conversation
-    // snapshot planner. Metal checkpoint save/restore copies the actual GDN and PLE state in Window;
-    // neither pointer is dereferenced by the Metal path.
-    s.gdn_state = (float*) base;
-    s.ple_hist = (float*) base;
-    s.R = nullptr;  // The Metal window owns the residual and all per-layer state.
-    return 1;
-#else
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -410,7 +362,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.meta_only = false;
     return used;
-#endif
 }
 
 bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
@@ -543,7 +494,6 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
 }
 
 void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (!gdn_defer) return;
     if (ordinal < gdn_ord0 || ordinal >= gdn_ord0 + gdn_defer_layers) {
         std::fprintf(stderr, "deferred GDN: layer ordinal outside session\n"); std::abort();
@@ -551,9 +501,6 @@ void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const
     const size_t index = (size_t)(ordinal - gdn_ord0);
     auto* d = static_cast<strata::kernels::GdnDeferredHead*>(gdn_defer) + index * gdn_defer_heads;
     strata::kernels::gdn_deferred_flush(gdn_state + index * gdn_defer_state_stride, d, gdn_defer_heads, stream);
-#else
-    (void)ordinal; (void)stream;
-#endif
 }
 
 void SessionState::flush_gdn_deferred(void* stream) const {
@@ -561,12 +508,8 @@ void SessionState::flush_gdn_deferred(void* stream) const {
 }
 
 bool SessionState::reset_gdn_deferred(void* stream) const {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
                                             (size_t)gdn_alloc * gdn_defer_heads, (cudaStream_t)stream) == cudaSuccess;
-#else
-    (void)stream;
-#endif
     return true;
 }
 
@@ -595,28 +538,12 @@ void session_release(SessionState& s) {
     }
 }
 
-#if defined(STRATA_GPU_METAL)
-}  // namespace strata::core
-namespace strata::metal_engine {
-void window_reset(const strata::core::SessionState* ss);   // metal/src/engine/window.cpp: that session's running state (the main one or a batch slot's) back to a new sequence's
-}  // namespace strata::metal_engine
-namespace strata::core {
-#endif
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     if (s.meta_only) {
         std::fprintf(stderr, "session_zero: cannot zero a metadata-only SessionState\n");
         std::abort();
     }
-#if defined(STRATA_GPU_METAL)
-    // the running state lives in the Metal decode window; the session's own device buffers are not read there
-    (void) g; (void) R_init; (void) stream;
-    strata::metal_engine::window_reset(&s);
-    s.ple_prev[0] = -1;
-    s.ple_prev[1] = -1;
-    s.ple_token = -1;
-    return;
-#endif
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.

@@ -456,23 +456,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         if (opt.test_pin_limit_bytes && R - I.arena_lo > opt.test_pin_limit_bytes) {
             e = cudaErrorMemoryAllocation;
         } else if (I.halo_uma) {
-#if defined(STRATA_USE_HIP)
-            unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
-#ifdef hipHostMallocCoherent
-            flags |= hipHostMallocCoherent;
-#endif
-            void* hp = nullptr;
-            e = hipHostMalloc(&hp, static_cast<size_t>(R - I.arena_lo), flags);
-            if (e == cudaSuccess) {
-                I.arena = static_cast<uint8_t*>(hp);
-                void* dp = nullptr;
-                e = cudaHostGetDevicePointer(&dp, hp, 0);
-                if (e == cudaSuccess) I.arena_dev = static_cast<uint8_t*>(dp);
-                else { cudaFreeHost(I.arena); I.arena = nullptr; }
-            }
-#else
             e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
-#endif
         } else {
             e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
         }
@@ -616,23 +600,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
         I.arena_dev = nullptr;
         cudaError_t ae = cudaSuccess;
         if (I.halo_uma) {
-#if defined(STRATA_USE_HIP)
-            unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
-#ifdef hipHostMallocCoherent
-            flags |= hipHostMallocCoherent;
-#endif
-            void* hp = nullptr;
-            ae = hipHostMalloc(&hp, static_cast<size_t>(I.total), flags);
-            if (ae == cudaSuccess) {
-                I.arena = static_cast<uint8_t*>(hp);
-                void* dp = nullptr;
-                ae = cudaHostGetDevicePointer(&dp, hp, 0);
-                if (ae == cudaSuccess) I.arena_dev = static_cast<uint8_t*>(dp);
-                else { cudaFreeHost(I.arena); I.arena = nullptr; }
-            }
-#else
             ae = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total));
-#endif
         } else {
             ae = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total));
         }

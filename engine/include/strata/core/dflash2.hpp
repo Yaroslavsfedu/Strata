@@ -104,11 +104,7 @@ public:
     /// A new request: the ring is empty again (clears parked stash too).
     void reset();
     /// Invalidate only the live ring without wiping parked conversation lineages in stash_.
-#if defined(STRATA_GPU_METAL)
-    void discard_live() { reset(); }
-#else
     void discard_live();
-#endif
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
@@ -181,15 +177,9 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
-    void enable_shared_head() {}
-    static bool shared_head(Dflash2Drafter**, int, std::string&) { return true; }
-    bool ensure_drafts(int, int32_t*, float*, std::string&) { return true; }
-#else
     void enable_shared_head();
     static bool shared_head(Dflash2Drafter** slots, int count, std::string& err);
     bool ensure_drafts(int count, int32_t* drafts, float* probs, std::string& err);
-#endif
 
     /// Batched multi-slot DFlash2 drafting: runs `n_items` (2..8) slot drafters through ONE batched context pass and ONE batched
     /// block/head/topk pass (reading the shared pack weights once instead of n_items times), while writing/reading each slot's private KV ring.
@@ -204,15 +194,9 @@ public:
         bool taps_in_batch = false;       ///< true when caller already gathered this slot's taps into batch_taps() at its contiguous offset
     };
     static constexpr int kMaxBatchSlots = 8;
-#if defined(STRATA_GPU_METAL)
-    float* batch_taps(std::string&) { return nullptr; }
-    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
-    bool draft_slots(const BatchSlotItem*, int, int, std::string&) { return false; }
-#else
     float* batch_taps(std::string& err);
     bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
     bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
-#endif
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);

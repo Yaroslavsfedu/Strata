@@ -19,45 +19,18 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__HIPCC__)
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#define GLIMMER_PDL_RESTRICT __restrict__
-#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 // Must expand identically in CUDA host and device passes so __global__ template
 // stub signatures match across all SM targets (sm_70..sm_121a). Pre-SM90 kernels
 // already issue explicit __ldg() / ld.global.cs via pdl::ld_act / pdl::ld_cs_*.
 #define GLIMMER_PDL_RESTRICT
-#endif
 
 namespace strata::glimmer::pdl {
 
 // -1 = auto (enabled on sm >= 90), 0 = disabled, 1 = enabled.
 inline int g_pdl_on = -1;
 
-#if defined(__HIPCC__)
-
-inline bool is_enabled() noexcept {
-    return false;
-}
-
-inline void set_enabled(bool) noexcept {
-    g_pdl_on = 0;
-}
-
-__device__ __forceinline__ void wait() {}
-__device__ __forceinline__ void trigger() {}
-
-template <typename... KArgs, typename... Args>
-inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem,
-                   hipStream_t st, Args... args) {
-    if (grid.x == 0 || grid.y == 0 || grid.z == 0) return;
-    kern<<<grid, block, smem, st>>>(static_cast<KArgs>(args)...);
-}
-
-#else
 
 inline bool is_enabled() noexcept {
     if (g_pdl_on >= 0) return g_pdl_on != 0;
@@ -122,7 +95,6 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem,
     kern<<<grid, block, smem, st>>>(static_cast<KArgs>(args)...);
 }
 
-#endif  // __HIPCC__
 
 // Streaming (cache-streaming / evict-first) global loads for read-only weight streams.
 // Keeps L2 resident for activations (X_q8_1) instead of thrashing on 1-use weights.

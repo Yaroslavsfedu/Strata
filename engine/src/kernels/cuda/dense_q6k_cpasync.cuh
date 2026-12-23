@@ -648,7 +648,6 @@ __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
 }
 
 static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
-#if !defined(__HIPCC__)
     static const int mode = [] {
         const char* e = std::getenv("STRATA_Q6K_CPASYNC");
         if (e == nullptr || e[0] == 0) return -1;
@@ -688,8 +687,4 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
     if (v < 0) return 0;
     if (mode < 0) return (v == 2) ? 1 : 0;
     return mode;
-#else
-    (void) w; (void) xq; (void) n_in;
-    return 0;
-#endif
 }

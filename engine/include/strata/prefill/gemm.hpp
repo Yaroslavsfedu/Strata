@@ -49,13 +49,6 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
-#if defined(STRATA_HALO_Q4_BUILD)
-    // Opt-in gfx1151 HC inject. Only the four-column BF16 projection calls this.
-    enum class Inject { skip, ready, error };
-    static int halo_inject_mode();
-    Inject halo_inject(const uint16_t* x, int64_t ld, const uint16_t* w, float* y, float* ref,
-                       int64_t t, std::string& err);
-#endif
 
     /// Y = X . W^T with both in FP16 (bits).
     /// Multi-stream bit-exact FP16 GEMM helper (R9700 EXACT=1 concurrent resident experts).
@@ -121,9 +114,6 @@ public:
 #endif  // STRATA_RTX30_CUDA
 
 private:
-#if defined(STRATA_HALO_Q4_BUILD)
-    int inject_shape_ = 0;  // 0 unchecked, negative disabled, otherwise last verified (T, stride)
-#endif
     void* handle_ = nullptr;
     void* handle_nows_ = nullptr;
     void* stream_ = nullptr;
@@ -150,7 +140,6 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
@@ -165,7 +154,6 @@ private:
     int64_t w8a8_x_K_ = 0;
     uint64_t w8a8_x_epoch_ = 0;
     void* w8a8_x_stream_ = nullptr;
-#endif
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight

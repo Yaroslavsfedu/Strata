@@ -98,12 +98,6 @@ void probe_static(int ordinal, DeviceInfo& d, std::vector<std::string>& warn) {
     (void) cudaGetLastError();
     if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, ordinal) == cudaSuccess) d.uma = v != 0;
     (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP)
-    std::string arch = prop.gcnArchName;
-    arch = arch.substr(0, arch.find(':'));
-    d.arch_name = arch;
-    d.cc_major = d.cc_minor = d.arch = 0;
-#else
     int maj = 0, min = 0;
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, ordinal);
     cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, ordinal);
@@ -112,7 +106,6 @@ void probe_static(int ordinal, DeviceInfo& d, std::vector<std::string>& warn) {
     d.cc_minor = min;
     d.arch = maj * 10 + min;
     d.arch_name = "sm_" + std::to_string(d.arch);
-#endif
     // a kernel watchdog means a display (or WDDM) shares the card: a long spinning kernel can be killed by the OS
     if (cudaDeviceGetAttribute(&v, cudaDevAttrKernelExecTimeout, ordinal) == cudaSuccess) d.drives_display = v != 0;
     (void) cudaGetLastError();
@@ -384,12 +377,10 @@ void probe_pair(PairCtx& c) {
 
     // the topology rule of #2666 (CUDA; the engine's HIP build compiles it out and so does this): no shared PCIe bridge and no native atomics = unsafe
     bool safe = true;
-#if !defined(STRATA_USE_HIP)
     if (!(fij.atomics && fji.atomics)) {
         const int shared = common_bridges(di.pci_bdf, dj.pci_bdf);
         if (shared == 0) safe = false;
     }
-#endif
     fij.topology_safe = fji.topology_safe = safe;
 
     std::string off;
@@ -482,21 +473,13 @@ DeviceSet probe(const ProbeOptions& opt) {
         if (opt.measure) probe_measure(d, opt, warn);
         devs.push_back(std::move(d));
     }
-#if defined(STRATA_USE_HIP)
-    const Backend be = Backend::Hip;
-#else
     const Backend be = Backend::Cuda;
-#endif
     DeviceSet set(be, std::move(devs), {});
     int rv = 0, dv = 0;
     cudaRuntimeGetVersion(&rv);
     cudaDriverGetVersion(&dv);
     (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP)
-    set.driver = "HIP runtime " + std::to_string(rv) + ", driver " + std::to_string(dv);
-#else
     set.driver = "CUDA runtime " + fmt_ver(rv) + ", driver " + fmt_ver(dv);
-#endif
     PairCtx pc{&set, 0, 0, &opt, &warn};
     for (size_t i = 0; i < set.size(); ++i)
         for (size_t j = i + 1; j < set.size(); ++j) {

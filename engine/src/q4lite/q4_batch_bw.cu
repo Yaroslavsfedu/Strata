@@ -19,11 +19,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
-#else
-#include <hip/hip_fp16.h>
-#endif
 
 namespace strata::q4lite::gpu {
 namespace K = strata::kernels;

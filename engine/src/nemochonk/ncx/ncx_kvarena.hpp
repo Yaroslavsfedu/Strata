@@ -5,37 +5,6 @@
 // context is 10 GiB, a 4K one 40 MiB: the arena maps only what the positions in use need, so the footprint follows the
 // context in both directions (the shrink happens in reset()). The kernels see one contiguous pointer per tensor.
 #pragma once
-#if defined(STRATA_USE_HIP)
-// AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
-// i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
-#include <cstddef>
-#include <cstdint>
-namespace ncx {
-class KvArena {
-public:
-    bool init(int, size_t) { return false; }
-    size_t granule() const { return 0; }
-    void* add(size_t) { return nullptr; }
-    bool ensure(size_t) { return true; }
-    void shrink(size_t) {}
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-    size_t bytes_for(size_t) const { return 0; }
-    size_t bytes_needed(size_t) const { return 0; }
-};
-
-class PoolArena {
-public:
-    bool init(int, size_t, size_t = 0) { return false; }
-    uint8_t* base() const { return nullptr; }
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-    size_t trim_to(size_t) { return 0; }
-    size_t grow_to(size_t) { return 0; }
-    void release_all() {}
-};
-}  // namespace ncx
-#else
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -246,4 +215,3 @@ private:
 };
 
 }  // namespace ncx
-#endif  // STRATA_USE_HIP

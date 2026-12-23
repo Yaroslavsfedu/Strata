@@ -142,7 +142,6 @@ inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) 
     cudaError_t ce = cudaMemGetInfo(vfree, vtot);
     if (prev_dev >= 0) cudaSetDevice(prev_dev);
     if (ce != cudaSuccess) return ce;
-#if defined(__linux__)
     int cur = dev;
     if (cur < 0) cudaGetDevice(&cur);
     cudaDeviceProp p{};
@@ -165,9 +164,6 @@ inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) 
             std::fclose(f);
         }
     }
-#else
-    (void)dev;
-#endif
     return cudaSuccess;
 }
 

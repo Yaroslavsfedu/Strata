@@ -33,27 +33,15 @@
 #include "ds4_pool.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
-#if defined(STRATA_GPU_METAL)
-#include "ds4_vision_metal.h"   // the Metal tower's capability marker
-#endif
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/dsv41/moe_win.hpp"
 #include "strata/dsv41/sampler.hpp"
-#if defined(STRATA_USE_HIP)
-#include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
-#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#if defined(STRATA_METAL)
-extern "C" void ds4_busy_begin();
-extern "C" void ds4_busy_end();
-#include <sys/sysctl.h>
-#include <mach/mach.h>
-#endif
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -76,9 +64,6 @@ extern "C" void ds4_busy_end();
 #include <thread>
 #include <unordered_map>
 
-#if defined(_MSC_VER)
-#define strtok_r strtok_s
-#endif
 
 namespace strata::ds4 {
 namespace x3 = strata::dsv41k::exl3;
@@ -98,11 +83,7 @@ namespace gg = strata::ds4::gguf;
 namespace {
 
 // A HIP build (the share-based defaults below are gated on the devices being RDNA4, Impl::rdna4()).
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-constexpr bool kHipBuild = true;
-#else
 constexpr bool kHipBuild = false;
-#endif
 
 // an environment variable as 0 / 1, or -1 when it is not set (the rules in ds4_experts_rule.hpp take this form)
 int env_tri(const char* name) {
@@ -114,20 +95,11 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 // rows past the chunk that the Metal expert tile may read (its 16-row load of the last partial tile); CUDA and HIP allocate none
-#if defined(STRATA_METAL)
-constexpr size_t kH16Pad = 16;
-#else
 constexpr size_t kH16Pad = 0;
-#endif
 // the embedding rows' upload: asynchronous on the device's stream; on Metal a synchronous copy (the batched dispatches read the rows when
 // they are committed, and h_emb is written again by the next window)
 inline cudaError_t emb_upload(void* dst, const void* src, size_t n, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    (void) s;
-    return cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice);
-#else
     return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, s);
-#endif
 }
 
 size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
@@ -178,18 +150,11 @@ std::vector<int> cpu_list(const std::string& s) {   // "0-3,8,10-11"
 // only the CPUs this process may run on (its affinity: taskset, a container's cpuset), so no worker is pinned to a
 // CPU it cannot use
 std::vector<std::vector<os::Core>> node_threads() {
-#if defined(_WIN32)
-    std::vector<std::vector<os::Core>> nodes = os::node_core_threads();
-#else
     std::vector<std::vector<os::Core>> nodes;
-#if defined(__linux__)
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     const bool have_mask = sched_getaffinity(0, sizeof allowed, &allowed) == 0;
     auto ok = [&](int c) { return c >= 0 && (!have_mask || (c < CPU_SETSIZE && CPU_ISSET(c, &allowed))); };
-#else   // (macOS has no CPU affinity mask)
-    auto ok = [&](int c) { return c >= 0; };
-#endif
     // a hybrid Intel CPU's performance cores (the kernel's cpu_core PMU lists them; its E-cores are cpu_atom's)
     const std::vector<int> pcores = cpu_list(read_file("/sys/devices/cpu_core/cpus"));
     const bool hybrid = !pcores.empty() && !read_file("/sys/devices/cpu_atom/cpus").empty();
@@ -214,7 +179,6 @@ std::vector<std::vector<os::Core>> node_threads() {
         }
         if (!cores.empty()) nodes.push_back(cores);
     }
-#endif
     if (nodes.empty()) {
         std::vector<os::Core> all;
         for (unsigned c = 0; c < std::max(1u, std::thread::hardware_concurrency() / 2); ++c) all.push_back({{(int) c}, 0});
@@ -228,9 +192,6 @@ void pin_self(int cpu) { os::pin_self(cpu); }
 // the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2 limit on the way to the root
 // (its limit less what is charged, the page cache counted as free: the kernel takes it back); ~0: not known
 uint64_t ram_avail() {
-#if defined(_WIN32)
-    return os::ram_avail();
-#endif
     uint64_t avail = ~uint64_t{0};
     {
         std::istringstream mi(read_file("/proc/meminfo"));
@@ -289,29 +250,7 @@ uint64_t ram_avail() {
 // Safe host page-lock (pin) ceiling on HIP so pinned DMA buffers never breach Linux AMDGPU ttm.pages_limit
 // or Windows WDDM pin limits (~50% RAM); excess host buffers remain safely pageable. Returns ~0 when unlimited.
 uint64_t hip_pin_limit_bytes() {
-#if defined(STRATA_USE_HIP)
-#if defined(_WIN32)
-    const os::Commit cm = os::commit();
-    if (cm.ram != ~uint64_t{0} && cm.ram > (4ull << 30)) {
-        const uint64_t cap = (uint64_t) ((double) cm.ram * 0.45);
-        return cap > (2ull << 30) ? cap - (2ull << 30) : (1ull << 30);
-    }
     return ~uint64_t{0};
-#else
-    const std::string s = read_file("/sys/module/ttm/parameters/pages_limit");
-    if (!s.empty()) {
-        const uint64_t pages = std::strtoull(s.c_str(), nullptr, 10);
-        if (pages > 0) {
-            const uint64_t ttm_bytes = pages * 4096ull;
-            const uint64_t safe = (uint64_t) ((double) ttm_bytes * 0.85);
-            return safe > (2ull << 30) ? safe - (2ull << 30) : (safe / 2);
-        }
-    }
-    return ~uint64_t{0};
-#endif
-#else
-    return ~uint64_t{0};
-#endif
 }
 
 // the device memory the experts' placement may count on: cudaMemGetInfo's free, but on an integrated NVIDIA GPU on Linux
@@ -320,7 +259,6 @@ uint64_t hip_pin_limit_bytes() {
 // (measured on a GB10: 55 GB "free" with 115 GB available).  Not on HIP: a Strix Halo's GPU memory is its carve-out plus
 // the GTT pool, which hipMemGetInfo already counts and MemAvailable may exceed
 size_t uma_free(int dev, size_t fr) {
-#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
     int integrated = 0;
     if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -330,24 +268,16 @@ size_t uma_free(int dev, size_t fr) {
     const char* h = std::getenv("DS4_UMA_HEADROOM_GIB");
     const uint64_t head = (uint64_t) (h ? std::atof(h) : 6.0) << 30, avail = ram_avail();
     if (avail != ~uint64_t{0} && avail > head && avail - head > fr) return (size_t) (avail - head);
-#else
-    (void) dev;
-#endif
     return fr;
 }
 // a GPU that shares the PC's memory (a Mac, a Spark's GB10, a Strix Halo, an APU): nothing to give back by keeping the tower in host memory
 bool gpu_integrated(int dev) {
-#if defined(STRATA_METAL)
-    (void) dev;
-    return true;
-#else
     int v = 0;
     if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     return v != 0;
-#endif
 }
 // cudaMemGetInfo for the current device, with uma_free's view on an integrated GPU (Maya v1.1.20's mem_info; the Windows APU
 // dedicated-memory clamp (strata/platform/dedicated.hpp) is not ported: commit_charged covers that PC here)
@@ -1172,14 +1102,6 @@ struct Model::Impl {
     bool rdna4() const {
         if (all_gfx12 < 0) {
             bool yes = false;
-#if defined(STRATA_USE_HIP)
-            yes = !devs.empty();
-            for (const auto& d : devs) {
-                cudaDeviceProp prop{};
-                yes = yes && cudaGetDeviceProperties(&prop, d.id) == cudaSuccess &&
-                      (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0);
-            }
-#endif
             all_gfx12 = yes ? 1 : 0;
         }
         return all_gfx12 == 1;
@@ -1194,11 +1116,7 @@ struct Model::Impl {
         bool integrated = false;
         if (cudaGetDeviceProperties(&pr, devs[0].id) == cudaSuccess) integrated = pr.integrated != 0;
         else (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP)
-        const bool hip_b = true;
-#else
         const bool hip_b = false;
-#endif
         return strata::ds4::tight_vram_profile(pr.major, pr.minor, dev_usable_vram(devs[0]), (int) devs.size(), integrated, hip_b);
     }
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
@@ -1440,13 +1358,7 @@ struct Model::Impl {
     std::thread service;
     std::atomic<bool> quit{false};
     std::thread store_bg;   // the RAM store's fill beyond the first 48 GB, read after the model is ready (preload_store)
-#if defined(STRATA_METAL)
-    // (the async decode has the GPU wait on flags the CPU lane sets while it runs: the Metal queue cannot be waited on in the
-    // middle of a command buffer, so a decode step takes the host-routed path, as the prompt windows do)
-    bool sync_decode = std::getenv("DS4_ASYNC") == nullptr;
-#else
     bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
-#endif
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
@@ -1677,17 +1589,8 @@ struct Model::Impl {
     // a device whose allocations Windows charges to the commit: an integrated GPU (DS4_COMMIT_CAP_GB: any, tests)
     bool commit_charged(const Dev& d) const {
         if (std::getenv("DS4_COMMIT_CAP_GB") != nullptr) return true;
-#if defined(_WIN32)
-        int v = 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d.id) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return v != 0;
-#else
         (void) d;
         return false;
-#endif
     }
     bool copy_mode = false;
     std::vector<std::array<uint8_t*, 2>> ram_part;   // slot -> its parts
@@ -1975,10 +1878,6 @@ struct Model::Impl {
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
         std::vector<float> v((size_t) T * g.hc * g.dim);
         cudaSetDevice(d.id);
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (the residual stream is read back here: commit the batched dispatches first)
-        cudaDeviceSynchronize();
-#endif
         cudaMemcpyAsync(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
         std::lock_guard<std::mutex> lk(dump_mu);
@@ -2002,10 +1901,6 @@ struct Model::Impl {
         if (!dump_s_on(il) || !dump_s_name(name)) return;
         std::vector<uint8_t> v(nbytes);
         cudaSetDevice(d.id);
-#if defined(STRATA_METAL)
-        ds4_metal_flush();
-        cudaDeviceSynchronize();   // (the batched dispatches have finished before the read)
-#endif
         cudaMemcpyAsync(v.data(), dev, nbytes, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
         dump_sub_host(name, il, p0, T, v.data(), nbytes);
@@ -2130,18 +2025,7 @@ struct Model::Impl {
     bool one_gpu_or(const char* k) const {
         const char* v = std::getenv(k);
         if (v != nullptr) return std::atoi(v) != 0;
-#if defined(STRATA_METAL)
-        // Metal (DS4_BORROW is the only caller): off unless asked for.  M5 Max, unified memory, 2.25 bpw, 3 interleaved pairs: with the
-        // prompt path's lent room (and its 32,768-token chunk) a 639-token prompt took 6.2-7.6 s against 4.1 s without it (same bytes read,
-        // the compute waits for reads equally long: the time is spent elsewhere), 8K -3.9%, 32K -20%, and the engine died ("mtl: wrap
-        // 7763574784 failed", exit 4) in 8 of 9 runs of a mixed 165/600-token/8K sequence that the same build with DS4_BORROW=0 finished 3 of 3.
-        // The lent buffers are carved out of the experts' slot allocation, which the Metal runtime binds through no-copy wraps.  Unified
-        // memory has no separate VRAM whose room a prompt could borrow, so nothing is lost by leaving it off (and the experts' count only
-        // differs by ~2%).  DS4_BORROW=1 turns it on again.  CUDA and HIP builds keep Maya's rule below.
-        return false;
-#else
         return devs.size() == 1;
-#endif
     }
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
@@ -2566,21 +2450,10 @@ struct Model::Impl {
         for (int r = 0; r < 3; ++r)
             if (!gg::type_on_device(l.lay.K[r])) {
                 l.cpu_only = true;
-#if defined(STRATA_METAL)
-                static bool said = false;   // (a mixed pack has many such layers: one line, not one a layer)
-                if (!said) {
-                    said = true;
-                    std::fprintf(stderr,
-                                 "ds4: this pack has %s experts: no GPU kernel for that type, every such layer's "
-                                 "experts stay on the CPU lane (VRAM tier: none)\n",
-                                 gg::type_name(l.lay.K[r]));
-                }
-#else
                 std::fprintf(stderr,
                              "ds4: layer %d %s is %s: no GPU kernel for it, its experts stay on the CPU lane "
                              "(VRAM tier: none)\n", l.il, r == 2 ? "down" : "gate/up",
                              gg::type_name(l.lay.K[r]));
-#endif
                 break;
             }
         // a layer the CPU lane cannot compute used to answer zeros for every pick it got there (Project Maya #620).  One
@@ -2907,9 +2780,6 @@ struct Model::Impl {
         prompt_par = par || o.tp > 1 ||
                      ((o.prefill_chunk > 0 || (o.prefill_chunk < 0 && kChunkedPromptDefault)) &&
                       std::getenv("DS4_WINDOWS") == nullptr);
-#if defined(STRATA_METAL)
-        if (std::getenv("DS4_NO_CHUNKS") == nullptr) prompt_par = true;   // the chunked prompt path on one device, the decode steps stay on the host-routed path
-#endif
         const bool tp_all = tp > 1 && tp == (int) devs.size();
         for (size_t i = 0; i < devs.size();) {
             Group G;
@@ -2964,11 +2834,7 @@ struct Model::Impl {
         uint64_t vmin_bytes = ~0ull;
         for (const Dev& dv : devs) vmin_bytes = std::min<uint64_t>(vmin_bytes, dev_usable_vram(dv));
         if (devs.empty()) vmin_bytes = 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        const bool hip_build = true;
-#else
         const bool hip_build = false;
-#endif
         const int rule_chunk = prefill_chunk_default(own_default, gpu_expert_share(), gguf_copy, file_experts, hip_build, vmin_bytes, kVlRows, multi_tp, defaults_026());
         chunk = prompt_par ? (o.prefill_chunk >= 0 ? o.prefill_chunk : rule_chunk) : 0;
         if (prompt_par && o.prefill_chunk < 0 && rule_chunk == 4096 && gguf_copy)
@@ -3590,19 +3456,8 @@ struct Model::Impl {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
             // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
             const size_t row = eg_rb + pk.eg_hd / 32;
-#if defined(_WIN32)
-            // (Windows: each thread's ReadFile is synchronous, so the threads are the queue depth - Project Maya: a 28K-token
-            //  prompt in one chunk, 10 threads 17.1 s, 64 13.4 s on a 20-core PC.  Here (6 cores, shipped profile) 64 readers
-            //  gave +4.5% on a 4K prompt but no decode gain in every pair: DS4_ENGRAM_THREADS=64 turns them on)
-#endif
             const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
             int nth = (int) std::min(16u, std::max(4u, hw / 2));
-#if defined(STRATA_METAL)
-            // A Mac reads the Engram rows with two threads: with more, a decode of the same prompt gave slightly different words run to run
-            // (3 to 9 runs of 16 differed from the serial reference, against none of 24 with one or two threads; the cause is not found yet).  DS4_ENGRAM_THREADS=N sets another number.
-            nth = 2;
-            if (std::getenv("DS4_ENGRAM_THREADS") == nullptr) std::fprintf(stderr, "ds4: Engram rows are read with 2 threads (DS4_ENGRAM_THREADS=N sets another number)\n");
-#endif
             if (const char* e = std::getenv("DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
             const uint64_t avail = ram_avail();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
@@ -3616,24 +3471,6 @@ struct Model::Impl {
             // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
             // ones (off by default: -8% on a 4K prompt here; DS4_EG_DIRECT=1 turns it on)
             std::vector<char> eg_direct(pk.files.size(), 0);
-#if defined(_WIN32)
-            if (pk.gguf && std::getenv("DS4_EG_DIRECT") != nullptr && std::atoi(std::getenv("DS4_EG_DIRECT")) != 0) {
-                std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
-                for (const auto& kt : pk.t)
-                    if (kt.second.file >= 0 && (size_t) kt.second.file < pk.files.size())
-                        (kt.first.find(".engram.embed.") != std::string::npos ? eg_file : other)[(size_t) kt.second.file] = 1;
-                for (size_t i = 0; i < pk.files.size(); ++i)
-                    if (eg_file[i] && !other[i]) {
-                        if (i < pk.maps.size() && pk.maps[i].first != nullptr) {
-                            os::unmap(pk.maps[i].first, pk.maps[i].second);
-                            pk.maps[i] = {nullptr, 0};
-                        }
-                        eg_direct[i] = 1;
-                        if (o.verbose) std::fprintf(stderr, "ds4: %s unmapped, its Engram rows read unbuffered\n",
-                                                    pk.files[i].c_str());
-                    }
-            }
-#endif
             eg_io.start(paths, nth, eg_direct);
             for (int li = 0; li < pk.eg_layers; ++li) eg_win.emplace_back(new EgBatch());
             if (o.verbose)
@@ -3746,12 +3583,7 @@ struct Model::Impl {
         // the CPU lane: one pool of workers per NUMA node, each expert split in NH column parts (part X on node X); in
         // place, one part (the files' layout) and one pool over every node's cores (the pages lie where the cache put them)
         static const bool smt_cores = [] {   // DS4_CPU_SMT=1 (Windows): the second hardware thread of every core as well
-#if defined(_WIN32)
-            const char* v = std::getenv("DS4_CPU_SMT");
-            return v != nullptr && std::atoi(v) != 0;
-#else
             return false;
-#endif
         }();
         core_threads = node_threads();
         cores.clear();
@@ -3853,9 +3685,6 @@ struct Model::Impl {
                     if (!fl) continue;
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
-#if defined(STRATA_METAL)
-                    cp->direct = std::getenv("DS4_FLOW_DIRECT") == nullptr || std::atoi(std::getenv("DS4_FLOW_DIRECT")) != 0;
-#endif
                     cp->dev = (int) di;
                     cp->io = std::make_unique<IoQueue>(n_readers);
                     cp->stage_item.assign((size_t) cp->S, -1);
@@ -3952,12 +3781,6 @@ struct Model::Impl {
         // On by default for a Windows HIP build on an APU (Strix Halo: measured +7.5% decode, no change in the prompt); DS4_NO_VIEW=1 forces it
         // on anywhere, DS4_NO_VIEW=0 turns it off
         bool no_view = std::getenv("DS4_NO_VIEW") != nullptr && std::atoi(std::getenv("DS4_NO_VIEW")) != 0;
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-        if (std::getenv("DS4_NO_VIEW") == nullptr && !devs.empty()) {
-            cudaDeviceProp vp{};
-            no_view = cudaGetDeviceProperties(&vp, devs[0].id) == cudaSuccess && vp.integrated != 0;
-        }
-#endif
         if (no_view && store && pk.gguf) {
             pk.drop_views();
             store->set_pfds(pk.pfds);
@@ -4010,12 +3833,6 @@ struct Model::Impl {
     std::atomic<bool> flow_used{false};
     std::thread warm_bg;
     void start_warm() {
-#if defined(STRATA_METAL)
-        // Not on Metal: warm_flow() calls cublasSgemm / cublasGemmEx on tiny scratch inputs, and the Metal compatibility layer
-        // (metal/include/metal_compat/cublas_v2.h) has only the dispatches the real flow uses; a warm-up call it cannot place
-        // ("sgemm_tn has no host view") aborts the engine at start.  Metal has no BLAS library start to pay either.
-        return;
-#endif
         if (chunk <= 0 ||(std::getenv("DS4_WARM") && std::atoi(std::getenv("DS4_WARM")) == 0)) return;
         warm_bg = std::thread([this] {
             std::lock_guard<std::mutex> lk(warm_mu);
@@ -4345,7 +4162,6 @@ struct Model::Impl {
     bool gemm_f16_ex(Chunk& c, int n, int rows, int k, float alpha, const uint16_t* w16, int ldw,
                      const uint16_t* x16, int ldx, float beta, float* y, int ldy, std::string& err) {
         if (n <= 0 || rows <= 0 || k <= 0) return true;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (gg::iq::use_fp32_dense_gemm()) {
             cudaStream_t st = nullptr;
             cublasGetStream(c.blas, &st);
@@ -4385,7 +4201,6 @@ struct Model::Impl {
             }
             return true;
         }
-#endif
         const cublasStatus_t st = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, w16, CUDA_R_16F, ldw,
                                                x16, CUDA_R_16F, ldx, &beta, y, CUDA_R_32F, ldy,
                                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -4413,15 +4228,9 @@ struct Model::Impl {
             const int nc = std::min(cols, m.n - c0);
             if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
             else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
-#if defined(STRATA_USE_HIP)
-            if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
-                strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
-                continue;
-#else
             if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
                 gg::iq::gemm_f16_f32_wmma(c.w16, m.k, x16, ldx, y + c0, ldy, rows, nc, m.k, beta, d.st))
                 continue;
-#endif
             const float one = 1.0f;
             if (!gemm_f16_ex(c, nc, rows, m.k, one, c.w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
         }
@@ -4507,12 +4316,6 @@ struct Model::Impl {
     // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale
     bool hc_mix_chunk(Dev& d, Chunk& c, const float* h, const float* fn, int T, float* mixes, std::string& err) {
         const int hcd = g.hc * g.dim, n_mix = (2 + g.hc) * g.hc;
-#if defined(STRATA_METAL)
-        if (!std::getenv("DS4_CHUNK_SGEMM")) {   // the window path's fused kernel: no F32 GEMM, no second pass
-            hc_mix(h, fn, hcd, n_mix, T, g.eps, mixes, d.st);
-            return true;
-        }
-#endif
         const float one = 1.0f, zero = 0.0f;
         if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, fn, hcd, h, hcd, &zero, mixes, 32) !=
             CUBLAS_STATUS_SUCCESS) {
@@ -5013,11 +4816,7 @@ struct Model::Impl {
                     CK(cudaEventSynchronize(c.ring_free[r]));
                 }
                 const Layer& l = L[(size_t) it.il];
-#if defined(STRATA_METAL)
-                uint8_t* dst = (uint8_t*) strata::gpu::host_view(c.ring + r * c.ring_stride);   // (device addresses are the GPU's: the CPU writes through the host view)
-#else
                 uint8_t* dst = c.ring + r * c.ring_stride;
-#endif
                 const x3::ExpertLayout& lay = l.lay;
                 int nj = 0;
                 for (int q = 0; q < 3; ++q) {
@@ -5215,10 +5014,6 @@ struct Model::Impl {
                 sa.bounds = d_bounds + i0;
                 sa.row0 = a;
                 sa.max_rows = max_rows;
-#if defined(STRATA_METAL)
-                sa.hbounds = b + i0;
-                sa.total_rows = nrows;
-#endif
                 sa.n_embd = D;
                 sa.n_ff = FF;
                 sa.limit = g.lim;
@@ -5442,77 +5237,6 @@ struct Model::Impl {
         return true;
     }
 
-#if defined(STRATA_METAL)
-    // The most the VRAM experts may add on a Mac: the engine's anonymous memory (Metal buffers + host memory, all counted) stays
-    // under the cap metal/src/engine/arena_budget.h derived from the freezes of the 128 GB M5 Max (macOS keeps a file-cache floor and
-    // compresses / swaps anonymous memory past it): max(15% of the RAM, 40% of the RAM, the floor + 12 GB) left to macOS, at most
-    // the GPU working set; what the process holds now (task_info phys_footprint) is already inside it.
-    double metal_expert_cap() const {
-        uint64_t phys = 0;
-        size_t len = sizeof phys;
-        sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        double floor_b = 0;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) floor_b = (double) pages * (double) vm_page_size;
-        size_t fr = 0, tot = 0;
-        cudaMemGetInfo(&fr, &tot);
-        const double gb = 1e9, P = (double) phys;
-        double keep = std::max(7.0 * gb, 0.15 * P);
-        if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) keep = std::atof(e) * gb;
-        double share = (P >= 120.0 * gb) ? 0.24 : 0.40;
-        if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) share = std::atof(e);
-        double leave = keep;
-        if (P >= 64.0 * gb) leave = std::max({leave, share * P, floor_b > 0 ? floor_b + 12.0 * gb : 0.0});
-        const double cap = std::min((double) tot, P - leave);
-        task_vm_info_data_t ti;
-        mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-        double foot = 0;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &ti, &cnt) == KERN_SUCCESS) foot = (double) ti.phys_footprint;
-        // Other programs' anonymous memory (a browser, another model's server).  The cap above was measured with a small server beside
-        // the engine (NEIGHBOUR_ALLOWANCE); with more anonymous memory held elsewhere the same share leaves macOS too little and the Mac
-        // pages (a 128 GB M5 Max froze twice with a 60 GB Qwen server running next to this engine).  The rest comes off the experts, so
-        // they stream from the SSD a little more.  STRATA_METAL_NEIGHBOURS=0 turns it off.
-        double neighbours = 0;
-        const char* ne = std::getenv("STRATA_METAL_NEIGHBOURS");
-        if (ne == nullptr || std::atoi(ne) != 0) {
-            vm_statistics64_data_t vs;
-            mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
-            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &vc) == KERN_SUCCESS) {
-                const double anon = ((double) vs.internal_page_count + (double) vs.total_uncompressed_pages_in_compressor) * (double) vm_page_size;
-                constexpr double NEIGHBOUR_ALLOWANCE = 8.0e9;
-                neighbours = std::max(0.0, anon - foot - NEIGHBOUR_ALLOWANCE);
-                if (neighbours > 0.5e9)
-                    std::fprintf(stderr, "ds4: other programs hold %.1f GB of anonymous memory: %.1f GB less for the experts\n", anon / gb, neighbours / gb);
-            }
-        }
-        return std::max(4.0 * gb, cap - foot - 1.0 * gb - neighbours);
-    }
-#endif
-#if defined(STRATA_METAL)
-    // Metal (unified memory): a CPU-lane expert's matrices through no-copy buffers over the model's own pages, so the GPU computes it
-    // like a VRAM one (no CPU lane, no second pass).  false: not mappable / the cap is reached (the CPU lane has it).
-    bool zc_try(Layer& l, int e) {
-        static const bool on = std::getenv("DS4_ZC") != nullptr;   // (measured: no faster than the CPU lane - cold pages come from the SSD either way)
-        if (!on || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.vm.empty()) return false;
-        if (l.vm[(size_t) e][0].raw != nullptr) return true;
-        uint64_t a[3];
-        for (int r = 0; r < 3; ++r) {
-            a[r] = ::strata::dsv41::metal_host::zc_map(mx_mat(l, e, r), mx_part_bytes(l, r));
-            if (a[r] == 0) return false;
-        }
-        for (int r = 0; r < 3; ++r) {
-            x3::Mat& m = l.vm[(size_t) e][(size_t) r];
-            m = x3::Mat{};
-            m.K = gg::expert_type(l.lay, r);
-            m.fmt = m.K == gg::kTypeMXFP4 ? gg::kFmtMXFP4 : gg::kFmtGG;
-            m.raw = (const void*) a[r];
-            m.k = r < 2 ? g.dim : g.ff;
-            m.n = r < 2 ? g.ff : g.dim;
-        }
-        return true;
-    }
-#endif
     void set_vm(Layer& l, int e, int slot) {
         uint8_t* b = sat(l, l, slot, l.blob);
         if (l.lay.fmt == gg::kFmtMXFP4) {
@@ -5675,16 +5399,6 @@ struct Model::Impl {
                 }
                 budget = std::min(budget, std::max(0.0, ((double) fr - (double) ((size_t) o.reserve_mib << 20) - uma_extra)) *
                                               o.vram_experts);
-#if defined(STRATA_METAL)
-                if (o.vram_experts_auto && std::getenv("DS4_NO_AUTO_VX") == nullptr) {
-                    const double cap = metal_expert_cap();
-                    if (cap < budget) {
-                        std::fprintf(stderr, "ds4: expert share: %.1f GB of VRAM experts (the RAM cap leaves %.1f GB; --vram-experts sets it)\n",
-                                     cap / 1e9, cap / 1e9);
-                        budget = cap;
-                    }
-                }
-#endif
                 charged = charged || commit_charged(devs[(size_t) m]);
             }
             if (charged && room < 1e300) {   // (each member's slots charged: the group's share of the room)
@@ -5713,13 +5427,6 @@ struct Model::Impl {
                                     (dv_env != nullptr && std::atoi(dv_env) != 0);
             const bool force_cpu = (dv_env != nullptr && std::atoi(dv_env) == 0);
             bool hip_dspark_cpu_exp = false;
-#if defined(STRATA_USE_HIP)
-            if (devs.size() == 1 && devs[0].total > 0 && devs[0].total <= (33ull << 30)) {
-                cudaDeviceProp dp{};
-                const bool is_uma = (cudaGetDeviceProperties(&dp, devs[0].id) == cudaSuccess && dp.integrated != 0);
-                hip_dspark_cpu_exp = !is_uma;
-            }
-#endif
             const bool dspark_cpu_exp = force_cpu || (!force_vram && (hip_dspark_cpu_exp || tight_prof().dspark_cpu_experts || (want > 0.0 && budget < 0.60 * want)));
             if (dspark_cpu_exp && want_mtp > 0.0) {
                 std::fprintf(stderr, "ds4: DSpark experts (%.2f GB) kept on CPU/RAM so main trunk keeps 100%% of VRAM (%.2f GB; DS4_DSPARK_VRAM=1 forces VRAM)\n",
@@ -5740,29 +5447,6 @@ struct Model::Impl {
                         budget_t -= (double) l.n_vram * ucount(l);
                     }
                 }
-#if defined(STRATA_METAL)
-            bool grp_borrow = false;
-            for (int m : groups[gi].mem)
-                if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->borrow)
-                    grp_borrow = true;
-            // On Apple Silicon UMA (sync_decode, no tail borrowing), packing whole layers into GPU memory first lets
-            // every fully-resident layer execute on the GPU-only path with zero per-layer host routing syncs, while
-            // saturating all CPU cores in parallel on the few remaining CPU layers.
-            if (!grp_borrow && budget_t < want && std::getenv("DS4_METAL_EVEN_SPLIT") == nullptr) {
-                double rem = std::max(0.0, budget_t);
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp) continue;
-                    if (l.cpu_only) {
-                        l.n_vram = 0;
-                        continue;
-                    }
-                    const double u = ucount(l);
-                    const int fit = u > 0.0 ? std::min(l.n_exp, (int) std::floor(rem / u)) : 0;
-                    l.n_vram = fit;
-                    rem = std::max(0.0, rem - (double) fit * u);
-                }
-            } else
-#endif
             {
             const double frac = want > 0 ? std::min(1.0, std::max(0.0, budget_t) / want) : 0.0;
             for (Layer& l : L) {
@@ -6412,10 +6096,6 @@ struct Model::Impl {
     // Windows' one-GPU path pins by need by default (STRATA_DS4_PIN_BY_NEED=0 turns it off): WDDM locks about half
     // the RAM, so pinning every copy fails, and its mapped pointer (one GPU) is what pin by need already takes
     bool pin_by_need() const {
-#if defined(_WIN32) && !defined(STRATA_USE_HIP)
-        const char* v = std::getenv("STRATA_DS4_PIN_BY_NEED");
-        if (ln_one && (v == nullptr || v[0] == '\0')) return true;
-#endif
         return pin_by_need_env;
     }
     const double pin_cap_gb = env_f("STRATA_DS4_PIN_GB", 0.0f);
@@ -6424,11 +6104,7 @@ struct Model::Impl {
     bool zc_host_ptr() const {   // (the pinned pages' host addresses are the devices' too)
         for (const Dev& d : devs) {
             int ok = 0;
-#if defined(STRATA_METAL)
-            (void) d;   // (unified memory: no registered pinned pages to ask about)
-#else
             if (cudaDeviceGetAttribute(&ok, cudaDevAttrCanUseHostPointerForRegisteredMem, d.id) != cudaSuccess) ok = 0;
-#endif
             if (!ok) {
                 cudaGetLastError();
                 return false;
@@ -6463,7 +6139,6 @@ struct Model::Impl {
     void one_gpu_path() {
         bool one = false;
         const char* why = "off (v1.1.27's path: not NVIDIA + one GPU)";
-#if !defined(STRATA_USE_HIP)
         one = devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1;   // (Maya also required no helper GPU, #415: not ported)
         if (one) {
             cudaDeviceProp pr{};
@@ -6483,7 +6158,6 @@ struct Model::Impl {
                       "in the pack; delete it to measure again)";
             }
         }
-#endif
         ln_one = one;
         one_auto = one;
         const int w = env_tri("DS4_STREAM_WIN"), d = env_tri("DS4_LAND");
@@ -6951,10 +6625,6 @@ struct Model::Impl {
             cfg.map_chunk = [dev0](void* h, size_t n) -> void* {
                 cudaSetDevice(dev0);
                 unsigned reg_flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
-#if defined(STRATA_USE_HIP)
-                // (test arm: DS4_ZC_COARSE=1, hipExtHostRegisterCoarseGrained, which ROCm Core SDK 10.1 honors on Windows; the store is read-only to the GPU)
-                if (std::getenv("DS4_ZC_COARSE") && std::atoi(std::getenv("DS4_ZC_COARSE")) != 0) reg_flags |= 0x8u;
-#endif
                 if (cudaHostRegister(h, n, reg_flags) != cudaSuccess) {
                     (void) cudaGetLastError();
                     return nullptr;
@@ -7137,7 +6807,6 @@ struct Model::Impl {
     // Linux cgroup v2 (/sys/fs/cgroup/cpu.max) or v1 (cpu.cfs_quota_us / cpu.cfs_period_us) CPU quota.
     // Returns 0 when unconstrained or non-Linux. Prevents spinning CPU-lane workers from thrashing CFS quotas.
     static int cgroup_cpu_quota() {
-#if defined(__linux__)
         auto rd_file = [](const char* path) -> std::string {
             std::FILE* f = std::fopen(path, "r");
             if (!f) return "";
@@ -7164,7 +6833,6 @@ struct Model::Impl {
                 const int qr = (int) (q / p); return std::max(1, qr >= 8 ? qr - 2 : qr);
             }
         }
-#endif
         return 0;
     }
 
@@ -8231,11 +7899,6 @@ struct Model::Impl {
         CK(cudaSetDevice(d.id));
         CK(cudaMemGetInfo(&d.free0, &d.total));   // (the split sees what the tower left)
         d.free0 = uma_free(d.id, d.free0);
-#if defined(STRATA_GPU_METAL)
-        std::fprintf(stderr, "ds4: vision tower (%d blocks) on Metal: %.0f MiB, up to %d patches, %.1f s [%s]\n", vg.layers,
-                     (double) vt.device_bytes() / (1 << 20), vt.max_patches(), (now_ms() - t0) / 1000.0,
-                     strata::ds4::vismetal::marker());
-#endif
         if (o.verbose || use_cpu || vt.use_fp16() || vt.use_fp32())
             std::fprintf(stderr, "ds4: vision tower (%d blocks) on %s: %.0f MiB%s, up to %d patches, %.1f s\n",
                          vg.layers,
@@ -8428,10 +8091,6 @@ struct Model::Impl {
                 for (size_t i = 0; i < b.reads.size(); ++i) {
                     const EgRead& r = b.reads[i];
                     if (!b.ok[i]) {   // (a failed read: zeros, its gate adds nothing; not kept)
-#if defined(STRATA_METAL)
-                        std::fprintf(stderr, "ds4: WARNING: an Engram row could not be read (file %d, offset %llu, %u bytes): it counts as zeros\n", r.file,
-                                     (unsigned long long) r.off, r.n);
-#endif
                         std::memset(r.dst, 0, eg_rb);
                         std::memset(r.scales, 0, (size_t) hd / 32);
                         continue;
@@ -8583,88 +8242,6 @@ struct Model::Impl {
     }
     // ... the low-bit ones (ds4_iq's types): as above, through ggml-cpu's dots (gg::iq_cpu_*) - each token's input
     // quantized once to the weight type's activation (Q8_K) in its c_xh row's bytes, then (h whole) its h the same
-#if defined(STRATA_METAL)
-    // The CPU lane's cold reads were 78% of its time (a madvise(WILLNEED) of a range that is not in the page cache blocks while the SSD
-    // reads it).  Stale-router lookahead (no training): the GPU applies layer L+a's gate (+ bias, the router's own rule) to layer L's FFN
-    // input (a gemv and a route a layer, queued behind the shared expert) and the host reads the guessed picks with the real ones; the
-    // guessed CPU-lane experts whose pages are not in the page cache are read in on helper threads while this layer computes.  Bytes per
-    // layer capped (DS4_LA_MAX experts, default 4); DS4_LOOKAHEAD layers ahead (default 2; 0 off).
-    static bool la_enabled() { return la_depth() > 0; }
-    static int la_depth() {
-        static const int d = std::getenv("DS4_LOOKAHEAD") ? std::atoi(std::getenv("DS4_LOOKAHEAD")) : 0;   // (off by default until it is measured faster)
-        return std::min(d, 2);
-    }
-    struct LaPool {
-        std::mutex m;
-        std::condition_variable cv;
-        std::deque<std::pair<const void*, size_t>> q;
-        LaPool() {
-            const int nth = std::getenv("DS4_LA_THREADS") ? std::atoi(std::getenv("DS4_LA_THREADS")) : 3;
-            for (int i = 0; i < nth; ++i)
-                std::thread([this] {
-                    for (;;) {
-                        std::pair<const void*, size_t> r;
-                        {
-                            std::unique_lock<std::mutex> lk(m);
-                            cv.wait(lk, [&] { return !q.empty(); });
-                            r = q.front();
-                            q.pop_front();
-                            while (q.size() > 64) q.pop_front();   // (stale reads are worth nothing)
-                        }
-                        const uintptr_t a = (uintptr_t) r.first & ~(uintptr_t) 16383;
-                        const size_t len = r.second + ((uintptr_t) r.first - a);
-                        std::vector<unsigned char> vec((len + 16383) / 16384);
-                        bool cold = true;
-                        if (mincore((void*) a, len, (char*) vec.data()) == 0) {
-                            cold = false;
-                            for (unsigned char c : vec) if (!(c & 1)) { cold = true; break; }
-                        }
-                        if (cold) os::prefetch({r});
-                    }
-                }).detach();
-        }
-        void push(const void* p, size_t n) {
-            { std::lock_guard<std::mutex> lk(m); q.push_back({p, n}); }
-            cv.notify_one();
-        }
-    };
-    std::mutex la_mu;
-    std::vector<std::vector<int>> la_guess;   // per layer: the CPU-lane experts its last lookahead guessed
-    long la_hit = 0, la_all = 0, la_issued = 0;
-    void lookahead_prefetch(Layer& l, cudaEvent_t ev2, int la_n, const std::vector<Ent>& ents) {
-        if (l.nm != 1) return;
-        static LaPool* pool = nullptr;
-        static bool reg = false;
-        if (pool == nullptr) {
-            la_guess.assign(L.size(), {});
-            pool = new LaPool();
-        }
-        if (ds4_dbg("DS4_CPU_LOG") && !reg) {
-            reg = true;
-            static Impl* self = this;
-            std::atexit([] { std::fprintf(stderr, "lookahead: %ld of %ld CPU-lane experts were guessed; %ld matrices queued\n", self->la_hit, self->la_all, self->la_issued); });
-        }
-        for (const Ent& en : ents) {
-            ++la_all;
-            const auto& gs = la_guess[(size_t) l.il];
-            if (std::find(gs.begin(), gs.end(), en.e) != gs.end()) ++la_hit;
-        }
-        if (la_n <= 0) return;
-        cudaEventSynchronize(ev2);
-        static const int cap = std::getenv("DS4_LA_MAX") ? std::atoi(std::getenv("DS4_LA_MAX")) : 4;
-        for (int a = 1; a <= la_n; ++a) {
-            Layer& nx = L[(size_t) (l.il + a)];
-            std::vector<int> cpu;
-            for (int r = 0; r < nx.k_exp; ++r) {
-                const int e = h_idx_a[(a - 1) * kPicks + r];
-                if (e >= 0 && e < nx.n_exp && nx.slot[(size_t) e] < 0 && (int) cpu.size() < cap) cpu.push_back(e);
-            }
-            la_guess[nx.il] = cpu;
-            for (int e : cpu)
-                for (int r = 0; r < 3; ++r) { pool->push(mx_mat(nx, e, r), mx_part_bytes(nx, r)); ++la_issued; }
-        }
-    }
-#endif
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
         const int ne = (int) ents.size();
@@ -8695,32 +8272,8 @@ struct Model::Impl {
                 if (!store && (l.ram.empty() || l.ram[(size_t) en.e] < 0))
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
             static const bool pf_all = std::getenv("DS4_IQ_PF_COLD") == nullptr || std::atoi(std::getenv("DS4_IQ_PF_COLD")) == 0;
-#if defined(__APPLE__)
-            if (pf_all && ds4_dbg("DS4_CPU_LOG")) {
-                static long cold_n = 0, warm_n = 0; static double cold_ms = 0, warm_ms = 0; static bool reg2 = false;
-                if (!reg2) { reg2 = true; std::atexit([] { std::fprintf(stderr, "prefetch: %ld matrices cold (%.1f ms), %ld warm (%.1f ms)\n", cold_n, cold_ms, warm_n, warm_ms); }); }
-                for (const auto& w : want) {
-                    const uintptr_t a = (uintptr_t) w.first & ~(uintptr_t) 16383;
-                    unsigned char vec[64];
-                    const size_t len = std::min<size_t>(w.second, 64 * 16384);
-                    bool cold = false;
-                    if (mincore((void*) a, len, (char*) vec) == 0) for (size_t i = 0; i < (len + 16383) / 16384; ++i) if (!(vec[i] & 1)) cold = true;
-                    const double t0 = now_ms();
-                    os::prefetch({w});
-                    (cold ? cold_ms : warm_ms) += now_ms() - t0;
-                    (cold ? cold_n : warm_n)++;
-                }
-            } else if (pf_all && want.size() > 1 && std::getenv("DS4_SERIAL_PREFETCH") == nullptr) {
-                std::function<void(int)> pf[4];
-                for (int X = 0; X < NH; ++X) pf[X] = [&](int j) { os::prefetch({want[(size_t) j]}); };
-                run_nodes((int) want.size(), pf);
-            } else
-            if (pf_all) os::prefetch(want);
-            else os::prefetch_cold(want);
-#else
             if (pf_all && !want.empty()) os::prefetch(want);
             else if (!want.empty()) os::prefetch_cold(want);
-#endif
         }
         double tp1 = now_ms(); if (cpulog) t_pre += tp1 - tp0;
         uint8_t* aq = (uint8_t*) c_xh.data();
@@ -9308,11 +8861,7 @@ struct Model::Impl {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true)) {
                     char where[32];   // (the same words on CUDA and HIP as before; the Metal engine has one GPU, named so)
-#if defined(STRATA_METAL)
-                    std::snprintf(where, sizeof where, "the GPU");
-#else
                     std::snprintf(where, sizeof where, "CUDA%d", d.id);
-#endif
                     std::fprintf(stderr, "ds4: WARNING: the router met scores that are not numbers (NaN) on %s - the model's "
                                          "activations went non-finite; its picks are stand-ins and the answer is not reliable\n", where);
                 }
@@ -9942,17 +9491,6 @@ struct Model::Impl {
                 // spins for DS4_LANE_SPIN_MS (default 250) after its last answer, i.e. through a whole decode token.)
                 static const long spin_ms = std::getenv("DS4_LANE_SPIN_MS") ? std::atol(std::getenv("DS4_LANE_SPIN_MS")) : 250;
                 if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(spin_ms)) {
-#if defined(_WIN32)
-                    // DS4_LANE_NAP=sleep turns it off: a high-resolution waitable timer (Windows 10 1803+) instead of sleep_for's timer tick
-                    static const bool hires = !(std::getenv("DS4_LANE_NAP") != nullptr && std::string(std::getenv("DS4_LANE_NAP")) == "sleep");
-                    static HANDLE tmr = hires ? CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS) : nullptr;
-                    if (tmr != nullptr) {
-                        LARGE_INTEGER due;
-                        due.QuadPart = -200;   // 20 us in 100 ns units
-                        SetWaitableTimer(tmr, &due, 0, nullptr, nullptr, FALSE);
-                        WaitForSingleObject(tmr, 5);
-                    } else
-#endif
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
                 }
                 continue;
@@ -11506,9 +11044,6 @@ struct Model::Impl {
         confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
         int tok[kWin + 1];
         float cf[kWin];
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
@@ -11697,9 +11232,6 @@ struct Model::Impl {
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
                        hd.st);
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
@@ -11713,9 +11245,6 @@ struct Model::Impl {
 
     // the token sample_tokens left in d.tok; -1 on a CUDA error, printed here (the callers reject a -1; Project Maya #619)
     int tok_back(Dev& d) {
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
         int t = -1;
         // (DS4_TEST_SAMPLE_FAIL=N: the Nth sample of the run fails as a CUDA error would - the test of #619's handling)
         static const long fail_at = std::getenv("DS4_TEST_SAMPLE_FAIL") ? std::atol(std::getenv("DS4_TEST_SAMPLE_FAIL")) : 0;
@@ -11816,9 +11345,6 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
             strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -11852,9 +11378,6 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
             strata::dsv41k::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -11961,14 +11484,8 @@ struct Model::Impl {
         }
         prof_mark(d, 4);
         // attention
-#if defined(STRATA_METAL)
-        // the mix and the split in one dispatch (hc_mix + hc_split were two, back to back on the same token)
-        hc_mix_split(c.h, l.hca_fn, g.hc * g.dim, (2 + g.hc) * g.hc, T, g.eps, c.mix, l.hca_scale, l.hca_base, H,
-                     g.sinkhorn, g.hc_eps, c.a_pre, c.a_post, c.a_comb, s);
-#else
         if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
-#endif
         dump_sub(d, "mix0", l.il, p0, T, c.mix, (size_t) T * 32 * 4);
         hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s);
         dump_sub(d, "a_mix", l.il, p0, T, c.mix, (size_t) T * 32 * 4);
@@ -12199,14 +11716,8 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
         prof_mark(d, 1);
         // the MoE
-#if defined(STRATA_METAL)
-        // the FFN half of the same fusion: mix and split in one dispatch
-        hc_mix_split(c.h, l.hcf_fn, g.hc * g.dim, (2 + g.hc) * g.hc, T, g.eps, c.mix, l.hcf_scale, l.hcf_base, H,
-                     g.sinkhorn, g.hc_eps, c.f_pre, c.f_post, c.f_comb, s);
-#else
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
-#endif
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
@@ -13863,11 +13374,7 @@ struct Model::Impl {
         // <= kWin = 8) walks the head once instead of twice - measured on the drafter's fixed T=5: 4.55 -> 2.83 ms, its
         // round 14.49 -> 13.46; the verify window's head 3.48 -> 2.68 ms, the same logits.  DS4_HEAD_PER overrides.)
         const int per = d.head.fmt != 0 ? (std::getenv("DS4_HEAD_PER") ? std::atoi(std::getenv("DS4_HEAD_PER")) :
-#if defined(STRATA_METAL)
-                                                                                   4   // (8 columns a pass on Metal moved the KL by +0.002: the mvn8 kernel sums in another order)
-#else
                                                                                    strata::ds4::head_per_default(defaults_026())
-#endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
         for (int c = 0; c < rows; c += per)
@@ -13931,13 +13438,6 @@ struct Model::Impl {
     }
 
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
-#if defined(STRATA_METAL)
-        struct BusyAll {   // DS4_BUSY_ALL: the GPU is held busy for the whole step (the host gaps between its bursts too)
-            bool on;
-            BusyAll() : on(std::getenv("DS4_BUSY_ALL") != nullptr) { if (on) ds4_busy_begin(); }
-            ~BusyAll() { if (on) ds4_busy_end(); }
-        } busy_all;
-#endif
         if (T < 1 || T > kWin) {
             err = "a window of " + std::to_string(T) + " tokens";
             return false;
@@ -14608,13 +14108,8 @@ struct Model::Impl {
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
-#if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
-                     g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
-#else
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
                      d.a_pre, d.a_post, d.a_comb, s);
-#endif
         dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
@@ -14681,13 +14176,8 @@ struct Model::Impl {
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
         // the MoE
-#if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
-                     g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
                      d.f_pre, d.f_post, d.f_comb, s);
-#endif
         hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
@@ -14829,75 +14319,6 @@ struct Model::Impl {
             err = "a tensor-parallel layer on the host-routed path";
             return false;
         }
-#if defined(STRATA_METAL)
-        // GPU-only zero-host-sync fast path for fully GPU-resident Metal layers (base + DSpark MTP): avoids per-layer
-        // cudaEventSynchronize(d.ev) and command-buffer splits by routing and combining entirely on the GPU.
-        static const bool metal_gpu_only = std::getenv("DS4_METAL_NO_GPU_ONLY") == nullptr;
-        if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
-            dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            if (T == 1) {
-                x3::MoeArgs ma;
-                ma.plan_ptr = d.plan_ptr;
-                ma.plan_w = d.rw;
-                ma.cpu_part = nullptr;
-                ma.cpu_flag = nullptr;
-                ma.lay = l.lay;
-                ma.k = l.k_exp;
-                ma.n_embd = D;
-                ma.n_ff = FF;
-                ma.limit = g.lim;
-                gg::moe_gate_up(ma, d.x, d.xg, s);
-                gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-            } else {
-                if (!::strata::dsv41::metal_host::moe_win_group_cpu(d.plan_ptr, d.grp_ptr, d.grp_start, d.grp_ent,
-                                                                    d.n_groups, T, l.k_exp)) {
-                    err = "metal moe_win_group failed";
-                    return false;
-                }
-                x3::WinArgs wa;
-                wa.grp_ptr = d.grp_ptr;
-                wa.grp_start = d.grp_start;
-                wa.grp_ent = d.grp_ent;
-                wa.n_groups = d.n_groups;
-                wa.plan_ptr = d.plan_ptr;
-                wa.plan_w = d.rw;
-                wa.cpu_part = nullptr;
-                wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = nullptr;
-                wa.wait_ptr = nullptr;
-                wa.wait_val = 0u;
-                wa.x = d.x;
-                wa.x_stride = (size_t) D;
-                wa.h = d.xg;
-                wa.part = d.ed;
-                wa.sh_out = d.sh_out;
-                wa.out = d.moe_out;
-                wa.out_stride = (size_t) D;
-                wa.lay = l.lay;
-                wa.T = T;
-                wa.k = l.k_exp;
-                wa.n_embd = D;
-                wa.n_ff = FF;
-                wa.limit = g.lim;
-                if (!gg::win_experts(wa, s)) {
-                    err = "gguf win_experts failed";
-                    return false;
-                }
-            }
-            st.experts += (int64_t) T * l.k_exp;
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
-            std::swap(d.h, d.h2);
-            if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
-            return true;
-        }
-#endif
         // (glog rows are 1024 apart: route reads them so)
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
@@ -14913,23 +14334,6 @@ struct Model::Impl {
         CK(cudaEventRecord(d.ev, s));
         // the shared expert while the host looks at the picks
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
-#if defined(STRATA_METAL)
-        int la_n = 0;   // the next layers' guessed picks (their gate on this FFN input), on the GPU: a gemv and a route a layer
-        if (T == 1 && la_enabled()) {
-            for (int a = 1; a <= la_depth(); ++a) {
-                const int il = l.il + a;
-                if (il >= g.nl) break;
-                const Layer& nx = L[(size_t) il];
-                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || nx.gate_w == nullptr) break;
-                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
-                route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
-                      d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
-                CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));
-                la_n = a;
-            }
-            if (la_n > 0) CK(cudaEventRecord(d.ev2, s));
-        }
-#endif
         if (ds4_dbg("DS4_DBG_MOE")) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
             std::fprintf(stderr, "DBG s1 fmt=%d K=%d k=%d n=%d ld=%d raw=%p\n", l.s1.fmt, l.s1.K, l.s1.k, l.s1.n, l.s1.ld, (void*) l.s1.raw); }
         swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
@@ -14978,11 +14382,7 @@ struct Model::Impl {
         for (int e = 0; e < l.n_exp; ++e) {
             const auto& pe = per[(size_t) e];
             if (pe.empty()) continue;
-#if defined(STRATA_METAL)
-            const bool on_gpu = l.slot[(size_t) e] >= 0 || (T == 1 && zc_try(l, e));
-#else
             const bool on_gpu = l.slot[(size_t) e] >= 0;
-#endif
             if (on_gpu) {
                 vex[nvex] = e;
                 vrow0[nvex] = nrows;
@@ -15014,9 +14414,6 @@ struct Model::Impl {
         }
         st.experts += (int64_t) T * l.k_exp;
         st.cpu_experts += nslots;
-#if defined(STRATA_METAL)
-        if (T == 1) lookahead_prefetch(l, d.ev2, la_n, ents);
-#endif
         if (nrows > 0) {
             gather_rows(d.x, ga, nrows, D, d.xe, s);
             dump_sub(d, "xe", l.il, p0, nrows, d.xe, (size_t) nrows * D * 4);
@@ -15044,16 +14441,9 @@ struct Model::Impl {
         const double ph3 = phases ? now_ms() : 0.0;
         if (!ents.empty()) {
             const double tc = now_ms();
-#if defined(STRATA_METAL)
-            ds4_metal_kick();   // (the VRAM experts run on the GPU while the CPU lane works)
-            ds4_busy_begin();   // (and the GPU is kept out of its idle clocks until the lane is done)
-#endif
             static const bool skip_cpu = ds4_dbg("DS4_SKIP_CPU");   // (timing only: the CPU lane's experts left out)
             if (!skip_cpu) cpu_experts(l, h_x, ents);
             else if (ds4_dbg("DS4_FAKE_CPU_US")) std::this_thread::sleep_for(std::chrono::microseconds(std::atoi(std::getenv("DS4_FAKE_CPU_US"))));   // (timing only)
-#if defined(STRATA_METAL)
-            ds4_busy_end();
-#endif
             std::fill(h_part, h_part + (size_t) T * D, 0.0f);
             for (int sl = 0; sl < nslots; ++sl) {
                 float* o = h_part + (size_t) cpu_rows[(size_t) sl].first * D;
@@ -15295,9 +14685,6 @@ struct Model::Impl {
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
             strata::dsv41k::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-#if defined(STRATA_METAL)
-            ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -15324,9 +14711,6 @@ struct Model::Impl {
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
                 strata::dsv41k::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-#if defined(STRATA_METAL)
-                ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
                 CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -15418,9 +14802,6 @@ struct Model::Impl {
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist);
         strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
         int t = -1;
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
         cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
         return t;
@@ -15434,9 +14815,6 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         out.resize((size_t) std::max(1, n_logits) * g.vocab);
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
         // (on d.st: the legacy stream is not ordered after the non-blocking d.st's head; Project Maya #619)
         return cudaMemcpyAsync(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
                cudaStreamSynchronize(d.st) == cudaSuccess;

@@ -1,7 +1,4 @@
 #include "pgemm/prompt_gemm.hpp"
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
 #include <set>
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
@@ -75,19 +72,13 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include <unordered_set>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-#include <hip/hip_runtime.h>
-#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#endif
 
-#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 
 
@@ -244,7 +235,6 @@ public:
     // boundary page. Preserve original quantized bytes and the GPU's three-plane layout.
     bool pin_expert_ranges(const std::vector<std::pair<uint64_t, std::size_t>>& tensors) {
         expert_pin_attempted_ = true;
-#ifndef _WIN32
         const long page = ::sysconf(_SC_PAGESIZE);
         if (page <= 0 || tensors.empty()) return false;
         const uintptr_t mask = static_cast<uintptr_t>(page - 1);
@@ -300,10 +290,6 @@ public:
         std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP registered ranges=%zu bytes=%zu ms=%.3f readonly=1\n",
             registered_expert_ranges_.size(), bytes, ms);
         return true;
-#else
-        (void) tensors;
-        return false;
-#endif
     }
     bool expert_pin_attempted() const { return expert_pin_attempted_; }
     bool expert_pin_ready() const { return !registered_expert_ranges_.empty(); }
@@ -2961,9 +2947,7 @@ W take(Gguf& gg, DenseResidency::Slot* r, std::size_t* bytes, const std::string&
 /// Touch mapped pages sequentially to warm the file cache without allocating a second copy.
 std::size_t warm_range(const void* p, std::size_t bytes) {
     if (p == nullptr || bytes == 0) return 0;
-#ifndef _WIN32
     (void) ::madvise(const_cast<void*>(p), bytes, MADV_WILLNEED);
-#endif
     const volatile uint8_t* q = static_cast<const volatile uint8_t*>(p);
     std::size_t page = 4096;
     uint8_t sink = 0;

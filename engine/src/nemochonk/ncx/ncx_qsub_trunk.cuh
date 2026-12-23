@@ -16,24 +16,9 @@
 
 namespace qsub {
 
-#if defined(STRATA_USE_HIP)
-__device__ __forceinline__ uint2 ldcs_u2(const uint2* p) {
-#if defined(__GFX12__)
-    typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
-    const u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
-    return make_uint2(v.x, v.y);
-#else
-    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
-    return make_uint2(__builtin_nontemporal_load(q + 0), __builtin_nontemporal_load(q + 1));
-#endif
-}
-__device__ __forceinline__ uint32_t ldcs_u32(const uint32_t* p) { return __builtin_nontemporal_load(p); }
-__device__ __forceinline__ uint16_t ldcs_u16(const uint16_t* p) { return __builtin_nontemporal_load(p); }
-#else
 __device__ __forceinline__ uint2 ldcs_u2(const uint2* p) { return __ldcs(p); }
 __device__ __forceinline__ uint32_t ldcs_u32(const uint32_t* p) { return __ldcs(p); }
 __device__ __forceinline__ uint16_t ldcs_u16(const uint16_t* p) { return __ldcs(p); }
-#endif
 
 // Half-step effective scale for S4_K / S3_K: 0.5 * D * (u[g] / 255), pairing with signed (2q - 15) / (2q - 7)
 __device__ __forceinline__ float sk_half_eff(uint16_t d_bits, uint32_t u4, int g) {
@@ -97,9 +82,7 @@ __global__ void k_relayout_s3(const uint8_t* __restrict__ raw, uint8_t* __restri
 // ------------------------------------------------------------------------------------------------
 template <typename OutT> __device__ __forceinline__ OutT qsub_cvt_deq(float v);
 template <> __device__ __forceinline__ __nv_bfloat16 qsub_cvt_deq<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-#if !defined(STRATA_USE_HIP)
 template <> __device__ __forceinline__ __half qsub_cvt_deq<__half>(float v) { return __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)); }
-#endif
 
 template <int CODE, typename OutT = __nv_bfloat16>
 __global__ void k_dequant_qsub(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
@@ -365,7 +348,6 @@ static void launch_dg_code(const uint8_t* raw, const uint8_t* hi, const uint16_t
 // XOR-swizzled int8 PP_TILE shared memory (4x less unpack work, zero bank conflicts, ldmatrix x4).
 // For MXFP4: 32-col scale granularity, in-register PRMT unpack per ks step.
 // ------------------------------------------------------------------------------------------------
-#if !defined(STRATA_USE_HIP)
 template <int CODE, bool X16, int PP_STAGES, typename OutT>
 __global__ void __launch_bounds__(pptrunk::PP_THREADS, 1)
     k_pp_gemm_qsub(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs,
@@ -710,7 +692,6 @@ static void pp_qsub_dispatch(int code, const uint8_t* raw, const uint8_t* hi, co
         else if (code == DC_MX) pp_qsub_launch_code<DC_MX, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
     }
 }
-#endif
 
 }  // namespace qsub
 
@@ -729,27 +710,17 @@ void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const 
     else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
 }
-#if !defined(STRATA_USE_HIP)
 void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            int N, int K, bool fwht, __half* out, cudaStream_t st) {
     if (code == DC_S4) qsub::k_dequant_qsub<DC_S4, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
 }
-#endif
 void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                               const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
-#if !defined(STRATA_USE_HIP)
     qsub::pp_qsub_dispatch<__nv_bfloat16>(code, raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
-#else
-    (void)code; (void)raw; (void)hi; (void)sd; (void)su; (void)x; (void)M; (void)N; (void)K; (void)fwht; (void)act; (void)cs; (void)y; (void)st;
-#endif
 }
 void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                              const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
-#if !defined(STRATA_USE_HIP)
     qsub::pp_qsub_dispatch<float>(code, raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-#else
-    (void)code; (void)raw; (void)hi; (void)sd; (void)su; (void)x; (void)M; (void)N; (void)K; (void)fwht; (void)y; (void)st;
-#endif
 }

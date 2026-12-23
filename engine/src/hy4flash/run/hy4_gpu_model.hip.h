@@ -19,12 +19,6 @@
 #include "hy4_uma_pool.h"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/platform/cgroup_mem.hpp"
-#if !HY4_CUDA
-#include "strata/hip_uma_guard.hpp"
-#endif
-#if defined(__aarch64__) && defined(__linux__)
-#include <sys/auxv.h>
-#endif
 
 #define HCK(x)                                                                                                        \
     do {                                                                                                              \
@@ -384,45 +378,18 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
 
 // Modern x86-64 CPUs (AVX2 / AVX-512) and ARM64 dotprod CPUs run fast CPU experts + AdaptiveExpertCache + bounce-ring prefill streaming.
 inline bool host_cpu_fast() {
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(__GNUC__)
     return __builtin_cpu_supports("avx2");
-#else
-    return true;
-#endif
-#elif defined(__aarch64__)
-#if defined(__linux__)
-    return (getauxval(AT_HWCAP) & (1ul << 20)) != 0;  // HWCAP_ASIMDDP
-#else
-    return true;
-#endif
-#else
-    return false;
-#endif
 }
 
 // Memory plan for a context of max_ctx tokens and prefill chunks of `chunk` tokens (chunk <= 0: pick one) on a card with `total` bytes: returns the chunk and, unless the
 // user set them, exports HY4_KV_HOST (1: sparse-layer KV cache, IndexPool state and the absorbed kv_b copies live in pinned host memory read by the GPU, so a 128K context
 // fits 8 GB cards) and HY4_RESERVE_GB (VRAM kept free for the runner when the hot experts are placed).
 inline void hy4_setenv(const char* k, const char* v, int) {
-#ifdef _WIN32
-    _putenv_s(k, v);
-#else
     setenv(k, v, 1);
-#endif
 }
 
 inline double wddm_vram_floor_gb(size_t total_bytes) {
     const double tot_gib = (double)total_bytes / 1073741824.0;
-#ifdef _WIN32
-    // Hard Windows WDDM free-VRAM floor so desktop compositor, cuBLAS, CUDA Graph, and KV growth never page or OOM (#6528, #6693):
-    // >= 30 GiB cards keep >= 2.00 GiB free; 20-30 GiB keep >= 1.50 GiB; 12-16 GiB keep >= 1.00 GiB; 6-8 GiB keep >= 600 MiB; 4 GiB keep >= 450 MiB.
-    if (tot_gib >= 30.0) return 2.15;   // 2.00 GiB
-    if (tot_gib >= 20.0) return 1.61;   // 1.50 GiB
-    if (tot_gib >= 11.0) return 1.074;  // 1.00 GiB
-    if (tot_gib >= 5.5)  return 0.644;  // 600 MiB
-    return 0.483;                       // 450 MiB
-#else
     // Reserve safe VRAM headroom for cuBLAS workspaces, CUDA Graph capture, and KV growth (#6693):
     // >= 30 GiB cards (e.g. 48 GB RTX 4090) keep >= 2.00 GiB free; 20-30 GiB keep >= 1.00 GiB; 12-16 GiB keep >= 0.65 GB.
     if (tot_gib >= 30.0) return 2.15;   // 2.00 GiB
@@ -430,7 +397,6 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
     if (tot_gib >= 11.0) return 0.65;
     if (tot_gib >= 5.5)  return 0.35;
     return 0.25;
-#endif
 }
 
 inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
@@ -574,7 +540,6 @@ inline double host_mem_gb();
 // RAM this process may use: min(MemTotal, the tightest cgroup v1/v2 available ceiling crediting reclaimable file cache), in GiB
 inline double ram_limit_gb(bool* out_cgroup_limited = nullptr) {
     const double host_gb = host_mem_gb();
-#ifndef _WIN32
     const uint64_t host_bytes = strata::platform::cgroup_mem::gib_to_bytes(host_gb);
     const auto cg = strata::platform::cgroup_mem::probe_cgroup_room(host_bytes);
     if (out_cgroup_limited) *out_cgroup_limited = cg.limited;
@@ -584,19 +549,10 @@ inline double ram_limit_gb(bool* out_cgroup_limited = nullptr) {
     if (cg.limit_bytes != strata::platform::cgroup_mem::kUnlimited) {
         return std::min(host_gb, static_cast<double>(cg.limit_bytes) / 1073741824.0);
     }
-#else
-    if (out_cgroup_limited) *out_cgroup_limited = false;
-#endif
     return host_gb;
 }
 
 inline double host_mem_gb() {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) return (double)ms.ullTotalPhys / 1073741824.0;
-    return 64.0;
-#else
     FILE* f = fopen("/proc/meminfo", "r");
     double kb = 64.0 * 1048576.0;
     if (f) {
@@ -606,17 +562,10 @@ inline double host_mem_gb() {
         fclose(f);
     }
     return kb / 1048576.0;
-#endif
 }
 
 // Available host RAM right now (MemAvailable / ullAvailPhys, capped by cgroup free headroom), in GiB
 inline double ram_avail_gb() {
-#ifdef _WIN32
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) return (double)ms.ullAvailPhys / 1073741824.0;
-    return 0.0;
-#else
     double avail_kb = 0.0, free_kb = 0.0, buf_kb = 0.0, cache_kb = 0.0;
     if (FILE* f = fopen("/proc/meminfo", "r")) {
         char ln[256];
@@ -673,7 +622,6 @@ inline double ram_avail_gb() {
         fclose(fm);
     }
     return gb;
-#endif
 }
 
 #if HY4_CUDA || HY4_HIP_PEERS
@@ -798,9 +746,6 @@ inline uint64_t uma_dedicated_bytes(int dev) {
     (void)hipSetDevice(dev);
     const bool have = hipMemGetInfo(&fr, &tot) == hipSuccess;
     if (!have) (void)hipGetLastError();
-#ifdef _WIN32
-    return have ? (uint64_t)tot : 0;
-#else
     char bus[64] = {0};
     if (hipDeviceGetPCIBusId(bus, (int)sizeof bus, dev) == hipSuccess && bus[0]) {
         std::string path = std::string("/sys/bus/pci/devices/") + bus + "/mem_info_vram_total";
@@ -814,7 +759,6 @@ inline uint64_t uma_dedicated_bytes(int dev) {
     }
     (void)hipGetLastError();
     return have ? std::min<uint64_t>((uint64_t)tot, 4ull << 30) : 0;
-#endif
 }
 
 // Expert tiering for cards that cannot hold Section 4: the hottest ranks (rank-major over the 41 layers, Section 4 is stored hot to cold) go to a device arena,
@@ -845,17 +789,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             const double def_eng_mib = (lim_gb <= 20.0) ? 128.0 : (lim_gb <= 40.0 ? 256.0 : (lim_gb <= 72.0 ? 512.0 : 850.0));
             const double engram_gb = getenv("HY4_ENGRAM_CACHE_MIB") ? std::max(0.0, atof(getenv("HY4_ENGRAM_CACHE_MIB")) / 1024.0) : (def_eng_mib / 1024.0);
             const double vis_extra = g.has_vision ? 1.25 : 0.0;  // Vision shard (0.93 GB) + decode scratch
-#ifdef _WIN32
-            const double os_tot_res = std::max(4.5, 0.10 * lim_gb);
-            const double os_avail_res = std::max(3.0, 0.06 * lim_gb);
-            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
-            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
-#else
             const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
             const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
             const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
             const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
-#endif
             ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
         }
         if (g.ram_experts_gb_cap >= 0.0) {
@@ -1545,11 +1482,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
             bool cpu_mode = false;
             {
                 double host_gb = (g.sec4_bytes - std::max(0.0, std::min(budget, (double)g.sec4_bytes))) / 1e9, mem_gb = host_mem_gb();
-#ifdef _WIN32
-                const bool default_cpu = (host_gb > 0.25 * mem_gb || host_gb > 12.0 || host_cpu_fast());
-#else
                 const bool default_cpu = (host_gb > 0.45 * mem_gb || host_cpu_fast());
-#endif
                 cpu_mode = getenv("HY4_CPU_EXPERTS") ? atoi(getenv("HY4_CPU_EXPERTS")) != 0 : default_cpu;
             }
             if (!load_experts_tiered(g, path, budget < 0 ? 0 : (size_t)budget, cpu_mode, err)) {

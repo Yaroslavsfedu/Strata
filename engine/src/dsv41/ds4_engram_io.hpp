@@ -163,15 +163,8 @@ public:
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
-#if defined(_WIN32)
-        // Each Windows worker runs a parallel IOCP overlapped batch (up to 128 in-flight NVMe ops), so keep chunks
-        // large enough to build deep NVMe queue depth without waking extra threads unnecessarily.
-        const int max_workers = std::max(1, std::min<int>((int) th_.size(), 4));
-        const int step = (n <= 128) ? n : std::max(64, std::min(256, (n + max_workers - 1) / max_workers));
-#else
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
-#endif
         int jobs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -192,12 +185,8 @@ private:
     void loop() {
         std::vector<os::fd_t> fds(paths_.size(), os::kBadFd);   // this thread's own handles, opened on first use
         std::vector<os::fd_t> ufds(paths_.size(), os::kBadFd);  // (and its unbuffered ones)
-#if defined(_WIN32)
-        WinBatchScratch scratch;
-#else
         std::vector<uint8_t> buf, abuf(3 * os::kDirectAlign);
         uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
-#endif
         for (;;) {
             Job job;
             {
@@ -208,11 +197,7 @@ private:
                 q_.pop_front();
             }
             EgBatch& b = *job.b;
-#if defined(_WIN32)
-            read_batch_win(fds, ufds, scratch, b, job.i0, job.i1);
-#else
             for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
-#endif
             const int64_t t = now_ns();
             for (int64_t prev = b.t1.load(); t > prev && !b.t1.compare_exchange_weak(prev, t);) {
             }
@@ -221,174 +206,9 @@ private:
                 done_cv_.notify_all();
             }
         }
-#if defined(_WIN32)
-        scratch.io.reset_handles();
-#endif
         for (os::fd_t f : fds) os::close_fd(f);
         for (os::fd_t f : ufds) os::close_fd(f);
     }
-#if defined(_WIN32)
-    struct WinBatchScratch {
-        os::OverlappedBatchIO io;
-        std::vector<os::BatchReadReq> reqs;
-        std::vector<os::BatchReadReq> retry_reqs;
-        struct ReqMeta {
-            int read_idx = 0;
-            int file = -1;
-        };
-        std::vector<ReqMeta> meta;
-        struct MxSpan {
-            int read_idx = 0;
-            size_t off = 0;
-            uint32_t n = 0;
-        };
-        std::vector<MxSpan> mx_spans;
-        std::vector<uint8_t> mx_buf;
-        std::vector<uint8_t> check_ref;
-    };
-
-    void read_batch_win(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, WinBatchScratch& sc,
-                        EgBatch& b, int i0, int i1) {
-        auto get_fd = [&](int file) -> os::fd_t {
-            if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
-            if (fds[(size_t) file] == os::kBadFd) fds[(size_t) file] = os::open_overlapped_random(paths_[(size_t) file]);
-            return fds[(size_t) file];
-        };
-        auto get_ufd = [&](int file) -> os::fd_t {
-            if (file < 0 || file >= (int) ufds.size()) return os::kBadFd;
-            if (ufds[(size_t) file] == os::kBadFd) ufds[(size_t) file] = os::open_unbuffered(paths_[(size_t) file]);
-            return ufds[(size_t) file];
-        };
-        auto can_direct = [&](int file, uint64_t off, uint32_t len) -> bool {
-            return file >= 0 && (size_t) file < direct_.size() && direct_[(size_t) file] &&
-                   len > 0 && os::direct_span(off, len) <= os::OverlappedBatchIO::kSlabBytes;
-        };
-
-        sc.reqs.clear();
-        sc.retry_reqs.clear();
-        sc.meta.clear();
-        sc.mx_spans.clear();
-
-        size_t mx_total = 0;
-        for (int i = i0; i < i1; ++i) {
-            const EgRead& r = b.reads[(size_t) i];
-            if (r.mx8) mx_total += r.n;
-        }
-        if (sc.mx_buf.size() < mx_total) sc.mx_buf.resize(mx_total);
-
-        size_t mx_off = 0;
-        for (int i = i0; i < i1; ++i) {
-            const EgRead& r = b.reads[(size_t) i];
-            b.ok[(size_t) i] = 0;
-
-            bool use_u1 = can_direct(r.file, r.off, r.n);
-            os::fd_t h1 = use_u1 ? get_ufd(r.file) : os::kBadFd;
-            if (h1 == os::kBadFd) {
-                use_u1 = false;
-                h1 = get_fd(r.file);
-            }
-            if (h1 == os::kBadFd) continue;
-
-            const bool dual = (!r.mx8 && r.n2 > 0);
-            bool use_u2 = false;
-            os::fd_t h2 = os::kBadFd;
-            if (dual) {
-                use_u2 = can_direct(r.file2, r.off2, r.n2);
-                h2 = use_u2 ? get_ufd(r.file2) : os::kBadFd;
-                if (h2 == os::kBadFd) {
-                    use_u2 = false;
-                    h2 = get_fd(r.file2);
-                }
-                if (h2 == os::kBadFd) continue;
-            }
-
-            b.ok[(size_t) i] = 1;
-            uint8_t* dst1 = r.dst;
-            if (r.mx8) {
-                dst1 = sc.mx_buf.data() + mx_off;
-                sc.mx_spans.push_back({i, mx_off, r.n});
-                mx_off += r.n;
-            }
-
-            os::BatchReadReq q1;
-            q1.fd = h1;
-            q1.off = r.off;
-            q1.len = r.n;
-            q1.dst = dst1;
-            q1.unbuffered = use_u1;
-            q1.tag = (uint32_t) sc.reqs.size();
-            sc.reqs.push_back(q1);
-            sc.meta.push_back({i, r.file});
-
-            if (dual) {
-                os::BatchReadReq q2;
-                q2.fd = h2;
-                q2.off = r.off2;
-                q2.len = r.n2;
-                q2.dst = r.scales;
-                q2.unbuffered = use_u2;
-                q2.tag = (uint32_t) sc.reqs.size();
-                sc.reqs.push_back(q2);
-                sc.meta.push_back({i, r.file2});
-            }
-        }
-
-        if (sc.reqs.empty()) return;
-
-        os::pread_batch_overlapped(sc.io, sc.reqs.data(), sc.reqs.size());
-
-        // Seamless buffered fallback for any unbuffered read that failed.
-        for (size_t ri = 0; ri < sc.reqs.size(); ++ri) {
-            const os::BatchReadReq& q = sc.reqs[ri];
-            if (q.unbuffered && !q.ok) {
-                const os::fd_t fb = get_fd(sc.meta[ri].file);
-                if (fb == os::kBadFd) continue;
-                os::BatchReadReq rq = q;
-                rq.fd = fb;
-                rq.unbuffered = false;
-                rq.tag = (uint32_t) ri;
-                rq.ok = 0;
-                sc.retry_reqs.push_back(rq);
-            }
-        }
-        if (!sc.retry_reqs.empty()) {
-            os::pread_batch_overlapped(sc.io, sc.retry_reqs.data(), sc.retry_reqs.size());
-            for (const os::BatchReadReq& rq : sc.retry_reqs) {
-                if (rq.ok) {
-                    sc.reqs[rq.tag].ok = 1;
-                    sc.reqs[rq.tag].unbuffered = false;
-                }
-            }
-        }
-
-        static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;
-        if (check) {
-            for (size_t ri = 0; ri < sc.reqs.size(); ++ri) {
-                const os::BatchReadReq& q = sc.reqs[ri];
-                if (!q.unbuffered || !q.ok) continue;
-                if (sc.check_ref.size() < q.len) sc.check_ref.resize(q.len);
-                const os::fd_t f2 = get_fd(sc.meta[ri].file);
-                const bool ok = f2 != os::kBadFd && os::pread_full(f2, sc.check_ref.data(), q.len, q.off);
-                if (!ok || std::memcmp(sc.check_ref.data(), q.dst, q.len) != 0) ++check_bad_;
-                ++check_n_;
-            }
-        }
-
-        for (size_t ri = 0; ri < sc.reqs.size(); ++ri) {
-            if (!sc.reqs[ri].ok) b.ok[(size_t) sc.meta[ri].read_idx] = 0;
-        }
-
-        for (const WinBatchScratch::MxSpan& sp : sc.mx_spans) {
-            if (!b.ok[(size_t) sp.read_idx]) continue;
-            const EgRead& r = b.reads[(size_t) sp.read_idx];
-            const uint8_t* src = sc.mx_buf.data() + sp.off;
-            for (uint32_t k = 0; k < sp.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-                r.scales[k] = src[(size_t) k * 33];
-                std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
-            }
-        }
-    }
-#else
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
         if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
@@ -438,7 +258,6 @@ private:
         }
         return true;
     }
-#endif
 
     std::vector<std::string> paths_;
     std::vector<char> direct_;

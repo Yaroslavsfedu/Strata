@@ -16,11 +16,7 @@ namespace strata::q4lite::specmoeoff {
 
 namespace {
 
-#if defined(STRATA_USE_HIP)
-__device__ __forceinline__ float spec_ldcg(const float* p) { return *reinterpret_cast<const volatile float*>(p); }
-#else
 __device__ __forceinline__ float spec_ldcg(const float* p) { return __ldcg(p); }
-#endif
 
 __device__ __forceinline__ float spec_warp_sum(float v) {
 #pragma unroll

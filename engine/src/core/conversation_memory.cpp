@@ -13,23 +13,7 @@
 #include <system_error>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-#include "strata/platform/commit.hpp"
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/sysctl.h>
-#endif
-#if defined(__linux__)
 #include <unistd.h>   // sysconf(_SC_PAGESIZE): cma_total_bytes
-#endif
 
 namespace strata::core {
 
@@ -396,12 +380,8 @@ uint64_t cma_total_bytes(const std::string& zoneinfo_path, const std::string& me
     // read on every system, like the ZFS figure: only Linux has the files (none: 0)
     uint64_t bytes = 0;
     if (std::ifstream zi(zoneinfo_path); zi) {
-#if defined(__linux__)
         const long page = sysconf(_SC_PAGESIZE);
         const uint64_t page_bytes = page > 0 ? (uint64_t) page : 4096;
-#else
-        const uint64_t page_bytes = 4096;
-#endif
         const uint64_t pages = cma_pages_from_zoneinfo(zi);
         bytes = pages > std::numeric_limits<uint64_t>::max() / page_bytes ? 0 : pages * page_bytes;
     }
@@ -447,35 +427,7 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof status;
-    // #1607: the commit limit (RAM + page file) refuses an allocation while physical RAM is still free
-    if (!GlobalMemoryStatusEx(&status)) return {};
-    // #5742: the commit with the room the page files may still grow by (a page file set to 8 GB initial and 32 GB
-    // maximum read as 8 GB turned the automatic conversation cache off on a 40 GB machine)
-    const uint64_t commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
-                                                               strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
-    return combine(std::min<uint64_t>(status.ullAvailPhys, commit), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#elif defined(__linux__)
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
-#elif defined(__APPLE__)
-    // The rule of metal/src/engine/arena_budget.h's arena_avail(): free + purgeable pages, plus the inactive and speculative
-    // ones only up to the file-backed page count (other programs' inactive anonymous memory is what compresses or swaps).
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return {};
-    uint64_t total = 0;
-    size_t len = sizeof total;
-    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return {};
-    const uint64_t pg = (uint64_t) vm_page_size;
-    const uint64_t available = ((uint64_t) vs.free_count + vs.purgeable_count) * pg +
-                               std::min<uint64_t>(((uint64_t) vs.inactive_count + vs.speculative_count) * pg,
-                                                  (uint64_t) vs.external_page_count * pg);
-    return combine(available, total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#else
-    return {};
-#endif
 }
 
 std::optional<uint64_t> available_host_bytes() {

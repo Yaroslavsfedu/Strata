@@ -54,11 +54,7 @@ __device__ __forceinline__ float f16_at(const uint8_t* p) {
 }
 
 __device__ __forceinline__ void s2_sync_lds() {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#else
     __syncthreads();
-#endif
 }
 
 /// **ONE S2 ROW AGAINST A Q8_0 ACTIVATION, WARP-WIDE.**  Every lane accumulates its own float partial over a

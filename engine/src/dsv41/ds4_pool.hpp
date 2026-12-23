@@ -18,18 +18,11 @@
 #include <vector>
 
 #include "ds4_os.hpp"
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
 
 namespace strata::ds4 {
 
 inline void cpu_relax() {
-#if defined(_MSC_VER)
-    _mm_pause();
-#elif defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_pause();
-#endif
 }
 
 class Pool {
@@ -191,9 +184,6 @@ public:
 
 private:
     void loop() {
-#if defined(_WIN32)
-        if (std::getenv("DS4_IO_PRIO") != nullptr) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // (a read in flight is the lane's critical path)
-#endif
         for (;;) {
             Job j;
             {

@@ -11,9 +11,7 @@
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/dflash2.hpp"
 
-#if !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
-#endif
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -31,17 +29,6 @@
 namespace strata::q4lite {
 namespace {
 // R9700 gfx1201 helpers for native Wave32 FP16 WMMA & Q4_G64 batched draft head
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_DF2_WMMA12 1
-typedef _Float16 df2_g12_h8 __attribute__((ext_vector_type(8)));
-typedef float    df2_g12_f8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ df2_g12_f8 df2_g12_wmma(df2_g12_h8 a, df2_g12_h8 b, df2_g12_f8 c) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-}
-__device__ __forceinline__ df2_g12_h8 df2_g12_ld8(const _Float16* p) {
-    return *reinterpret_cast<const df2_g12_h8*>(p);
-}
-#endif
 
 __device__ __forceinline__ float df2_div255(uint32_t u) {
     const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
@@ -958,37 +945,27 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
             return false;
         }
     }
-#if defined(STRATA_USE_HIP)
-    if (!r9700_df2_on(device)) {
-        err = "DFlash2 for .strata models on HIP requires STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201)";
-        return false;
-    }
-#else
     if (!bw::env_flag_set("STRATA_BW_Q4_DF2", true)) {
         err = "q4_dflash2: disabled by STRATA_BW_Q4_DF2=0";
         return false;
     }
-#endif
     cudaDeviceProp dp{};
     if (cudaGetDeviceProperties(&dp, device) != cudaSuccess) {
         (void)cudaGetLastError();
         err = "q4_dflash2: cudaGetDeviceProperties failed";
         return false;
     }
-#if !defined(STRATA_USE_HIP)
     if (dp.major < 7 || (dp.major == 7 && dp.minor < 5)) {
         err = "q4_dflash2: requires NVIDIA sm_75 or newer (Turing / RTX 20 series or newer); device is sm_" +
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
-#endif
     device_ = device;
     if (cudaSetDevice(device_) != cudaSuccess) {
         (void)cudaGetLastError();
         err = "q4_dflash2: cudaSetDevice failed";
         return false;
     }
-#if !defined(STRATA_USE_HIP)
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, k_q4_df2_attn_part_gqa) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -996,21 +973,14 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
-#endif
 
     std::FILE* f = std::fopen(pack_path.c_str(), "rb");
     if (!f) { err = "q4_dflash2: cannot open " + pack_path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
 
-#if defined(_WIN32)
-    if (_fseeki64(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
-    const long long fsz = _ftelli64(f);
-    if (fsz < 16 || _fseeki64(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
-#else
     if (fseeko(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
     const long long fsz = static_cast<long long>(ftello(f));
     if (fsz < 16 || fseeko(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
-#endif
     const uint64_t file_size = static_cast<uint64_t>(fsz);
 
     uint32_t hdr[3] = {};
@@ -1244,11 +1214,7 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     struct TmpFree { uint8_t* p; ~TmpFree() { if (p) cudaFree(p); } } tmp_free{tmp};
 
     for (const Tensor& t : tensors_) {
-#if defined(_WIN32)
-        _fseeki64(f, data_off + static_cast<long long>(t.off), SEEK_SET);
-#else
         fseeko(f, static_cast<off_t>(data_off + static_cast<long long>(t.off)), SEEK_SET);
-#endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) {
             err = "q4_dflash2: pack truncated while reading " + t.name;
             destroy();
@@ -1355,20 +1321,12 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         cc_maj = 0;
     }
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
-#if defined(STRATA_USE_HIP)
-    // HIP uses the R9700 Q4_G64 frequency-shortlist draft head (k_df2_shortlist_q4_q8); CUDA vhead_bp is unsupported on HIP.
-    use_vhead_bp_ = false;
-    (void)force_exact_head;
-    chain_on_ = r9700_df2_chain_on(device_);
-    chain_thresh_ = r9700_draft_env_sub_float("STRATA_R9700_Q4_DF2_CHAIN_THRESH", 0.45f);
-#else
     use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && (cc_maj >= 8);
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.45f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
         chain_thresh_ = static_cast<float>(std::atof(ct));
     }
-#endif
     ndraft_ = kDrafts;
 
     auto alloc = [&](auto** p, size_t n) -> bool {

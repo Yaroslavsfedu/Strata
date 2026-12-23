@@ -25,10 +25,8 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
 #include <cerrno>
 #include <sys/mman.h>
-#endif
 
 namespace strata::core {
 
@@ -46,7 +44,6 @@ public:
     virtual void release(void* p, size_t n) = 0;
 };
 
-#if defined(__linux__)
 class LinuxSegmentPoolOs final : public SegmentPoolOs {
 public:
     void* reserve(size_t bytes) override {
@@ -80,17 +77,6 @@ public:
     void release(void* p, size_t n) override { ::madvise(p, n, MADV_DONTNEED); }
 };
 inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os; return os; }
-#else
-class NoSegmentPoolOs final : public SegmentPoolOs {
-public:
-    void* reserve(size_t) override { return nullptr; }
-    void unreserve(void*, size_t) override {}
-    bool commit(void*, size_t) override { return false; }
-    bool populate(void*, size_t) override { return false; }
-    void release(void*, size_t) override {}
-};
-inline SegmentPoolOs& segment_pool_os() { static NoSegmentPoolOs os; return os; }
-#endif
 
 /// What the conversation cache needs from the pool to keep it inside its own budget (see ConversationCache::set_pool).
 class SegmentPoolBudget {

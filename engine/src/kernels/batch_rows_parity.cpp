@@ -341,14 +341,9 @@ void conv_case(const std::vector<int>& ntok, bool commit) {
     report(name, same);
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 static void set_plan_fast_env(const char* val) {
-#ifdef _WIN32
-    _putenv_s("STRATA_RESIDENT_PLAN_FAST", val ? val : "");
-#else
     if (val && *val) setenv("STRATA_RESIDENT_PLAN_FAST", val, 1);
     else unsetenv("STRATA_RESIDENT_PLAN_FAST");
-#endif
 }
 
 void indexed_plan_case(int T, int K, bool mixed, bool hits, bool bench) {
@@ -466,11 +461,9 @@ void indexed_plan_boundaries() {
     set_plan_fast_env(nullptr);
     report("indexed plan invalid / missing / skip / slot offset / dispatch fallback", same);
 }
-#endif
 }  // namespace
 
 int main(int argc, char** argv) {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     const int max_plan_entries = (k::kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used > 512) ? 1024
         : (k::kVerifyMaxT > 16 ? 512 : (k::kVerifyMaxT > k::kVerifyNarrowT ? 256 : 128));
     if (argc == 2 && std::strcmp(argv[1], "--plan-bench") == 0) {
@@ -479,9 +472,6 @@ int main(int argc, char** argv) {
                 indexed_plan_case(t, 8, false, false, true);
         return bad ? 1 : 0;
     }
-#else
-    (void) argc; (void) argv;
-#endif
     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
     for (int r : {1, 2, 4, 8}) scores_case(r);
     for (int r = 9; r <= 16; ++r) scores_case(r);
@@ -507,13 +497,11 @@ int main(int argc, char** argv) {
         conv_case(std::vector<int>(16, 1), false);
         conv_case(std::vector<int>(16, 1), true);
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     indexed_plan_boundaries();
     for (int t : {1, 8, 32, 64}) if (t <= k::kVerifyMaxT)
         for (int k : {8, 10}) if (t * k <= max_plan_entries)
             for (bool mixed : {false, true}) for (bool hits : {false, true})
                 indexed_plan_case(t, k, mixed, hits, false);
-#endif
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }

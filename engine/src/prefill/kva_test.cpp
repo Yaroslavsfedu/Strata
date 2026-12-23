@@ -15,18 +15,10 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 
 static void unset(const char* k) {
-#if defined(_WIN32)
-    _putenv_s(k, "");
-#else
     unsetenv(k);
-#endif
 }
 static void put(const char* k, const char* v) {
-#if defined(_WIN32)
-    _putenv_s(k, v);
-#else
     setenv(k, v, 1);
-#endif
 }
 static void clear_all() {
     for (const char* k : {"STRATA_KVA", "STRATA_KVA_SPLIT", "STRATA_KVA_SUFFIX", "STRATA_KVA_MIN_PROMPT", "STRATA_KVA_PARITY",

@@ -4,14 +4,6 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
-#if defined(_WIN32)
-#define NOMINMAX
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#elif !defined(__linux__)
-#include <unistd.h>
-#endif
 
 namespace strata::hy4_flash {
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
@@ -31,7 +23,6 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
     return true;
 }
 
-#if defined(__linux__)
 namespace {
 std::filesystem::path visible_cgroup(const std::filesystem::path& mount, const std::filesystem::path& group,
                                      const std::string& self_cgroup) {
@@ -94,19 +85,9 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
     return true;
 }
 }
-#endif
 bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
                            const std::string& cgroup_root) {
     m = HostMemory{};
-#if defined(_WIN32)
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) return false;
-    m.available = (uint64_t) status.ullAvailPhys;
-    m.commit = (uint64_t) status.ullAvailPageFile;
-    return m.available > 0;
-#elif defined(__linux__)
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
     std::ifstream info(meminfo);
     std::string line;
@@ -188,25 +169,6 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     }
     m.available = bytes;
     return true;
-#elif defined(__APPLE__)
-    // macOS: free + inactive + purgeable pages (what the OS can hand out without swapping), as vm_stat reports them
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t page_bytes = 0;
-    if (host_page_size(mach_host_self(), &page_bytes) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return false;
-    m.available = ((uint64_t) vs.free_count + vs.inactive_count + vs.purgeable_count) * (uint64_t) page_bytes;
-    return m.available > 0;
-#else
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    const long pages = sysconf(_SC_AVPHYS_PAGES);
-    const long page_bytes = sysconf(_SC_PAGESIZE);
-    if (pages <= 0 || page_bytes <= 0 ||
-        (uint64_t) pages > std::numeric_limits<uint64_t>::max() / (uint64_t) page_bytes) return false;
-    m.available = (uint64_t) pages * (uint64_t) page_bytes;
-    return m.available > 0;
-#endif
 }
 
 }

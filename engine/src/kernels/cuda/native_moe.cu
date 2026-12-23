@@ -71,15 +71,8 @@ __global__ void combine(const float* parts_, const float* weights_,
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
         const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
-#if defined(__HIPCC__)
-        const float sh = shared[col] * g;
-#else
         const float sh = __fmul_rn(shared[col], g);   // nvcc ignores the clang pragma and fuses the product into the add (#5100): a rounded multiply by hand
-#endif
         sum += sh;
     } else {
         if (shared) sum += shared[col];
@@ -132,22 +125,12 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
         sum.w = fmaf(p.w, w, sum.w);
     }
     if constexpr (GATED) {
-#if defined(__HIPCC__)
-#pragma clang fp contract(off)
-#endif
         const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
         const float4 sh = shared4[c4];
-#if defined(__HIPCC__)
-        sum.x += sh.x * g;
-        sum.y += sh.y * g;
-        sum.z += sh.z * g;
-        sum.w += sh.w * g;
-#else
         sum.x += __fmul_rn(sh.x, g);
         sum.y += __fmul_rn(sh.y, g);
         sum.z += __fmul_rn(sh.z, g);
         sum.w += __fmul_rn(sh.w, g);
-#endif
     } else if (shared4) {
         const float4 sh = shared4[c4];
         sum.x += sh.x;

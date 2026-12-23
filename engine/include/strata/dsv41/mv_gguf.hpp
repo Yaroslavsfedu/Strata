@@ -168,11 +168,7 @@ inline bool inspect_gguf_file(const std::string& path, GgufSummary& out, std::st
         out.tensors.push_back(std::move(e));
     }
     const long long pos =
-#if defined(_WIN32)
-        _ftelli64(f);
-#else
         ftello(f);
-#endif
     std::fclose(f);
     if (pos < 0) { err = "ftell failed"; return false; }
     out.data_offset = (static_cast<uint64_t>(pos) + align - 1ull) / align * align;

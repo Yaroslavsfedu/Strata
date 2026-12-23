@@ -8,11 +8,7 @@
 // NcImageDiskCache (--image-cache-dir) keeps them on disk too, so they outlive a restart.
 #pragma once
 
-#if !defined(_WIN32)
 #include <unistd.h>
-#else
-#include <process.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -31,11 +27,7 @@ namespace {
 
 // Process id for temp-file names: getpid() is POSIX, MSVC has _getpid().
 inline long long nc_own_pid() {
-#if defined(_WIN32)
-    return (long long)_getpid();
-#else
     return (long long)::getpid();
-#endif
 }
 
 // 64-bit FNV-1a of a byte string (a data: URI carries the picture itself), mixed with its length.
@@ -148,9 +140,7 @@ struct NcImageDiskCache {
         const fs::path owned_root = fs::path(root) / kOwnerSubdir;
         fs::create_directories(owned_root, ec);
         if (ec) return "image disk cache off: cannot create " + owned_root.string() + " (" + ec.message() + ")";
-#ifndef _WIN32
         fs::permissions(owned_root, fs::perms::owner_all, fs::perm_options::replace, ec);
-#endif
         const std::string id = hex16(ident);
         int stale = 0;
         for (const auto& e : fs::directory_iterator(owned_root, ec)) {
@@ -167,9 +157,7 @@ struct NcImageDiskCache {
         const fs::path d = owned_root / id;
         fs::create_directories(d, ec);
         if (ec) return "image disk cache off: cannot create " + d.string() + " (" + ec.message() + ")";
-#ifndef _WIN32
         fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec);
-#endif
         {
             const fs::path marker = d / kOwnerMarker;
             std::ofstream mf(marker, std::ios::binary | std::ios::trunc);

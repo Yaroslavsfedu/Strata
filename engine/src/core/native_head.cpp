@@ -158,7 +158,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
         if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
@@ -242,9 +241,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 }
             }
         }
-#else
-        (void) peer_device;
-#endif
         // SHORT OF VRAM: the head in mapped pinned host memory.  The head (about 0.4 GiB) is the one buffer a card that holds its sessions and weights but not this can
         // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
         // allocation in VRAM fails (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.  Q5_K and the plain MMVQ types: the
@@ -625,31 +621,10 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         } else {
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;
-#if defined(STRATA_USE_HIP)
-            // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
-            // one, it is the host address itself - unified addressing; kernels read it correctly there, a
-            // device-to-device copy into it does not land: tests/hip/mapped_alias). The table is only gathered from,
-            // so without an alias it goes into VRAM like the unpinnable case above, instead of failing the start.
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
-                cudaGetLastError();
-                d = nullptr;
-                if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                    cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    if (d) cudaFree(d);
-                    cudaGetLastError();
-                    err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
-                    return false;
-                }
-                cudaFreeHost(host_);   // the destructor frees dev_ when host_ is null
-                host_ = nullptr;
-                std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
-            }
-#else
             if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
                 err = "native embedding: no device alias for the mapped table";
                 return false;
             }
-#endif
             dev_ = d;
         }
         type_ = (int) t->type;

@@ -20,11 +20,7 @@
 #include <cstdio>
 #include <unordered_map>
 
-#ifndef _WIN32
 #include <dlfcn.h>
-#else
-#include <windows.h>
-#endif
 
 #include "ink_cuda.cuh"
 #include "ink_attn.cuh"

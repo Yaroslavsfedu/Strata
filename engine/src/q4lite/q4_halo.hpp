@@ -16,9 +16,6 @@
 #include <mutex>
 
 #include <cuda_runtime.h>   // HIP builds: the hip_compat shim of the same name
-#if defined(STRATA_USE_HIP)
-#include "strata/kernels/gfx_arch.hpp"
-#endif
 #include "strata/core/halo_env.hpp"
 
 namespace strata::q4lite {
@@ -41,24 +38,8 @@ inline bool card_ok(int dev) {
     if (dev < 0 || dev >= 64) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (st[dev] == 0) {
-#if defined(STRATA_USE_HIP)
-        cudaDeviceProp p{};
-        int integ = 0;
-        const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
-        (void) cudaGetLastError();
-        // Windows HIP reports RDNA 3.5 WGPs (20 WGPs = 40 CUs on Radeon 8060S); Linux ROCm reports 40 CUs (8050S is 16 WGPs / 32 CUs).
-        const bool ok = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1;
-        st[dev] = ok ? 1 : 2;
-        if (ok)
-            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 on (%s form) for device %d (%s, %s, %d MPs, integrated)\n", env_mode() == 1 ? "exact" : "fast", dev,
-                         p.name, p.gcnArchName, p.multiProcessorCount);
-        else
-            std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 refused for device %d (%s, %s, %d MPs, integrated %d): it is for the Strix Halo (gfx1151, 20 WGPs / 40 CUs, integrated) only; the standard path runs\n",
-                         dev, got ? p.name : "?", got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0, integ);
-#else
         st[dev] = 2;
         std::fprintf(stderr, "q4lite: STRATA_HALO_Q4 refused for device %d (a CUDA build): it is for the Strix Halo (gfx1151, 40 CUs, integrated) only; the standard path runs\n", dev);
-#endif
     }
     return st[dev] == 1;
 }

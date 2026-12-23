@@ -5,13 +5,8 @@
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
-#if defined(__HIPCC__)
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#endif
 
 #include <cublas_v2.h>
 

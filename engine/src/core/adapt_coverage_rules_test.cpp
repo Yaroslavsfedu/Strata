@@ -9,11 +9,7 @@ static int fails = 0;
 
 int main() {
     using namespace strata::core;
-#if defined(STRATA_USE_HIP)
-    CHECK(!adapt_mid_default_on());
-#else
     CHECK(adapt_mid_default_on());
-#endif
     // HIP default (off): the 0.1.65 values (every 4, 96 swaps, decay 0.70) stay in every band unless STRATA_ADAPT_MID=1
     for (const double cov : {0.05, 0.15, 0.188, 0.325, 0.468, 0.65, 0.9}) {
         CHECK(!adapt_mid_coverage_applies(cov, nullptr, false));

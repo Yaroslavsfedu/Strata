@@ -537,12 +537,8 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 // The fence after the doorbell's ring: 0.2.x HIP only (#697: on RDNA4 the volatile store alone can sit in L2 until the stream syncs).
 // STRATA_PEER_AUTONOMOUS (the second card polls this word over PCIe) wants it on CUDA too; every other CUDA run keeps the kernel it had.
 static int doorbell_fence_after() {
-#if defined(__HIPCC__)
-    return 1;
-#else
     static const int v = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
     return v;
-#endif
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,

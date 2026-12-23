@@ -41,24 +41,11 @@
 #include <system_error>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <process.h>
-#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
-#if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#endif
-#endif
 
 namespace strata::core {
 
@@ -110,15 +97,6 @@ inline bool is_persist_name(const std::string& n) {
         if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
     return true;
 }
-#if defined(_WIN32)
-using LockHandle = HANDLE;
-inline LockHandle no_lock() { return INVALID_HANDLE_VALUE; }
-inline LockHandle try_lock(const std::filesystem::path& p) {
-    return CreateFileW(p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-}
-inline void unlock(LockHandle h) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
-inline unsigned long own_pid() { return (unsigned long) _getpid(); }
-#else
 using LockHandle = int;
 inline LockHandle no_lock() { return -1; }
 inline LockHandle try_lock(const std::filesystem::path& p) {
@@ -129,19 +107,14 @@ inline LockHandle try_lock(const std::filesystem::path& p) {
 }
 inline void unlock(LockHandle fd) { if (fd >= 0) ::close(fd); }
 inline unsigned long own_pid() { return (unsigned long) ::getpid(); }
-#endif
 /// The calling thread gives way (the SSD tier's background writer, P2 step 2c): on Linux nice +10 and the lowest best-effort I/O
 /// level (not the idle class, which a steady stream of expert reads could starve - and a starved writer would hold the serve loop
 /// at its next push); on Windows a below-normal thread priority; elsewhere nothing.  Best effort: a refusal changes nothing.
 inline void lower_thread_priority() {
-#if defined(_WIN32)
-    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#elif defined(__linux__)
     const long tid = ::syscall(SYS_gettid);
     (void) ::setpriority(PRIO_PROCESS, (id_t) tid, 10);
     constexpr int kWhoProcess = 1, kClassBestEffort = 2, kLowest = 7, kClassShift = 13;
     (void) ::syscall(SYS_ioprio_set, kWhoProcess, (int) tid, (kClassBestEffort << kClassShift) | kLowest);
-#endif
 }
 }  // namespace spill_detail
 

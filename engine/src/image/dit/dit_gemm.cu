@@ -4,13 +4,8 @@
 #include "strata/image/te_dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
-#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-#include "strata/hip_compat/cuda_runtime.h"
-#include "strata/hip_compat/cublas_v2.h"
-#else
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
-#endif
 
 #include <mutex>
 

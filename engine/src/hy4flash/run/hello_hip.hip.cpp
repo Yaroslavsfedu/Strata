@@ -1,8 +1,5 @@
 // hello_hip: gfx1151 toolchain + memory probe for the Hy4-Flash runner (own file, Strix Halo)
 #include <hip/hip_runtime.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

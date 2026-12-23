@@ -27,11 +27,7 @@ static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210 && sizeof(b
 
 namespace {
 
-#if defined(_MSC_VER)
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h))); }
-#else
 inline float h2f(uint16_t h) { return _cvtsh_ss(h); }
-#endif
 
 inline uint32_t ld32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t ld16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }

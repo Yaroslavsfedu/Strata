@@ -28,15 +28,11 @@ inline int min_i32(int a, int b) { return a < b ? a : b; }
 }  // namespace swarm_mtp_detail
 
 inline bool mtp_direct_admit_env() {
-#if defined(STRATA_GPU_METAL)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MTP_DIRECT_ADMIT");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
-#endif
 }
 
 inline bool mtp_prefix_cascade_env() {

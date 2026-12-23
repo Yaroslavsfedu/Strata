@@ -27,13 +27,8 @@
 #include "../registry.hpp"
 #include "strata/quant/dot.hpp"
 
-#if defined(__GNUC__) || defined(__clang__)
 #define D2_UNROLL4 _Pragma("GCC unroll 4")
 #define D2_UNROLL8 _Pragma("GCC unroll 8")
-#else
-#define D2_UNROLL4
-#define D2_UNROLL8
-#endif
 
 namespace strata::quant {
 namespace avx2 {

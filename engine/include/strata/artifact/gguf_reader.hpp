@@ -38,19 +38,11 @@
 #include "strata/core/geometry.hpp"
 #include "strata/artifact/model_family.hpp"
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#define NOMINMAX   // windows.h's min/max macros would break std::min/std::max in every file that includes this one
-#endif
-#include <windows.h>
-#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace strata {
 
@@ -453,9 +445,6 @@ public:
     // On POSIX read into the owning pool without faulting the model mapping into RSS.
     bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {
         if (offset > size_ || bytes > size_ - offset) return false;
-#ifdef _WIN32
-        std::memcpy(dst, base_ + offset, bytes);
-#else
         auto* out = static_cast<uint8_t*>(dst);
         while (bytes) {
             const auto n = ::pread(fd_, out, std::min<std::size_t>(bytes, 1u << 30), offset);
@@ -465,43 +454,19 @@ public:
             offset += n;
             bytes -= n;
         }
-#endif
         return true;
     }
 
     /// Release mapped/cached file pages back to the OS (useful on unified-memory devices before large GPU allocations).
     void drop_pages() const {
-#ifndef _WIN32
         if (base_ && size_ > 0) ::madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
 #if defined(POSIX_FADV_DONTNEED)
         if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
-#endif
 #endif
     }
 
 private:
     void open() {
-#ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
-        LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
-        size_ = (uint64_t)li.QuadPart;
-        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!m) {
-            CloseHandle(h);
-            throw std::runtime_error("CreateFileMapping failed");
-        }
-        base_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        if (!base_) {
-            CloseHandle(m);
-            CloseHandle(h);
-            throw std::runtime_error("MapViewOfFile failed");
-        }
-        map_ = m;
-        file_ = h;
-#else
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
@@ -511,18 +476,11 @@ private:
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
-#endif
         parse();
     }
     void close() {
-#ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
-        if (map_) CloseHandle((HANDLE)map_);
-        if (file_) CloseHandle((HANDLE)file_);
-#else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
-#endif
     }
 
     void parse() {
@@ -647,12 +605,7 @@ private:
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, listed_ = 0;
     uint32_t version_ = 0;
-#ifdef _WIN32
-    void* file_ = nullptr;
-    void* map_ = nullptr;
-#else
     int fd_ = -1;
-#endif
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

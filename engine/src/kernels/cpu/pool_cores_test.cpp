@@ -14,18 +14,10 @@ namespace cpu = strata::kernels::cpu;
 static int g_fail = 0;
 
 static void put_env(const char* k, const char* v) {
-#if defined(_WIN32)
-    _putenv_s(k, v);
-#else
     setenv(k, v, 1);
-#endif
 }
 static void unset_env(const char* k) {
-#if defined(_WIN32)
-    _putenv_s(k, "");
-#else
     unsetenv(k);
-#endif
 }
 
 static void expect(bool ok, const char* what) {
@@ -45,11 +37,7 @@ int main() {
     // On a machine with two NUMA nodes (a two-socket CPU, or a container on one) the pool splits itself over both nodes by
     // default and takes cores from each, so its workers no longer follow the topology's order: this test is about that
     // order, so the split is switched off here (pool_tasks_test covers the split).
-#if defined(_WIN32)
-    _putenv_s("STRATA_NUMA_POOL", "0");
-#else
     setenv("STRATA_NUMA_POOL", "0", 1);
-#endif
     const std::vector<cpu::LogicalCpuInfo> layout = cpu::logical_cpu_layout();
     std::printf("pool_cores_test: %zu logical processors\n", layout.size());
     expect(!layout.empty(), "the system names its logical processors");

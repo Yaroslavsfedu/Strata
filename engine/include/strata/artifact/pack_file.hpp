@@ -95,19 +95,11 @@ private:
     PackFile() = default;
 
     static bool seek(std::FILE* f, uint64_t off, int whence) {
-#if defined(_WIN32)
-        return _fseeki64(f, (long long) off, whence) == 0;
-#else
         return fseeko(f, (off_t) off, whence) == 0;
-#endif
     }
     static bool file_size(std::FILE* f, uint64_t& out) {
         if (!seek(f, 0, SEEK_END)) return false;
-#if defined(_WIN32)
-        const long long n = _ftelli64(f);
-#else
         const long long n = (long long) ftello(f);
-#endif
         if (n < 0 || !seek(f, 0, SEEK_SET)) return false;
         out = (uint64_t) n;
         return true;

@@ -8,11 +8,7 @@
 #include "expert_oracle_parts.hpp"   // quantize_oracle_q8_0, chunk_dot_oracle, row_dot_oracle (the oracle path's helpers)
 
 #include <immintrin.h>
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <cpuid.h>
-#endif
 
 #include <cmath>
 #include <atomic>

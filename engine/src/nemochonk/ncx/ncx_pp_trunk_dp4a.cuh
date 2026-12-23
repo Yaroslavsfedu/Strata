@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
 
-#if !defined(STRATA_USE_HIP)
 namespace ppdp4a {
 
 using pptrunk::k_pp_xq;
@@ -118,7 +117,3 @@ void launch_pp_dp4a_gemm_f32(const int8_t* q, const float* sc, const __nv_bfloat
     if (x16) ppdp4a::launch<true>(q, sc, x, M, N, K, fwht, false, 0.f, y, scratch, st);
     else ppdp4a::launch<false>(q, sc, x, M, N, K, fwht, false, 0.f, y, scratch, st);
 }
-#else
-void launch_pp_dp4a_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, bool, void*, cudaStream_t) {}
-void launch_pp_dp4a_gemm_f32(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, float*, bool, void*, cudaStream_t) {}
-#endif

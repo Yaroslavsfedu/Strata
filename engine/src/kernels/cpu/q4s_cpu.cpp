@@ -21,24 +21,10 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
 #define STRATA_Q4S_X86 1
-#if defined(_MSC_VER)
-#include <intrin.h>
-#include <immintrin.h>
-#else
 #include <cpuid.h>
-#endif
-#else
-#define STRATA_Q4S_X86 0
-#endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#define STRATA_Q4S_HAVE_NEON 1
-#else
 #define STRATA_Q4S_HAVE_NEON 0
-#endif
 
 namespace strata::kernels::cpu {
 

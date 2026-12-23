@@ -15,39 +15,17 @@
 #include <thread>
 #include <vector>
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define Q4_SPECMOEOFF_HAVE_AVX2_TARGET 1
-#else
-#define Q4_SPECMOEOFF_HAVE_AVX2_TARGET 0
-#endif
 
 // cl.exe / clang-cl / icx have no target attribute: there the AVX2 kernels are q4_moe_cpu_avx2.cpp's (/arch:AVX2), in builds that compile it
-#if !Q4_SPECMOEOFF_HAVE_AVX2_TARGET && defined(Q4LITE_HAVE_SPEC_AVX2_TU) && defined(_MSC_VER) && defined(_M_X64)
-#include "q4_moe_cpu_avx2_kern.hpp"
-#define Q4_SPECMOEOFF_HAVE_AVX2_TU 1
-#else
 #define Q4_SPECMOEOFF_HAVE_AVX2_TU 0
-#endif
 #define Q4_SPECMOEOFF_HAVE_AVX2 (Q4_SPECMOEOFF_HAVE_AVX2_TARGET || Q4_SPECMOEOFF_HAVE_AVX2_TU)
 
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <immintrin.h>
-#endif
 #define Q4_SPECMOEOFF_X86 1
-#else
-#define Q4_SPECMOEOFF_X86 0
-#endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#define Q4_SPECMOEOFF_NEON 1
-#else
 #define Q4_SPECMOEOFF_NEON 0
-#endif
 
 #if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64))   // (rdna23_avx512_supported reads cpuid on MSVC-style compilers)
 #define Q4_SPECMOEOFF_HAVE_AVX512 1
@@ -327,7 +305,6 @@ int spec_detect_threads() {
     }
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 8;
-#ifdef __linux__
     bool smt = false;
     if (FILE* f = std::fopen("/sys/devices/system/cpu/smt/active", "r")) {
         const int c = std::fgetc(f);
@@ -336,10 +313,6 @@ int spec_detect_threads() {
     }
     if (smt && hw >= 2) return static_cast<int>(std::min(16u, hw / 2));
     return static_cast<int>(std::min(16u, hw));
-#else
-    if (hw >= 16) return static_cast<int>(std::min(16u, hw / 2));
-    return static_cast<int>(std::min(16u, hw));
-#endif
 }
 
 bool spec_avx2_supported() {

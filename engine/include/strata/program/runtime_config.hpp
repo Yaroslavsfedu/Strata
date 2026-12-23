@@ -11,11 +11,7 @@
 #include <cstring>
 #include <string_view>
 #include <memory>
-#if defined(__APPLE__)
-#include <crt_externs.h>
-#elif !defined(_WIN32)
 #include <unistd.h>
-#endif
 namespace strata::program {
 class RuntimeConfig {
     mutable std::mutex mu_;
@@ -133,13 +129,7 @@ public:
         return p;
     }
     static RuntimeConfig snapshot() {
-#if defined(__APPLE__)
-        auto env=*_NSGetEnviron();
-#elif defined(_WIN32)
-        auto env=_environ;
-#else
         auto env=::environ;
-#endif
         return RuntimeConfig(env);
     }
     class Lease {

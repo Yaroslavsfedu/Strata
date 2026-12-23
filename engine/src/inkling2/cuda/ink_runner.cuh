@@ -342,13 +342,7 @@ struct InkCudaModel {
     }
 
     static size_t wddm_safety_floor(size_t vtot) noexcept {
-#ifdef _WIN32
-        if (vtot <= (6ull << 30))  return 640ull << 20;
-        if (vtot <= (10ull << 30)) return 896ull << 20;
-        return 1152ull << 20;
-#else
         return (vtot <= (10ull << 30)) ? (384ull << 20) : (512ull << 20);
-#endif
     }
 
     static size_t safe_host_ram_cap(double ram_experts_gb, bool ssd_experts) noexcept {
@@ -1636,11 +1630,7 @@ struct InkCudaModel {
                 max_vt = std::max(max_vt, gpu_vt[gi]);
             }
             const bool unequal_vram = (min_vt > 0) && ((double)max_vt > (double)min_vt * 1.15);
-#ifdef _WIN32
-            const bool prefer_ls_os = true;
-#else
             const bool prefer_ls_os = false;
-#endif
             const bool explicit_ls = !layer_split_spec.empty() && !force_ep2;
             bool p2p01 = false;
             if (!force_ep2 && (explicit_ls || gpus.size() > 2 || mixed_cc || unequal_vram || prefer_ls_os)) {

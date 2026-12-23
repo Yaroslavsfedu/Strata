@@ -23,9 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 
-#if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
-#endif
 
 namespace strata::nemochonk {
 
@@ -49,15 +47,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     if (!fp) {
         return 0;
     }
-#if defined(_WIN32)
-    const __int64 cur = _ftelli64(fp);
-    if (cur < 0 || _fseeki64(fp, 0, SEEK_END) != 0) {
-        return 0;
-    }
-    const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, cur, SEEK_SET);
-    return (end > 0) ? static_cast<uint64_t>(end) : 0;
-#else
     const off_t cur = ftello(fp);
     if (cur < 0 || fseeko(fp, 0, SEEK_END) != 0) {
         return 0;
@@ -65,7 +54,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     const off_t end = ftello(fp);
     fseeko(fp, cur, SEEK_SET);
     return (end > 0) ? static_cast<uint64_t>(end) : 0;
-#endif
 }
 
 bool read_part_exact(
@@ -83,7 +71,6 @@ bool read_part_exact(
     if (bytes == 0u) {
         return true;
     }
-#if defined(__unix__) || defined(__APPLE__)
     (void)mu;
     const int fd = fileno(fp);
     uint8_t* out = static_cast<uint8_t*>(dst);
@@ -104,22 +91,6 @@ bool read_part_exact(
         done += static_cast<size_t>(n);
     }
     return true;
-#else
-    std::lock_guard<std::mutex> lk(mu);
-#if defined(_WIN32)
-    if (_fseeki64(fp, static_cast<__int64>(offset), SEEK_SET) != 0) {
-#else
-    if (fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
-#endif
-        err = "Seek failed at offset " + std::to_string(offset);
-        return false;
-    }
-    if (std::fread(dst, 1, bytes, fp) != bytes) {
-        err = "Short read at offset " + std::to_string(offset) + " (" + std::to_string(bytes) + " B)";
-        return false;
-    }
-    return true;
-#endif
 }
 
 bool validate_header_frame(

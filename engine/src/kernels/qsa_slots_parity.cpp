@@ -241,11 +241,7 @@ int main(int argc, char** argv) {
     const bool wide = argc == 2 && std::strcmp(argv[1], "--wide64") == 0;
     const bool wide_default = argc == 2 && std::strcmp(argv[1], "--wide-default") == 0;
     if (argc > 1 && !wide && !wide_default) { std::fprintf(stderr, "usage: qsa_slots_parity [--wide64|--wide-default]\n"); return 2; }
-#ifdef _WIN32
-    _putenv_s("STRATA_QSA_ATTN_BATCH64", wide ? "1" : "0");
-#else
     setenv("STRATA_QSA_ATTN_BATCH64", wide ? "1" : "0", 1);
-#endif
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");

@@ -44,11 +44,7 @@
 namespace strata::prefill::fused::p1a {
 namespace {
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-#define P1A_DEVICE 1
-#else
 #define P1A_DEVICE 0
-#endif
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;

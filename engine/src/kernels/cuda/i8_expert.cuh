@@ -74,11 +74,7 @@ template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T =
 
 // Weight bytes are read through a GLOBAL address-space pointer on HIP: a flat load also counts in lgkmcnt, so every LDS wait of the dot loop then waited
 // for the prefetch that was meant to overlap it (iteration 2 compiled to flat_load + an immediate s_waitcnt vmcnt(0) before the first dot).
-#if defined(__HIPCC__)
-#define I8_AS __attribute__((address_space(1)))
-#else
 #define I8_AS
-#endif
 using I8P = const I8_AS uint8_t*;
 using I8P16 = const I8_AS uint16_t*;
 using I8P32 = const I8_AS uint32_t*;
@@ -108,24 +104,12 @@ __global__ void i8_quantize_kernel(const float* __restrict__ x, block_q8_1* __re
 __device__ __forceinline__ uint32_t i8_bcast(uint32_t v) { return __byte_perm(v, 0u, 0x0000); }
 // a pointer that is the same in every lane, as scalar registers (the compiler cannot tell: it came out of a binary search over loads)
 __device__ __forceinline__ I8P i8_uniform(I8P p) {
-#if defined(__HIPCC__)
-    const uint64_t v = (uint64_t) (uintptr_t) p;
-    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) v), hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (v >> 32));
-    return (I8P) (uintptr_t) (((uint64_t) hi << 32) | lo);
-#else
     return p;
-#endif
 }
 // the first dot product of a chain: 4 byte products plus 0.  gfx1030-1032 have the three-operand v_dot4_i32_i8 (the accumulating v_dot4c needs the
 // accumulator zeroed first by a v_mov, one extra instruction per chain; the compiler picks the v_dot4c form for sdot4(a, b, 0)).
 __device__ __forceinline__ int i8_dot0(int a, int b) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
-    int r;
-    __asm__("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(r) : "v"(a), "v"(b));
-    return r;
-#else
     return ggml_cuda_dp4a(a, b, 0);
-#endif
 }
 
 // bytes of sub-block `ib` of the block at `bp` (the 256-value super-block, ib 0..7; Q2_0: the 64-value block, ib 0..1; IQ4_NL: the block)
@@ -134,12 +118,7 @@ __device__ __forceinline__ int i8_dot0(int a, int b) {
 // i8_convert reads.  (Read as 16-bit halves the compiler merged them into one dword load and split the dword again right after the load, which put an
 // s_waitcnt vmcnt in front of the dot loop.)
 constexpr int I8_NRAW = 6;
-#if defined(__HIPCC__)
-typedef uint32_t i8_u32a __attribute__((aligned(2)));
-__device__ __forceinline__ uint32_t i8_ld32(I8P p) { return *(const I8_AS i8_u32a*) p; }   // AMD global loads may be unaligned
-#else
 __device__ __forceinline__ uint32_t i8_ld32(I8P p) { return i8_ld16(p) | (i8_ld16(p + 2) << 16); }   // NVIDIA: a 32-bit load must be 4-byte aligned ("misaligned address" otherwise)
-#endif
 // per-thread byte offsets of the pieces of the thread's sub-block (the thread of sub-block wp of the stage's four), all relative to the expert's blob:
 // the row's start plus wp times the stride of the piece's family (8-byte, 4-byte, 1-byte pieces per sub-block; o_h: half a byte), see i8_load
 struct I8Off { uint32_t o8, o4, o1, oh, o0, o2; };
@@ -1149,9 +1128,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     }
 }
 
-#if !defined(__HIPCC__)
 #include "i8h_volta.cuh"   // TUNE-0216: the Volta tensor-core form (tile code 5)
-#endif
 
 // ---------------------------------------------------------------- host side
 struct I8Args {
@@ -1184,12 +1161,10 @@ void i8_note_launch(bool gu, int tile, size_t bytes) {
 template <int T, bool GU, int TM, bool GG>
 void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8Smem<T, TM, GG>::bytes;
-#if !defined(__HIPCC__)
     if (smem > 48 * 1024) {
         cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     }
-#endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
     if (a.n8) {   // 8-entry slices (i8_n8_takes)
         if constexpr (GU)
@@ -1214,9 +1189,7 @@ void i8_launch_tm(const I8Args& a, cudaStream_t s) {
 template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8BSmem<T>::bytes;
-#if !defined(__HIPCC__)
     if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-#endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)
         i8b_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
@@ -1227,9 +1200,7 @@ void i8b_launch(const I8Args& a, cudaStream_t s) {
 // shared memory of the instances of a gate/up and a down type for tile code tm (2, 3, 4: rows of 16 entries; 8: variant B), and the device's limit per block
 template <int T>
 size_t i8_sm(int tm, bool gg = false) {
-#if !defined(__HIPCC__)
     if (tm == 5) return I8HSmem<T>::bytes;
-#endif
     if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
     return tm == 8 ? I8BSmem<T>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
 }
@@ -1243,7 +1214,6 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     return a > b ? a : b;
 }
 int i8_env_int(const char* name, int dflt);
-#if !defined(__HIPCC__)
 // Diagnostic only (native_expert_i8_probe_launch, used by native_i8_parity): does a launch of an empty kernel with this much dynamic shared memory run?  The
 // attribute call is made first and its refusal ignored (the launch decides, as in the real launch path); every failed attempt is read and cleared at once and an
 // accepted launch is waited for, so the probe leaves the context clean.  Nothing in the engine's path calls it.
@@ -1262,7 +1232,6 @@ bool i8_smem_launches(size_t bytes) {
     }
     return true;
 }
-#endif
 size_t i8_smem_limit() {
     int dev = 0, v = 0;
     size_t lim = 48 * 1024;
@@ -1270,7 +1239,6 @@ size_t i8_smem_limit() {
     const int o = i8_env_int("STRATA_I8_SMEM_LIMIT", 0);   // research / the parity test: pretend a smaller device
     return o > 0 && (size_t) o < lim ? (size_t) o : lim;
 }
-#if !defined(__HIPCC__)
 template <int T, bool GU>
 void i8h_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8HSmem<T>::bytes;
@@ -1282,14 +1250,11 @@ void i8h_launch(const I8Args& a, cudaStream_t s) {
         i8h_kernel<T, false><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L);
     i8_note_launch(GU, 5, smem);
 }
-#endif
 template <int T, bool GU>
 void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
-#if !defined(__HIPCC__)
     if constexpr (i8h_type(T)) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
-#endif
     if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
     else if (tm == 3) i8_launch_tm<T, GU, 3>(a, s);

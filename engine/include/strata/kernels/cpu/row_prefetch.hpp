@@ -12,14 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
 #include <xmmintrin.h>
-#endif
 #define STRATA_ROW_PF_X86 1
-#endif
 
 namespace strata::kernels::cpu {
 

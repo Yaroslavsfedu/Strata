@@ -3,13 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef _WIN32
-#define SETENV(k, v) _putenv_s(k, v)
-#define UNSETENV(k) _putenv_s(k, "")
-#else
 #define SETENV(k, v) setenv(k, v, 1)
 #define UNSETENV(k) unsetenv(k)
-#endif
 
 int main() {
     using namespace ink2;

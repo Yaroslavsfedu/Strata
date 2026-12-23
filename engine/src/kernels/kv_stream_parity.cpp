@@ -28,10 +28,8 @@
 #include <set>
 #include <vector>
 
-#if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace k = strata::kernels;
 
@@ -55,7 +53,6 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
     return (T*) d;
 }
 
-#if defined(__linux__)
 struct LazyMapping {
     uint8_t* ptr = nullptr;
     size_t bytes = 0;
@@ -87,13 +84,11 @@ template <typename T> T* lalloc(size_t n, std::vector<LazyMapping>& owned) {
     owned.push_back(std::move(lm));
     return reinterpret_cast<T*>(h);
 }
-#endif
 
 struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
     bool lazy = false;
     std::vector<std::pair<const uint8_t*, size_t>> arrays;
-#if defined(__linux__)
     std::vector<LazyMapping> lazy_owned;
     ~Pools() {
         for (const auto& lm : lazy_owned) {
@@ -104,13 +99,8 @@ struct Pools {   // one K/V pool set of `pages` pages
             (void) munmap(lm.ptr, lm.bytes);
         }
     }
-#endif
     template <typename T> T* take(size_t n, bool host) {
-#if defined(__linux__)
         T* q = !host ? dalloc<T>(n) : lazy ? lalloc<T>(n, lazy_owned) : halloc<T>(n);
-#else
-        T* q = host ? halloc<T>(n) : dalloc<T>(n);
-#endif
         arrays.push_back({reinterpret_cast<const uint8_t*>(q), n * sizeof(T)});
         return q;
     }
@@ -302,7 +292,6 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
-#if defined(__linux__)
     // 5. STRATA_KV_HOST_LAZY's layout: a host copy registered in 8 ranges stages whole and ring-restores blocks
     //    spanning a registration boundary byte for byte (HIP refuses one copy across two ranges).
     {
@@ -345,7 +334,6 @@ bool run(int fmt) {
                     wrong ? "DIFFER" : "identical");
         if (wrong) ++bad;
     }
-#endif
     return bad == 0;
 }
 

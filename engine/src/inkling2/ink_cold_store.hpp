@@ -25,20 +25,10 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace ink2 {
 
@@ -91,33 +81,6 @@ public:
         alloc_fn_ = std::move(alloc_fn);
         free_fn_  = std::move(free_fn);
 
-#ifdef _WIN32
-        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_NO_BUFFERING;
-        h_ = CreateFileA(strata_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_EXISTING, flags, nullptr);
-        if (h_ != INVALID_HANDLE_VALUE) {
-            direct_ = true;
-            FILE_STORAGE_INFO fsi{};
-            if (GetFileInformationByHandleEx(h_, FileStorageInfo, &fsi, sizeof(fsi))) {
-                const size_t phys = fsi.PhysicalBytesPerSectorForPerformance
-                    ? static_cast<size_t>(fsi.PhysicalBytesPerSectorForPerformance)
-                    : static_cast<size_t>(fsi.LogicalBytesPerSector);
-                sector_align_ = strata::platform::round_up_sector_alignment(phys);
-            }
-            if (cold_16k_enabled() && sector_align_ < 16384u) {
-                sector_align_ = 16384u;
-            }
-        } else {
-            direct_ = false;
-            flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            h_ = CreateFileA(strata_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                             OPEN_EXISTING, flags, nullptr);
-            if (h_ == INVALID_HANDLE_VALUE) {
-                err = "InkColdStore: cannot open " + strata_path;
-                return false;
-            }
-        }
-#else
 #if defined(O_DIRECT)
         fd_ = ::open(strata_path.c_str(), O_RDONLY | O_DIRECT);
 #else
@@ -134,12 +97,7 @@ public:
                 err = "InkColdStore: cannot open " + strata_path;
                 return false;
             }
-#if defined(__APPLE__) && defined(F_NOCACHE)
-            (void)::fcntl(fd_, F_NOCACHE, 1);
-            sector_align_ = cold_16k_enabled() ? 16384u : 4096u;
-#endif
         }
-#endif
         // Each slot stores one expert aligned up to `sector_align_` plus one trailing sector for unaligned file offsets!
         const size_t align = std::max<size_t>(4096u, sector_align_);
         slot_stride_ = ((max_expert_bytes + align * 2u - 1u) / align) * align;
@@ -166,16 +124,11 @@ public:
             }
             custom_alloc_ = true;
         } else {
-#ifdef _WIN32
-            pool_raw_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, pool_bytes_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-            pool_ = pool_raw_;
-#else
             void* p = nullptr;
             if (posix_memalign(&p, align, pool_bytes_) == 0) {
                 pool_raw_ = static_cast<uint8_t*>(p);
                 pool_ = pool_raw_;
             }
-#endif
             custom_alloc_ = false;
         }
         if (!pool_) {
@@ -238,21 +191,13 @@ public:
             if (custom_alloc_ && free_fn_) {
                 free_fn_(pool_raw_);
             } else {
-#ifdef _WIN32
-                VirtualFree(pool_raw_, 0, MEM_RELEASE);
-#else
                 std::free(pool_raw_);
-#endif
             }
             pool_raw_ = nullptr;
             pool_ = nullptr;
             pool_bytes_ = 0;
         }
-#ifdef _WIN32
-        if (h_ != INVALID_HANDLE_VALUE) { CloseHandle(h_); h_ = INVALID_HANDLE_VALUE; }
-#else
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
-#endif
         open_ = false;
     }
 
@@ -516,40 +461,6 @@ private:
 
     bool read_raw(uint64_t off, uint8_t* dst, size_t len) const {
         size_t got = 0;
-#ifdef _WIN32
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        bool ok = true;
-        while (got < len) {
-            OVERLAPPED ov{};
-            const uint64_t cur = off + got;
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFu);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            ov.hEvent = ev;
-            if (ev) ResetEvent(ev);
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - got, 1u << 30));
-            DWORD n = 0;
-            if (!ReadFile(h_, dst + got, chunk, &n, &ov)) {
-                const DWORD le = GetLastError();
-                if (le == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(h_, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
-                        ok = false;
-                        break;
-                    }
-                } else if (le == ERROR_HANDLE_EOF) {
-                    break;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if (n == 0) break;
-            got += static_cast<size_t>(n);
-        }
-        if (ev) CloseHandle(ev);
-        if (ok && got < len) std::memset(dst + got, 0, len - got);
-        return ok;
-#else
         while (got < len) {
             const ssize_t n = ::pread(fd_, dst + got, len - got, static_cast<off_t>(off + got));
             if (n < 0) {
@@ -561,7 +472,6 @@ private:
         }
         if (got < len) std::memset(dst + got, 0, len - got);
         return true;
-#endif
     }
 
     bool open_ = false;
@@ -576,11 +486,7 @@ private:
     AllocFn alloc_fn_;
     FreeFn  free_fn_;
 
-#ifdef _WIN32
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-#else
     int fd_ = -1;
-#endif
 
     std::vector<InkColdExpertDesc> descs_;
     std::mutex mu_;

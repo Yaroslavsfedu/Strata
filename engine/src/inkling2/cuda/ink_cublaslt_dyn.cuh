@@ -13,11 +13,7 @@
 
 #include <cuda_runtime.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
 #include <dlfcn.h>
-#endif
 
 namespace strata::ink {
 
@@ -27,7 +23,6 @@ inline void* ink_cublaslt_symbol(const char* name) {
 #else
     constexpr int kFirst = 12, kSecond = 13;
 #endif
-#ifndef _WIN32
     // already loaded (the usual case: libcublas pulls libcublasLt in)
     if (void* p = dlsym(RTLD_DEFAULT, name)) return p;
     static void* lh = [] {
@@ -39,20 +34,6 @@ inline void* ink_cublaslt_symbol(const char* name) {
         return static_cast<void*>(nullptr);
     }();
     return lh ? dlsym(lh, name) : nullptr;
-#else
-    static HMODULE hm = [] {
-        const char* names[2] = {kFirst == 13 ? "cublasLt64_13.dll" : "cublasLt64_12.dll",
-                                kSecond == 13 ? "cublasLt64_13.dll" : "cublasLt64_12.dll"};
-        for (const char* n : names) {
-            if (HMODULE h = GetModuleHandleA(n)) return h;   // already in the process
-        }
-        for (const char* n : names) {
-            if (HMODULE h = LoadLibraryExA(n, nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return h;
-        }
-        return static_cast<HMODULE>(nullptr);
-    }();
-    return hm ? reinterpret_cast<void*>(GetProcAddress(hm, name)) : nullptr;
-#endif
 }
 
 }  // namespace strata::ink
