@@ -87,7 +87,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/ple.cu
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
-                          src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_q4.cu src/kernels/cuda/kv_seal.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu

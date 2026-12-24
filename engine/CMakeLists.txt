@@ -212,6 +212,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(basin_kv_test PRIVATE include)
   target_compile_features(basin_kv_test PRIVATE cxx_std_17)
   add_test(NAME basin_kv_test COMMAND basin_kv_test)
+  # SealKV-style rows: geometry, determinism and fidelity of the host reference (the device kernel's spill check
+  # is a ptxas run, not a ctest; the owner's card is where its decode is measured)
+  add_executable(kv_seal_test src/kernels/kv_seal_test.cpp src/kernels/kv_seal.cpp)
+  target_include_directories(kv_seal_test PRIVATE include)
+  target_compile_features(kv_seal_test PRIVATE cxx_std_17)
+  add_test(NAME kv_seal_test COMMAND kv_seal_test)
 
   add_executable(reference_placement_test tests/core/reference_placement_test.cpp)
   target_include_directories(reference_placement_test PRIVATE include)
