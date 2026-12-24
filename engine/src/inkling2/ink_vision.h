@@ -480,6 +480,20 @@ public:
         return true;
     }
 
+    // GIVES THE WEIGHTS BACK.  The reader is touched once per picture turn and then sits idle for however
+    // long the conversation stays text-only; kept resident, that is over a gigabyte of FP32 tensors on a
+    // machine that may have 16 GiB of RAM shared with everything else.  Release frees them and keeps
+    // `info` (the probe, kilobytes) so the next picture turn loads again without re-probing the file.
+    // Returns the bytes given back.  The server's encoded-picture cache is untouched by this: it stores
+    // embeddings, not weights.
+    size_t release() {
+        size_t bytes = 0;
+        for (const auto& kv : weights_) bytes += kv.second.size() * sizeof(float);
+        std::unordered_map<std::string, std::vector<float>>().swap(weights_);
+        loaded = false;
+        return bytes;
+    }
+
     // Encode one prepared ImageRec -> [grid_h * grid_w, 2304] FP32 embeddings (bypasses LLM embed_norm!)
     bool encode(const ImageRec& img, std::vector<float>& out, std::string& err) const {
         if (!loaded) {

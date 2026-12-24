@@ -572,6 +572,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
+    // STRATA_INK_VISION_KEEP=1 keeps the CPU picture reader's weights resident after the first pictures (the
+    // behaviour before this switch); the default gives them back once the request's embeddings are out, so a
+    // text-only stretch of a picture chat costs no host memory for the encoder.  The picture cache above is
+    // unaffected: a picture seen within the cap is never re-encoded, weights or not.
+    const char* vision_keep_env = std::getenv("STRATA_INK_VISION_KEEP");
+    const bool vision_keep = vision_keep_env != nullptr && vision_keep_env[0] == '1';
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -868,6 +874,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
             if (pic_reuse) rq.prompt_pics = picture_spans(rq.prompt_img_idx, recs, digs);
+            if (!vision_keep && cpu_vit.loaded) {
+                const size_t freed = cpu_vit.release();
+                proto("VISION vit released %.1f MiB", freed / 1048576.0);
+            }
         } else {
             rq.prompt_ids = pg.ids;
             rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
