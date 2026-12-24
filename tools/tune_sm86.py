@@ -93,6 +93,21 @@ CONFIGS = [
      "CPU row prefetch at 16 KiB instead of the profile default"),
     ("sm86_perf0", {"STRATA_SM86_PERF": "0"},
      "canary: every Ampere speed default off at once"),
+    # The plan8 optimization waves' knobs (2026-12): each is a new switch or a new
+    # default-off behaviour; the sweep tells the owner which of them his model and
+    # his card actually like.
+    ("ink_vision_keep", {"STRATA_INK_VISION_KEEP": "1"},
+     "vision weights stay resident instead of being released after the turn (A/B against the release default; no-op without images)"),
+    ("nvfp4_repack_off", {"STRATA_NVFP4_REPACK": "0"},
+     "original NVFP4 kernels without the load-time repack (A/B against the repack default; no-op for non-NVFP4 experts)"),
+    ("mtp_experts_host", {"STRATA_MTP_EXPERTS_HOST": "1"},
+     "the MTP drafter's 512 experts in zero-copy pinned host RAM instead of VRAM (needs --mtp; A/B for VRAM headroom)"),
+    ("basinkv", {"STRATA_BASINKV": "1"},
+     "BasinKV: the resident KV window capped by a VRAM budget (128 MiB default; matters for streamed long-context sessions)"),
+    ("sealkv2", {"STRATA_SEALKV": "1"},
+     "SealKV seal2 rows selected (2.56 bits/value format; the attention dispatch is the follow-up, so today this confirms the no-op)"),
+    ("sealkv3", {"STRATA_SEALKV": "2"},
+     "SealKV seal3 rows selected (3.56 bits/value; same status as sealkv2)"),
 ]
 
 DEFAULT_PROMPT = "Count from 1 to 80, one number per line, and nothing else."
