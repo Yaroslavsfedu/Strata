@@ -3,7 +3,7 @@
 
 The engine is built for one machine now: Linux x86-64, sm_86 (the RTX 3000 /
 Ampere), an AVX2 floor (the previous commits removed every other rank, every
-pre-AVX2 path, and the sm_120 / Blackwell targets).  What is
+pre-AVX2 path).  What is
 left of the build tuning is machine-specific - worker counts, tile sizes and the L2
 window budget all key off the exact silicon - so this script reads the machine first
 and then configures and builds with flags fit for it.  Standard library only; nothing
@@ -560,7 +560,7 @@ inline constexpr int  kPcieGen = {gpu['pcie_gen'] if gpu['pcie_gen'] is not None
 # --------------------------------------------------------------------------------------
 
 def arch_list(arch):
-    # The engine is built for the RTX 3000 (Ampere, sm_86) only; the sm_120 / Blackwell targets are gone.
+    # The engine is built for the RTX 3000 (Ampere, sm_86) only.
     return "86"
 
 
