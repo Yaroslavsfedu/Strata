@@ -207,6 +207,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(batch_direct_slot_test PRIVATE include)
   add_test(NAME batch_direct_slot_test COMMAND batch_direct_slot_test)
 
+  # BasinKV: the KV working set under a hard VRAM budget (host-only policy; the plan resolver asks it for the window)
+  add_executable(basin_kv_test src/core/basin_kv_test.cpp src/core/basin_kv.cpp)
+  target_include_directories(basin_kv_test PRIVATE include)
+  target_compile_features(basin_kv_test PRIVATE cxx_std_17)
+  add_test(NAME basin_kv_test COMMAND basin_kv_test)
+
   add_executable(reference_placement_test tests/core/reference_placement_test.cpp)
   target_include_directories(reference_placement_test PRIVATE include)
   target_compile_features(reference_placement_test PRIVATE cxx_std_17)

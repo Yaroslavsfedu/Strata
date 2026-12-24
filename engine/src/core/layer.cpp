@@ -2,6 +2,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/basin_kv.hpp"
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
@@ -942,13 +943,28 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
+uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8);   // defined below; BasinKV prices the window with it
 KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool with_indexer = true) {
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
-    const QsaKvPlan q = resolve_qsa_kv_plan(max_cells, s.page_size, s.idx_block, g_kv_resident,
-                                            qsa_kv_resident_min(), ring_cells, ring_off, main_off,
-                                            mtp_slim_enabled());
+    int64_t resident = g_kv_resident;
+    int64_t resident_min = qsa_kv_resident_min();
+    if (basin_kv::enabled()) {
+        // BasinKV: the resident window is a VRAM budget priced in this format's per-cell cost.  The budget is the
+        // hard cap over the two knobs it replaces; the sink+window core is its floor (basin_kv.hpp).
+        const bool hyb = g_kv_hybrid && ring_cells <= 0;
+        const uint64_t page = kv_pool_bytes(s, 1, hyb, !hyb && !g_kv_q4 && g_kv_int8);
+        const uint64_t per_cell = s.page_size > 0 && page > 64 ? (page - 64) / (uint64_t) s.page_size : 0;
+        const int64_t cells = basin_kv::resident_cells(max_cells, per_cell);
+        if (cells > 0) {
+            const int64_t win = std::max(resident, resident_min);
+            resident = std::min(win, cells);
+            resident_min = std::min(resident_min, resident);
+        }
+    }
+    const QsaKvPlan q = resolve_qsa_kv_plan(max_cells, s.page_size, s.idx_block, resident, resident_min,
+                                            ring_cells, ring_off, main_off, mtp_slim_enabled());
     return KvPlan{q.mode, q.pages, q.slots, with_indexer ? q.pooled_rows : int64_t{2}};
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
