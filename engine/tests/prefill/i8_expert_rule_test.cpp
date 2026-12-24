@@ -1,6 +1,6 @@
 // i8_expert_rule (include/strata/kernels/i8_expert_rule.hpp): when a prompt layer's expert groups take our own int8 kernels (native_expert_i8).
-// Nothing set: the HIP cards gfx1030 / gfx1031 / gfx1032 take them (groups averaging 256 entries or more, the layout and the device allowing it); every
-// other card keeps MMQ.  STRATA_EXPERT_I8=1 asks for them on any card, =0 goes back to the old kernels on the class.  No GPU, no model.
+// Nothing set: a build without llama.cpp's MMQ (-DSTRATA_MMQ=OFF, this tree) takes them on every card that covers the layer's formats, because MMQ is what
+// they replace; a build with MMQ takes them only when STRATA_EXPERT_I8=1 asks.  =0 goes back to the old kernels.  No GPU, no model.
 #include <cstdio>
 #include <initializer_list>
 
@@ -19,95 +19,40 @@ int main() {
     CHECK(i8_switch_parse("1") == 1);
     CHECK(i8_switch_parse("yes") == 1);
     CHECK(i8_switch_parse("0x") == 0);
-    // the class: exactly the three RDNA2 targets, with or without the feature suffix hipGetDeviceProperties adds
-    CHECK(gfx_arch_is_gfx103x_i8("gfx1030"));
-    CHECK(gfx_arch_is_gfx103x_i8("gfx1031"));
-    CHECK(gfx_arch_is_gfx103x_i8("gfx1032"));
-    CHECK(gfx_arch_is_gfx103x_i8("gfx1031:sramecc-:xnack-"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1034"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1035"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1036"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1100"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1151"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx1201"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx906"));
-    CHECK(!gfx_arch_is_gfx103x_i8("gfx10310"));
-    CHECK(!gfx_arch_is_gfx103x_i8(""));
-    CHECK(!gfx_arch_is_gfx103x_i8(nullptr));   // a CUDA card
-    // nothing set: the class takes them from 256 entries per group, smaller groups and every other card keep today's path
-    CHECK(i8_expert_takes(-1, "gfx1031", 256, true));
-    CHECK(i8_expert_takes(-1, "gfx1030", 4096, true));
-    CHECK(i8_expert_takes(-1, "gfx1032:sramecc-:xnack-", 300, true));
-    CHECK(!i8_expert_takes(-1, "gfx1031", 255, true));
-    CHECK(!i8_expert_takes(-1, "gfx1031", 0, true));
-    CHECK(!i8_expert_takes(-1, "gfx1031", 4096, false));   // a format or a size the kernel does not cover, or a card whose shared memory is too small
-    CHECK(!i8_expert_takes(-1, "gfx1201", 4096, true));    // RDNA4: MMQ / the fused kernels
-    CHECK(!i8_expert_takes(-1, "gfx1100", 4096, true));
-    CHECK(!i8_expert_takes(-1, "gfx1034", 4096, true));
-    CHECK(!i8_expert_takes(-1, nullptr, 4096, true));      // CUDA
-    CHECK(!i8_expert_takes(-1, "", 4096, true));
-    // =0: the way back, on the class and everywhere
-    CHECK(!i8_expert_takes(0, "gfx1031", 4096, true));
-    CHECK(!i8_expert_takes(0, "gfx1030", 100000, true));
-    CHECK(!i8_expert_takes(0, nullptr, 4096, true));
-    // =1: any card that the kernel covers, same size floor
-    CHECK(i8_expert_takes(1, "gfx1201", 256, true));
-    CHECK(i8_expert_takes(1, nullptr, 4096, true));
-    CHECK(i8_expert_takes(1, "gfx1031", 256, true));
-    CHECK(!i8_expert_takes(1, "gfx1201", 255, true));
-    CHECK(!i8_expert_takes(1, "gfx1201", 4096, false));
-    // which of the two reasons: the class default only when the variable is unset
-    CHECK(i8_expert_class_default(-1, "gfx1031"));
-    CHECK(!i8_expert_class_default(1, "gfx1031"));
-    CHECK(!i8_expert_class_default(0, "gfx1031"));
-    CHECK(!i8_expert_class_default(-1, "gfx1201"));
-    CHECK(!i8_expert_class_default(-1, nullptr));
-    // a build without llama.cpp's MMQ: an unset switch reads as 1 on every card, a value the user set is kept; a build with MMQ is the table above
+    // a build without llama.cpp's MMQ: an unset switch reads as 1, a value the user set is kept; a build with MMQ keeps what the user set and leaves unset unset
     CHECK(i8_switch_effective(-1, true) == 1);
     CHECK(i8_switch_effective(0, true) == 0);
     CHECK(i8_switch_effective(1, true) == 1);
     CHECK(i8_switch_effective(-1, false) == -1);
     CHECK(i8_switch_effective(0, false) == 0);
     CHECK(i8_switch_effective(1, false) == 1);
-    {
-        // state {unset, 0, 1} x build {with MMQ, without} x card {RDNA2 gfx1030, gfx1100, Strix gfx1151, R9700 gfx1201, an NVIDIA card}: takes at 4,096 entries, the formats covered
-        const char* const cards[] = {"gfx1030", "gfx1100", "gfx1151", "gfx1201:sramecc-:xnack-", nullptr, ""};
-        for (const char* gcn : cards) {
-            const bool rdna2 = gfx_arch_is_gfx103x_i8(gcn);
-            // with MMQ: unchanged (only RDNA2 by default)
-            CHECK(i8_expert_takes(i8_switch_effective(-1, false), gcn, 4096, true) == rdna2);
-            CHECK(!i8_expert_takes(i8_switch_effective(0, false), gcn, 4096, true));
-            CHECK(i8_expert_takes(i8_switch_effective(1, false), gcn, 4096, true));
-            // without MMQ: on by default everywhere, =0 the way back, =1 as before
-            CHECK(i8_expert_takes(i8_switch_effective(-1, true), gcn, 4096, true));
-            CHECK(!i8_expert_takes(i8_switch_effective(0, true), gcn, 4096, true));
-            CHECK(i8_expert_takes(i8_switch_effective(1, true), gcn, 4096, true));
-            // the size floor and the format check are the same in both builds
-            CHECK(!i8_expert_takes(i8_switch_effective(-1, true), gcn, 255, true));
-            CHECK(!i8_expert_takes(i8_switch_effective(-1, true), gcn, 4096, false));
-            // which reason the engine's start line gives
-            CHECK(i8_expert_class_default(-1, gcn, true));
-            CHECK(!i8_expert_class_default(1, gcn, true));
-            CHECK(!i8_expert_class_default(0, gcn, true));
-            CHECK(i8_expert_class_default(-1, gcn, false) == rdna2);
-            CHECK(i8_expert_class_default(-1, gcn) == rdna2);   // (the old two-argument form)
-        }
-    }
-    // the order of the paths for a layer of a chunk: the fused kernels, then the staged group entry, then int8, then FP16 (a column "fused covers this layer and is on" and one for the staged entry);
-    // the same for a switch left unset in a build without MMQ and for a user-set 1: the int8 kernels get only what nothing faster takes
-    for (const char* gcn : {"gfx1201", "gfx1151", "gfx1100", "", "gfx1030"}) {
-        for (int raw : {-1, 1}) {
-            CHECK(i8_expert_takes(i8_switch_effective(raw, true), gcn, 4096, true));      // the kernel itself would take the layer on every card
-            CHECK(!i8_layer_takes(raw, true, gcn, 4096, true, true, false));              // fused covers the layer and is on: not int8
-            CHECK(!i8_layer_takes(raw, true, gcn, 4096, true, false, true));              // a short chunk the staged group entry takes: not int8
-            CHECK(!i8_layer_takes(raw, true, gcn, 4096, true, true, true));
-            CHECK(i8_layer_takes(raw, true, gcn, 4096, true, false, false));              // what is left: int8
-            CHECK(!i8_layer_takes(raw, true, gcn, 4096, false, false, false));            // a format the kernel does not cover: FP16
-        }
-        CHECK(!i8_layer_takes(0, true, gcn, 4096, true, false, false));                   // the way back
-        CHECK(!i8_layer_takes(-1, false, gcn, 4096, true, true, false));                  // (with MMQ: fused first as well)
-        CHECK(i8_layer_takes(-1, false, gcn, 4096, true, false, false) == gfx_arch_is_gfx103x_i8(gcn));
-    }
+    // which reason the engine's start line gives: the build default only when the variable is unset
+    CHECK(i8_expert_class_default(-1, true));
+    CHECK(!i8_expert_class_default(-1, false));
+    CHECK(!i8_expert_class_default(0, true));
+    CHECK(!i8_expert_class_default(1, true));
+    // the order of the prompt-expert paths for one layer of one chunk: the fused kernels and the staged group entry come first, int8 takes what is left
+    CHECK(i8_order_allows(false, false));
+    CHECK(!i8_order_allows(true, false));
+    CHECK(!i8_order_allows(false, true));
+    CHECK(!i8_order_allows(true, true));
+    // the kernel itself: the size floor (256 entries a group), the format / device check, and the switch
+    CHECK(i8_expert_takes(1, 256, true));                 // asked for, at the floor, a format it covers
+    CHECK(i8_expert_takes(1, 4096, true));
+    CHECK(!i8_expert_takes(1, 255, true));                // a group below the floor keeps today's path
+    CHECK(!i8_expert_takes(1, 0, true));
+    CHECK(!i8_expert_takes(1, 4096, false));              // a format or a size the kernel does not cover
+    CHECK(!i8_expert_takes(0, 4096, true));               // the way back
+    CHECK(!i8_expert_takes(-1, 4096, true));              // unset reaches the kernel only as i8_switch_effective's 1
+    // the whole question for one layer of one chunk: a build without MMQ (unset reads as 1) and a build with it
+    CHECK(i8_layer_takes(-1, true, 4096, true, false, false));     // nothing faster takes the layer: int8
+    CHECK(!i8_layer_takes(-1, true, 4096, true, true, false));     // the fused kernels cover the layer
+    CHECK(!i8_layer_takes(-1, true, 4096, true, false, true));     // the staged group entry takes it
+    CHECK(!i8_layer_takes(-1, true, 4096, false, false, false));   // a format the kernel does not cover: FP16
+    CHECK(!i8_layer_takes(-1, true, 255, true, false, false));     // below the floor
+    CHECK(!i8_layer_takes(0, true, 4096, true, false, false));     // the way back
+    CHECK(!i8_layer_takes(-1, false, 4096, true, false, false));   // a build with MMQ, unset: not int8 by default
+    CHECK(i8_layer_takes(1, false, 4096, true, false, false));     // =1 asks for it in a build with MMQ too
     // the few-rows route: the limit (STRATA_I8_FEWROWS: not set = the class default, 0 = off, N = N rows per expert)
     CHECK(i8_fewrows_limit(nullptr, 10) == 10);
     CHECK(i8_fewrows_limit("", 8) == 8);

@@ -19,7 +19,6 @@
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>

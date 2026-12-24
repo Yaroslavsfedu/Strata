@@ -36,17 +36,12 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/mmvq_wide_exact.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm86_series.hpp"
-#include "strata/core/rdna23_opt.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -54,7 +49,6 @@
 #include "q8_1_il.cuh"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_tc_exact_contract.hpp"
-#include "strata/kernels/grid_pad.hpp"
 #include "strata_ampere_i8.cuh"
 #include "strata_pascal_dp4a.cuh"
 
@@ -83,12 +77,6 @@
 #include "strata/kernels/q6k_tc_exact_contract.hpp"
 
 namespace strata::kernels {
-
-bool rdna_q6k_enabled();
-bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 namespace {
 
@@ -1396,7 +1384,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //   sm_120 (RTX 5090, BW-6a, STRATA_Q80_ROWS1=1, opt-in): every shape the one-row kernel exists for (n_in / 32 >= 4 blocks per
 //     iteration); the gains are in the 2-6 column table of q8_gemv_bench (phaseA-tests/bw/RESULTS-BW-C.md).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per device
+int dev_class() {   // 2 = sm_86, 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -1406,8 +1394,6 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per devic
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6)
             c = 2;
-        else if (major == 12 && minor == 0)
-            c = 3;
         (void) cudaGetLastError();
         cls[dev] = c + 1;
     }
@@ -1424,12 +1410,7 @@ bool q8_0_rows1(int n_in, int n_out) {
             return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
         }();
         if (env == 0) return false;
-        const int c = dev_class();
-        static const bool sm120_rows1 = [] {   // BW-6a: opt-in until the engine A/B is read
-            const char* v = std::getenv("STRATA_Q80_ROWS1");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
-        return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) || (c == 3 && sm120_rows1);
+        return dev_class() == 2 && n_out >= 2048;
     }
 }
 
@@ -1719,7 +1700,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         return false;
     } else {
         if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-            if (!strata::core::rdna23_active() && !strata::core::r9700_q4_active()) return false;
+            return false;   // the B6 Q8_0 route was measured on the AMD cards only; this build never takes it
         }
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
@@ -1886,7 +1867,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>,
-            dim3(grid_pad(blocks, WARP * NW)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
+            dim3((blocks)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                    (const typename F::Block*) nullptr, (float*) nullptr);
         return;
     }
@@ -1901,7 +1882,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
-        const dim3 grid(grid_pad(unsigned(n_out), WARP * WARPS));
+        const dim3 grid((unsigned(n_out)));
         if (s26_tsum_on())
             launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>,
                 grid, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
@@ -1911,7 +1892,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return;
     }
     constexpr int ROWS = 2;
-    const dim3 grid(grid_pad(unsigned((std::size_t(n_out) + ROWS - 1) / ROWS), WARP * WARPS));
+    const dim3 grid((unsigned((std::size_t(n_out) + ROWS - 1) / ROWS)));
     if (s26_tsum_on())
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>,
             grid, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
@@ -2813,10 +2794,10 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_small_mmvq_kernel<Weight, Qi, true><<<grid_pad(blocks, WARP * WARPS), threads, 0, s>>>(
+        native_small_mmvq_kernel<Weight, Qi, true><<<(blocks), threads, 0, s>>>(
             w, x, y, n_in, n_out);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<grid_pad(unsigned(n_out), WARP * WARPS), threads, 0, s>>>(
+        native_small_mmvq_kernel<Weight, Qi, false><<<(unsigned(n_out)), threads, 0, s>>>(
             w, x, y, n_in, n_out);
     }
     launch_check();
@@ -4159,7 +4140,6 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q5KTraits)
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4172,9 +4152,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q5_k_mmvq_kernel<true><<<grid_pad(blocks, WARP * WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<true><<<(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q5_k_mmvq_kernel<false><<<grid_pad(unsigned(n_out), WARP * WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<false><<<(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -4356,7 +4336,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
-    if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(IQ4XSTraits)
     if (ncols > 1) {
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4415,7 +4394,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q4KTraits)
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4460,7 +4438,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
-    if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4532,7 +4509,7 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
                       cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
-    const unsigned grid = grid_pad(unsigned(2 * n_out), WARP * WARPS);
+    const unsigned grid = (unsigned(2 * n_out));
     if (s26_tsum_on())
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<grid, threads, 0, s>>>(
             w1, x, y1, n_in, n_out, w2, y2);
@@ -4582,7 +4559,6 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
-    if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     if (q8_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_TC_EXACT=1|2 (0-ULP)
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -4800,7 +4776,6 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 21:
-        if (rdna_kq_mmvq(21, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 19: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

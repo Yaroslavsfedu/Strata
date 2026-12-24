@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // include/strata/core/kqp_cuda.hpp - Per-device CUDA scalar K-quant prompt & C1/verify decode switch
-// for NVIDIA Ampere (sm_86), Ada (sm_89) and Blackwell (sm_120) discrete GPUs.
+// for NVIDIA Ampere (sm_86) discrete GPUs.
 //
 //   STRATA_KQP_CUDA unset / 0       OFF (default): the existing code paths run byte-identically.
 //   STRATA_KQP_CUDA=1               EXACT mode: 0-ULP bit-exact C1/verify decode optimizations
@@ -27,10 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(HIP_VERSION) && \
-    !defined(STRATA_USE_HIP) && !defined(STRATA_ENABLE_HIP) && !defined(GGML_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(STRATA_ENABLE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && \
-    (defined(__CUDACC__) || defined(CUDART_VERSION) || defined(CUDA_VERSION))
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>)
 #define STRATA_KQP_CUDA_HAS_RUNTIME 1
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
@@ -44,7 +41,7 @@ namespace strata::core {
 constexpr uint64_t kKqpCudaGiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kKqpCudaMinVramBytes = 7ULL * kKqpCudaGiB;
 constexpr int kKqpCudaMinSMs = 28;
-constexpr int kKqpCudaMinSmemOptIn = 98304;  // 96 KiB (sm_86 / sm_89 / sm_120 provide 99 KiB)
+constexpr int kKqpCudaMinSmemOptIn = 98304;  // 96 KiB (sm_86 provides 99 KiB)
 
 inline bool kqp_cuda_env_truthy(const char* v) {
     if (!v || !v[0]) return false;
@@ -79,10 +76,10 @@ inline KqpCudaRequest kqp_cuda_request() {
         std::getenv("STRATA_KQP_CUDA_FAST"));
 }
 
-/// Pure per-card capability check: discrete NVIDIA sm_86 or sm_89 with sufficient SMs, VRAM, and opt-in SMEM.
+/// Pure per-card capability check: discrete NVIDIA sm_86 with sufficient SMs, VRAM, and opt-in SMEM.
 inline bool kqp_cuda_card_props_ok(int major, int minor, int integrated, uint64_t total_mem,
                                    int mp_count, int smem_optin) {
-    const bool cc_ok = major == 8 && (minor == 6 || minor == 9);
+    const bool cc_ok = major == 8 && minor == 6;
     return cc_ok && integrated == 0 && mp_count >= kKqpCudaMinSMs &&
            total_mem >= kKqpCudaMinVramBytes && smem_optin >= kKqpCudaMinSmemOptIn;
 }
@@ -113,7 +110,7 @@ inline bool card_ok(int dev) {
         if (!ok && kqp_cuda_request().explicit_req) {
             std::fprintf(stderr,
                          "strata: STRATA_KQP_CUDA refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
-                         "requires discrete CUDA sm_86 / sm_89 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
+                         "requires discrete CUDA sm_86 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
                          dev, got ? p.name : "?", maj, min, got ? p.multiProcessorCount : 0,
                          got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kKqpCudaGiB) : 0.0,
                          eff_optin, got && p.integrated ? "integrated" : "discrete", kKqpCudaMinSMs);

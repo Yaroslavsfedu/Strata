@@ -12,8 +12,8 @@
 namespace strata::kernels::cpu {
 
 /// Q4_K (12), Q5_K (13), Q6_K (14), Q5_1 (7) and Q8_0 (8): the formats the AVX-512 rows cover.
-/// `direct` (STRATA_RDNA23's CPU rows, native_expert.cpp passes rdna23_cpu_active()): the one- and two-token direct rows and the Q8_0 gate/up, Q4_K
-/// down, Q5_K / Q6_K rows.  The wide-ISA file does not read the switch itself (#795).
+/// `direct` (the one- and two-token direct rows and the Q8_0 gate/up, Q4_K down, Q5_K / Q6_K rows).  The wide-ISA file does
+/// not read the switch itself (#795).
 bool kq512_supported(int ggml_type) noexcept;
 
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.  Q4_K / Q5_K / Q6_K / Q8_0; any `nt`.

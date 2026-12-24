@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
-// include/strata/kernels/megakernel.hpp - Per-layer persistent GDN dense chain for RDNA3/4 (STRATA_MEGAKERNEL=1):
+// include/strata/kernels/megakernel.hpp - Per-layer persistent GDN dense chain (STRATA_MEGAKERNEL=1):
 //   q8_1 input quantization -> Q8_0 qkv + z projections + a/b gates -> conv1d + L2 norm -> GDN recurrence + output norm
-//   + q8_1 image -> Q8_0 out projection, in one persistent kernel with CU-count-aware grid sizing and WDDM-safe
-//   wall_clock64() spin guards (rdna3_wddm_guard.hpp).
+//   + q8_1 image -> Q8_0 out projection, in one persistent kernel with CU-count-aware grid sizing and
+//   wall_clock64() spin guards.
 #pragma once
 
 #include <cstdint>

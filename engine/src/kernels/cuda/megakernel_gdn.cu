@@ -1,13 +1,12 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
-// src/kernels/cuda/megakernel_gdn.cu - Per-layer persistent GDN dense chain for RDNA3/4 (STRATA_MEGAKERNEL=1).
+// src/kernels/cuda/megakernel_gdn.cu - Per-layer persistent GDN dense chain (STRATA_MEGAKERNEL=1).
 // Ported from MIT Strata-rdna3 (nicejunjie/Strata-rdna3) with CU-count-safe persistent grid sizing (12..96 CUs)
-// and WDDM-safe 150 ms wall_clock64() spin guards (rdna3_wddm_guard.hpp).
+// and wall_clock64() spin guards.
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
-#include "strata/kernels/rdna3_wddm_guard.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

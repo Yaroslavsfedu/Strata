@@ -21,8 +21,6 @@
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
 #include "strata/kernels/vhead_bitplane.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/r9700_q4.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -942,16 +940,6 @@ bool vhead_bitplane_enabled() {
     }();
     if (env == 0) return false;
     if (env == 1) return vhead_bitplane_supported();
-    // Auto-enable under STRATA_KQP_R9700=1 or STRATA_KQP_STRIX=1 (0-ULP exact 2-stage WMMA bit-plane argmax).
-    if ((strata::core::kqp_r9700_active() || strata::core::kqp_strix_active()) &&
-        strata::core::kqp_amd_head() && vhead_bitplane_supported()) {
-        return true;
-    }
-    // Auto-enable under STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201, >=30 GiB).
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", true) &&
-        vhead_bitplane_supported()) {
-        return true;
-    }
 #ifdef STRATA_RTX30_CUDA
     // Auto-enable at head load under STRATA_RTX30_Q4=1 / _EXACT=1 on >=28 GiB sm_86 cards (RTX A6000 48 GB);
     // 24 GiB sm_86 cards (RTX 3090 / 3090 Ti) lazily enable via NativeHead::ensure_bitplane() only when 100% resident.

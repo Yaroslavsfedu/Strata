@@ -1,11 +1,10 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 //
-// include/strata/core/kqp_switches.hpp - opt-in switch helpers for kquants parallel (Metal & consumer spill/tiers).
+// include/strata/core/kqp_switches.hpp - opt-in switch helpers for the VRAM-constrained spill / residency tiers.
 //
 // Contract (AGENT-RULES-GPU.md §§1-2):
-//   - Both master switches are OFF by default (unset or "0" preserves stock behavior byte-for-byte).
-//   - STRATA_KQP_METAL=1 (+ STRATA_KQP_METAL_EXACT=1): Apple Metal M-series kquant C1, prompt & parallel batching.
+//   - The master switch is OFF by default (unset or "0" preserves stock behavior byte-for-byte).
 //   - STRATA_KQP_SPILL=1 (+ STRATA_KQP_SPILL_EXACT=1): VRAM-constrained (8 GB / 16 GB) hot-set protection & offload.
 //   - Device/card matching is checked explicitly; unsupported devices refuse cleanly without crash or wrong answers.
 #pragma once
@@ -29,28 +28,6 @@ inline bool kqp_env_on(const char* name) noexcept {
 inline bool kqp_env_set(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0';
-}
-
-// ---- Apple Metal M-series kquant optimizations ----
-inline bool kqp_metal_enabled() noexcept {
-    return kqp_env_on("STRATA_KQP_METAL");
-}
-
-inline bool kqp_metal_exact() noexcept {
-    return kqp_env_on("STRATA_KQP_METAL_EXACT") || kqp_env_on("STRATA_EXACT");
-}
-
-inline bool kqp_metal_fast() noexcept {
-    return kqp_metal_enabled() && !kqp_metal_exact();
-}
-
-/// Match real Apple Silicon M-series GPUs (e.g. "Apple M1...", "Apple M4...", "Apple M5 Max").
-inline bool kqp_metal_device_ok(const std::string& device_name) noexcept {
-    return device_name.rfind("Apple M", 0) == 0;
-}
-
-inline bool kqp_metal_active_for(const std::string& device_name) noexcept {
-    return kqp_metal_enabled() && kqp_metal_device_ok(device_name);
 }
 
 // ---- VRAM-constrained consumer spill / residency optimizations (8 GB / 16 GB tiers) ----

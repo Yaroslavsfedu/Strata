@@ -3,7 +3,6 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 
 
 #include <cublas_v2.h>

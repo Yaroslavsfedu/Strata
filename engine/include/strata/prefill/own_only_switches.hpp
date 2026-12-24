@@ -5,7 +5,7 @@
 // and an RTX PRO 5000 (sm_120) one layer runs 1.7 .. 1.8x faster than MMQ at 300 .. 2,048 tokens and 1.33 / 1.17x (A4000) and 1.11 / 1.04x (RTX PRO 5000) faster at 8,192 / 20,000 tokens, while the int8 kernels
 // that such an engine would otherwise run for these layers are 1.2 .. 1.4x faster than MMQ below 1,024 tokens and 0.46 .. 0.51x (about twice as slow) from 8,192 tokens up; the error against the FP32 reference
 // is the same for all three (3,000 sampled pairs at 8,192 / 16,384 / 20,000 tokens).  The kernel reads the switch only behind its own compute-capability-8 check (moe_fused_iq.cu, dev_info),
-// so a CUDA card below sm_80 is unchanged; STRATA_PF_FUSED_Q2N=0 takes it back.  HIP: the gfx12 Q2_0 kernel is already the default there (kGfx12PromptDefaultsOn), so the HIP list does not carry it.
+// so a CUDA card below sm_80 is unchanged; STRATA_PF_FUSED_Q2N=0 takes it back.
 // No GPU, no model; own_only_switches_test checks it.
 #pragma once
 

@@ -4,7 +4,6 @@
 #include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/per_device_flag.hpp"

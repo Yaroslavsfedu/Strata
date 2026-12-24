@@ -3,13 +3,10 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/kqp_parallel.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -1822,7 +1819,7 @@ bool pre75_slots_on() {
         if (b != nullptr && std::atoi(b) != 0) return true;
         const char* w = std::getenv("STRATA_QSA_ATTN_BATCH64");
         if (w != nullptr && w[0] != '\0') return w[0] == '1' && w[1] == '\0';
-        return strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
+        return strata::core::kqp_parallel_active();
     }();
     return on;
 }
@@ -2296,8 +2293,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
         if (!v || !*v) {
-            if (strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())
-                return true;
+            if (strata::core::kqp_parallel_active()) return true;
         }
         return strata::program::batch_window_planner::qsa_attn_batch64_wanted(
             v && v[0] == '1' && v[1] == '\0', strata::program::batch_window_planner::planner_enabled());

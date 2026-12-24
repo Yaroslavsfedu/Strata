@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <istream>
 #include <optional>
 #include <string>
@@ -69,12 +70,49 @@ uint64_t zfs_arc_reclaimable_bytes(const std::string& path = "/proc/spl/kstat/zf
 
 /// The RAM in CMA pages, in pages, from a /proc/zoneinfo text: the sum of every zone's `cma` line.  Only movable allocations may
 /// use those pages (free, or holding page cache: MemAvailable counts both), so a long-term pin (cudaHostAlloc, cudaHostRegister)
-/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0 (strata/core/gfx12_chunk.hpp
-/// prefill_pinnable_mib).  0 when no zone has the line (a kernel without CMA) or one is malformed.
+/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0.  0 when no zone has the line
+/// (a kernel without CMA) or one is malformed.
 uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo);
 /// The same in bytes from the files: the zones' pages times the page size, or meminfo's CmaTotal when that is larger (absent
 /// files = 0: not Linux).
 uint64_t cma_total_bytes(const std::string& zoneinfo_path = "/proc/zoneinfo", const std::string& meminfo_path = "/proc/meminfo");
+
+/// The prompt-chunk ceiling guard (#2090) steps the ceiling down when the extra loan does not fit: 32768 -> 16384 -> 8192.
+inline int64_t prefill_chunk_step_down(int64_t ceiling) noexcept { return ceiling > 16384 ? 16384 : 8192; }
+
+/// Host RAM reserve (MiB) kept free by the #2090 prompt-chunk RAM guard (#6687).
+/// - STRATA_PREFILL_RAM_RESERVE_MIB: explicit override in MiB (>= 0) when set.
+/// - Default: 6144 MiB when --resident-experts will pin experts after this check (#2090),
+///   or 3072 MiB when experts are not pinned in RAM so 64 GB desktops keep 16K/32K chunks safely (#6687).
+inline uint64_t prefill_ram_reserve_mib(const char* env, bool resident_cpu_experts) noexcept {
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end != env && *end == '\0' && v >= 0) return static_cast<uint64_t>(v);
+    }
+    return resident_cpu_experts ? 6144ull : 3072ull;
+}
+
+/// RAM (MiB) the #2090 guard counts for the extra cache slots a bigger chunk lends (`extra_mib` = slots x the biggest expert blob).
+/// With --resident-experts the lent slots' experts are pinned copies in RAM (the case #2090 was about): the whole extra counts.
+/// Without it they come from the expert arena / file pages that are already resident or reclaimable, and the guard's estimate was 2.4x to 25x too high.
+/// Half of the estimate stays counted (the worst measured ratio, 0.42), together with the reserve of prefill_ram_reserve_mib.
+inline uint64_t prefill_loan_ram_mib(uint64_t extra_mib, bool resident_cpu_experts) noexcept {
+    return resident_cpu_experts ? extra_mib : extra_mib / 2;
+}
+
+/// The RAM (MiB) the #2090 guard compares its estimate with.  What a bigger chunk adds is pinned (the stages' hand-off and PLE row
+/// buffers are cudaHostAlloc'd, the lent slots' experts sit in pinned RAM), and a long-term pin never stays on a CMA page (the kernel
+/// moves the page out first), but MemAvailable counts the CMA pages that are free and the page cache that sits in them.  So the figure
+/// is `avail_mib` (the sample's smallest term: MemAvailable, a cgroup's room or the operator's cap), at most MemAvailable less every
+/// CMA page: a floor where other programs' anonymous memory sits in CMA pages, the side to err on for a guard that only decides
+/// whether to go above 8192.  No CMA pages: `avail_mib` as before.  `mem_available_mib` 0 (unknown) stands for `avail_mib`.
+inline uint64_t prefill_pinnable_mib(uint64_t avail_mib, uint64_t mem_available_mib, uint64_t cma_mib) noexcept {
+    if (cma_mib == 0) return avail_mib;
+    const uint64_t base = mem_available_mib > 0 ? mem_available_mib : avail_mib;
+    const uint64_t pinnable = base > cma_mib ? base - cma_mib : 0;
+    return pinnable < avail_mib ? pinnable : avail_mib;
+}
 
 /// One group's reclaimable file cache from its memory.stat text (v2 names, or v1's total_* names), each less the dirty
 /// and writeback pages and never more than `current`:

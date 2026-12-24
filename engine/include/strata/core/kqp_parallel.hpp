@@ -5,7 +5,7 @@
 // (owner/gpu-kquantsparallel: STRATA_KQP_PARALLEL=1, OFF by default).
 //
 //   STRATA_KQP_PARALLEL unset/0     OFF (stock code paths run byte-identically).
-//   STRATA_KQP_PARALLEL=1           ON in EXACT mode on matched CUDA sm_80+ discrete GPUs (sm_86, sm_89, sm_120):
+//   STRATA_KQP_PARALLEL=1           ON in EXACT mode on the matched CUDA sm_86 discrete GPU:
 //                                   greedy temp=0 output 100% identical to switch OFF on short + 8K+ prompts.
 //   STRATA_KQP_PARALLEL_EXACT=1     Explicit EXACT mode (also overrides STRATA_KQP_PARALLEL_FAST=1).
 //   STRATA_KQP_PARALLEL_FAST=1      Opt-in FAST mode (requires STRATA_KQP_PARALLEL=1 and _EXACT unset/0).
@@ -24,8 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
-    (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
 #define STRATA_KQP_PARALLEL_CUDA_BUILT 1
 #else
@@ -75,10 +74,9 @@ inline KqpParallelRequest kqp_parallel_request() {
     return r;
 }
 
-/// Pure card capability guard: discrete CUDA sm_80+ (Ampere sm_86, Ada sm_89, Blackwell sm_120) with >= 6 GiB VRAM.
+/// Pure card capability guard: the discrete CUDA sm_86 card with >= 6 GiB VRAM.
 inline bool kqp_parallel_card_props_ok(int cc_major, int cc_minor, int integrated, uint64_t total_mem, int sm_count) {
-    (void) cc_minor;
-    return cc_major >= 8 && integrated == 0 && sm_count > 0 && total_mem >= (6ULL << 30);
+    return cc_major == 8 && cc_minor == 6 && integrated == 0 && sm_count > 0 && total_mem >= (6ULL << 30);
 }
 
 namespace kqp_parallel_detail {
@@ -100,7 +98,7 @@ inline bool device_ok(int dev) {
             if (!ok) {
                 std::fprintf(stderr,
                              "strata: STRATA_KQP_PARALLEL refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %s): "
-                             "requires discrete CUDA sm_80+ GPU (>=6 GiB); running stock path\n",
+                             "requires discrete CUDA sm_86 GPU (>=6 GiB); running stock path\n",
                              dev, got ? p.name : "?", got ? p.major : 0, got ? p.minor : 0,
                              got ? p.multiProcessorCount : 0,
                              got ? static_cast<double>(p.totalGlobalMem) / 1073741824.0 : 0.0,
@@ -143,7 +141,7 @@ inline int current_device() {
 
 }  // namespace kqp_parallel_detail
 
-/// Per-device check: true iff STRATA_KQP_PARALLEL is requested AND `dev` passes the CUDA sm_80+ guard.
+/// Per-device check: true iff STRATA_KQP_PARALLEL is requested AND `dev` passes the CUDA sm_86 guard.
 inline bool kqp_parallel_active_dev(int dev) {
     if (kqp_parallel_request().mode <= 0) return false;
     return kqp_parallel_detail::device_ok(dev);

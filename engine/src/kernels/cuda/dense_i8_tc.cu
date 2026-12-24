@@ -20,9 +20,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm86_series.hpp"
 #include "strata/core/kqp_cuda.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
-#include "strata/core/r9700_q4.hpp"
 #include "strata/program/batch_window_planner.hpp"
 
 #include <cuda_fp16.h>

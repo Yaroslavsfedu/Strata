@@ -5,12 +5,9 @@
 #include "strata/core/sm86_series.hpp"   // prompt_attn_imma_default
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/halo_env.hpp"
-#include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "../../backends/cuda/schedule_scope.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/prefill/rtx30_pf_exp.hpp"
@@ -18,7 +15,6 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -37,12 +33,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
-
-// The gfx12 matrix-core prompt attention (STRATA_HIP_WMMA) with nothing set: on in a Linux build (kGfx12PromptDefaultsOn), and on Windows too in the
-// HIP Qwen4-35B-A3B (q4_lite) build.  Measured on a Windows R9700, b1 tree, 3 rounds: Ultra 4K / 16K prompts 2,099 / 2,257 -> 2,501 / 3,039 tok/s,
-// Balanced 2,264 / 2,407 -> 2,681 / 3,190, decode unchanged; golden (36 probes, 5,760 tokens vs BF16) within the WMMA margins (R9700-DEC, 2026-12-16).
-// STRATA_HIP_WMMA=0 still turns it off.  Every other build reads kGfx12PromptDefaultsOn as before.
-#define STRATA_PA_GFX12_DEFAULT strata::core::kGfx12PromptDefaultsOn
 
 // The Volta (sm_70) prompt-attention kernels (m8n8k4, further down) are compiled into the experimental CUDA build
 // (STRATA_EXPERIMENTAL_SM60) and into strata-q4-lite's packages that carry an sm_70 image (its CMake defines

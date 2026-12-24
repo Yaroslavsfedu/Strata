@@ -1,11 +1,13 @@
-// include/strata/core/r9700_q4_draft.hpp - STRATA_R9700_Q4 drafter switches for main `strata` GGUF engine
-// on Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >= 30 GiB discrete VRAM).
+// include/strata/core/r9700_q4_draft.hpp - the drafter switches of the KQP CUDA path for the main `strata` GGUF engine.
 //
-// The request is r9700_q4_resolve (strata/core/r9700_q4.hpp): unset = exact on a validated R9700 (default), =0 off (the
-// stock path unchanged), =1 fast, =1 + STRATA_R9700_Q4_EXACT=1 exact. Every other card: refused (silently for the default).
+// The mechanism keeps the name it was born with, but on this tree it has one gate: STRATA_KQP_CUDA=1 on a discrete
+// NVIDIA sm_86 card (strata/core/kqp_cuda.hpp), a wide window (kWindowMaxT >= 16) and STRATA_UBTREE=1 turn on the
+// lossless C1 DFlash2 + GPU SAM + Tree16 drafter; STRATA_KQP_CUDA_EXACT=1 keeps its exact mode.  Everything else
+// takes the stock path byte-for-byte.
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,103 +16,63 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "strata/core/halo_env.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/kernels/window_limits.hpp"
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
-#include "strata/kernels/gfx_arch.hpp"
-#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
-    (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
-#include <cuda_runtime.h>
-#include "strata/core/kqp_cuda.hpp"
 #define STRATA_R9700_DRAFT_CUDA_BUILT 1
 #endif
 
 namespace strata::core {
 
-inline bool r9700_q4_draft_env(const char* name) { return halo_env_truthy(std::getenv(name)); }
+/// The off/on reading every switch here shares: off is unset, empty, "0", "false", "off", "no" (any case);
+/// on is anything else.
+inline bool kqp_draft_env_truthy(const char* v) {
+    if (v == nullptr || v[0] == '\0') return false;
+    char b[8] = {};
+    size_t n = 0;
+    for (; v[n] != '\0' && n < sizeof b - 1; ++n) b[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(v[n])));
+    if (v[n] != '\0') return true;   // longer than any of the off words
+    return !(std::strcmp(b, "0") == 0 || std::strcmp(b, "false") == 0 || std::strcmp(b, "off") == 0 || std::strcmp(b, "no") == 0);
+}
 
-inline bool r9700_q4_draft_requested() { return r9700_q4_request().mode != 0; }
+inline bool r9700_q4_draft_env(const char* name) { return kqp_draft_env_truthy(std::getenv(name)); }
 
-
-/// True iff the R9700 path is requested on a validated R9700 (HIP), STRATA_KQP_R9700 / STRATA_KQP_STRIX is active on
-/// its validated AMD HIP card, OR STRATA_KQP_CUDA=1 is active on a wide (kWindowMaxT >= 16) discrete NVIDIA
-/// sm_86 / sm_89 / sm_120 GPU (lossless C1 DFlash2 + GPU SAM + Tree16).
+/// True iff the KQP CUDA drafter is on: a wide-window build, STRATA_KQP_CUDA active on a discrete sm_86 card,
+/// and STRATA_UBTREE set (lossless C1 DFlash2 + GPU SAM + Tree16).
 inline bool r9700_q4_draft_active() {
+#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
     static const bool on = [] {
-        if (kqp_amd_active()) return true;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (!r9700_q4_draft_requested()) return false;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
-            (void)cudaGetLastError();
-            if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: no HIP device\n");
-            return false;
-        }
-        for (int d = 0; d < n && d < 64; ++d) {
-            if (!r9700_q4_draft_card(d)) {
-                cudaDeviceProp p{};
-                const bool got = cudaGetDeviceProperties(&p, d) == cudaSuccess;
-                if (!got) (void)cudaGetLastError();
-                if (r9700_q4_request().explicit_req)   // the unset default is refused silently
-                std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: device %d (%s, %d MPs, %.1f GiB, %s) "
-                                     "is not a Radeon AI PRO R9700 (gfx1201, 64 CUs/32 WGPs, >=30 GiB discrete)\n",
-                             d, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                             got ? static_cast<double>(p.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0) : 0.0,
-                             got && p.integrated ? "integrated" : "discrete");
-                return false;
-            }
-        }
-        return true;
-#elif defined(STRATA_R9700_DRAFT_CUDA_BUILT)
-        if (r9700_q4_request().explicit_req) {
-            std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
-        }
-        return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active() && halo_env_truthy(std::getenv("STRATA_UBTREE"));
-#else
-        if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
-        return false;
-#endif
+        return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active() &&
+               kqp_draft_env_truthy(std::getenv("STRATA_UBTREE"));
     }();
     return on;
+#else
+    return false;
+#endif
 }
 
 inline bool r9700_q4_draft_exact() {
 #if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
     static const bool e = r9700_q4_draft_active() && kqp_cuda_exact();
 #else
-    static const bool e = kqp_amd_exact() || (r9700_q4_draft_active() && r9700_q4_request().mode == 1);
+    static const bool e = false;
 #endif
     return e;
 }
 
-/// The KQP switches' share of the drafter gates above: false whenever every KQP switch is off, so a check written
-/// `<its 0.2.33 form> || kqp_draft_active()` is the 0.2.33 check by default.  CUDA builds: STRATA_KQP_CUDA (wide build,
-/// STRATA_UBTREE); HIP and the rest: STRATA_KQP_R9700 / STRATA_KQP_STRIX on their card.
-inline bool kqp_draft_active() {
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
-    return r9700_q4_draft_active();
-#else
-    return kqp_amd_active();
-#endif
-}
+/// The KQP switches' share of the drafter gates above: false whenever the KQP switch is off, so a check written
+/// `<its 0.2.33 form> || kqp_draft_active()` is the 0.2.33 check by default.
+inline bool kqp_draft_active() { return r9700_q4_draft_active(); }
 
-inline bool kqp_draft_exact() {
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
-    return r9700_q4_draft_exact();
-#else
-    return kqp_amd_exact();
-#endif
-}
+inline bool kqp_draft_exact() { return r9700_q4_draft_exact(); }
 
 inline bool r9700_q4_draft_part(const char* name, bool def_on = true) {
     if (!r9700_q4_draft_active()) return false;
     const char* v = std::getenv(name);
     if (!v || !*v) return def_on;
-    return halo_env_truthy(v);
+    return kqp_draft_env_truthy(v);
 }
 
 

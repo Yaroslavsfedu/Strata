@@ -37,8 +37,6 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/core/nv8211.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <atomic>
 

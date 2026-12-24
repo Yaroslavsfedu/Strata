@@ -8,8 +8,6 @@
 #include "strata/prefill/gdn_probe.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_fp8.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/prefill/rtx30_pf_exp.hpp"
@@ -20,7 +18,6 @@
 #include "strata/core/nv8211.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/device_error_exit.hpp"
-#include "strata/core/halo_q4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

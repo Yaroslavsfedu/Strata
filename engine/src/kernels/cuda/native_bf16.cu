@@ -4,7 +4,6 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #if __has_include("strata/core/kqp_cuda.hpp")
 #include "strata/core/kqp_cuda.hpp"
@@ -15,7 +14,6 @@
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
-#include "strata/kernels/grid_pad.hpp"
 
 #include <cuda_runtime.h>
 #include <atomic>
@@ -81,7 +79,7 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast, int n_out) {
-    if (blockIdx.x >= unsigned(n_out)) return;   // grid_pad's empty blocks
+    if (blockIdx.x >= unsigned(n_out)) return;   // defensive: the grid is exactly n_out blocks
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -1418,7 +1416,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N), N, 0, st>>>( \
+    bf16_f32_mmvf_kernel<N><<<(unsigned(n_out)), N, 0, st>>>( \
         x, w, y, (int) n_in, mmvf_fast(), (int) n_out); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
@@ -1442,7 +1440,7 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
                               void* stream) {
     // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
     // up to 8 rows per launch
-    const int step = (STRATA_VERIFY_MAX_T >= 16 && strata::core::r9700_q4_bf16_cols16()) ? 16 : 8;
+    const int step = 8;
     for (int c0 = 0; c0 < ncols; c0 += step) {
         const int nc = ncols - c0 < step ? ncols - c0 : step;
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);

@@ -9,7 +9,6 @@
 //   gr_upmix_parity --bench    and the timings of the pair and the fused kernel at T = 2048 / 8192 / 32768
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>

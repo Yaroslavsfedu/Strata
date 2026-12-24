@@ -29,14 +29,8 @@
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/fused_tq_default.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/kqp_cuda.hpp"
-#include "strata/core/rdna23_opt.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/gfx12_platform_defaults.hpp"
 
 
 #include <cuda_fp16.h>
@@ -3903,9 +3897,9 @@ bool gfx12_iq2s_default() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ2S");
         const char* all = std::getenv("STRATA_PF_FUSED");
-        // ON by default on gfx12 (owner decision 11-01, amd-q RESULTS.md section 12; the quick quality suite lost 2 of 19 tasks with it on, the full suite
+        // ON by default (owner decision 11-01; the quick quality suite lost 2 of 19 tasks with it on, the full suite
         // decided).  STRATA_PF_FUSED_IQ2S=0 turns it off, as does STRATA_PF_FUSED=0.
-        return strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
+        return !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
     }();
     return on;
 }
@@ -3919,7 +3913,7 @@ static bool gfx12_iq2x_default() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ2X");
         const char* all = std::getenv("STRATA_PF_FUSED");
-        return strata::core::kGfx12PromptDefaultsOn && !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
+        return !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
     }();
     return on;
 }
@@ -4179,7 +4173,7 @@ bool native_supported(int gu_type, int d_type) {
     // AMD-Q (owner decision 10-31): the IQ2_S and IQ4_XS gate/up layers too (the IQ3_S pack's 21 layers that kept MMQ), Linux only like the Q2_0 entry.
     // R9700 (p620, IQ3_S, serve, 3 interleaved pairs): prompt 2K +9.7%, 8K +12.2%, 32K +8.8%; first-token KL against the MMQ default 0.017 (29 prompts of
     // 1,025 tokens, top-1 28 of 29), the answers are not the MMQ bytes.  STRATA_PF_FUSED_IQ2S=0 turns it off; STRATA_PF_FUSED=0 turns all fused kernels off.
-    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn) &&
+    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && gu_type != T_Q2_0 &&
         !(gfx12_iq2s_default() && (gu_type == T_IQ2_S || gu_type == T_IQ4_XS))
 #if defined(__HIPCC__)
         && !(gfx12_iq2x_default() && (gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS))   // (0.2.15, Linux gfx12: above)
