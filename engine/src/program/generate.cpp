@@ -185,6 +185,7 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/spec/linear_draft_plan.hpp"
 #include "strata/spec/draft_ledger.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/suffix_corpus.hpp"
 #include "strata/spec/bw_deep_spec.hpp"
 #include "strata/spec/draft_copy.hpp"
 #include "strata/spec/pack_bpe_codec.hpp"
@@ -19283,6 +19284,36 @@ int main(int argc, char** argv) {
         if (sfx.draft_copy_enabled())
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
                          shadow_codec.encode != nullptr ? "on" : "off");
+        // Tier-2 suffix corpus (STRATA_SUFFIX_CORPUS): past sessions' token histories, seeded into the
+        // drafter before every request's prompt so a fresh conversation proposes from the first token.
+        // Env-gated and read once here; unset means the process behaves exactly as before this block.
+        // A proposal is only ever verified by the model, so what the corpus held cannot change the answer
+        // at temperature 0 - only how many draft tokens arrive accepted.  The dump below runs at main()'s
+        // exit (a std::exit() on a fatal path skips it; the corpus is a cache, never a checkpoint).
+        std::string suffix_corpus_path;
+        std::vector<int32_t> suffix_corpus_tokens;
+        if (strata::spec::corpus_path_from_env(suffix_corpus_path) && !suffix_corpus_path.empty()) {
+            const size_t corpus_n = strata::spec::corpus_load_into(suffix_corpus_path, suffix_corpus_tokens,
+                                                                   strata::spec::corpus_token_budget());
+            std::fprintf(stderr, "strata suffix corpus: %s -> %zu token%s seeded\n", suffix_corpus_path.c_str(),
+                         corpus_n, corpus_n == 1 ? "" : "s");
+        }
+        struct CorpusDump {
+            strata::spec::SuffixDrafter* sfx = nullptr;
+            std::string path;
+            size_t seed = 0;
+            ~CorpusDump() {
+                if (path.empty() || sfx == nullptr) return;
+                const std::vector<int32_t>& h = sfx->history();
+                if (h.size() <= seed) return;   // no request ran, or none was seeded: nothing new to keep
+                (void) strata::spec::corpus_append_record(path, h.data() + seed, h.size() - seed,
+                                                          strata::spec::corpus_token_budget());
+            }
+        };
+        CorpusDump corpus_dump;
+        corpus_dump.sfx = &sfx;
+        corpus_dump.path = suffix_corpus_path;
+        corpus_dump.seed = suffix_corpus_tokens.size();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
@@ -29253,6 +29284,7 @@ int main(int argc, char** argv) {
 #endif
             if (sfx_on) {
                 sfx.reset();
+                if (!suffix_corpus_tokens.empty()) sfx.append(suffix_corpus_tokens.data(), suffix_corpus_tokens.size());
                 if (sfx.sam_mode() && !ids.empty()) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
@@ -29267,7 +29299,9 @@ int main(int argc, char** argv) {
                 } else {
                     for (int64_t t : ids) sfx.append((int32_t) t);
                 }
-                sfx.set_prompt_len(ids.size());
+                // The corpus sits in the history ahead of this request's prompt, so the reply region starts
+                // after both (the shadow codecs scan only what follows this mark).
+                sfx.set_prompt_len(suffix_corpus_tokens.size() + ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();

@@ -16,7 +16,7 @@ macro(strata_cpu_kernels)
 #     same bet with worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU
 #     without the features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/suffix_corpus.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
@@ -64,6 +64,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
   target_link_libraries(suffix_drafter_test PRIVATE strata_spec)
   add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+  add_executable(suffix_corpus_test src/spec/suffix_corpus_test.cpp)
+  target_link_libraries(suffix_corpus_test PRIVATE strata_spec)
+  add_test(NAME suffix_corpus_test COMMAND suffix_corpus_test)
   add_executable(draft_copy_test src/spec/draft_copy_test.cpp)
   target_link_libraries(draft_copy_test PRIVATE strata_spec)
   add_test(NAME draft_copy_test COMMAND draft_copy_test)
