@@ -131,6 +131,16 @@ bool mtp_2tier_vocab_env() {
     }();
     return on;
 }
+// STRATA_MTP_EXPERTS_HOST=1 (opt-in): the draft layer's routed experts stay in pinned, mapped host RAM instead of
+// VRAM, so a small card runs the drafter without starving the trunk's expert cache.  The graphs read the experts
+// through the mapped device pointer; nothing about the arithmetic changes.
+bool mtp_experts_host_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_EXPERTS_HOST");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
 bool mtp_dual_stream_env() {
     static const bool on = [] {
@@ -235,8 +245,10 @@ constexpr uint64_t kFlashNextS2Bytes = 512ull * 3ull * (2560ull * 640ull * 18ull
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
+    bool from_experts_bin = true;
 #if defined(STRATA_HAVE_Q4S)
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) {
+        from_experts_bin = false;
         // format q4s (MTP.strata): no experts.bin on disk; check referenced strata_file if larger than S2 baseline
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
             std::string line, fmt, strata_file;
@@ -261,6 +273,9 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
 #endif
     if (exp_bytes <= kFlashNextS2Bytes) return base_mib;
+    // The experts live in host RAM (STRATA_MTP_EXPERTS_HOST): what is left for VRAM is the dense weights, and
+    // the extra below was counting the expert block.
+    if (from_experts_bin && mtp_experts_host_env()) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - kFlashNextS2Bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
 }
@@ -305,7 +320,10 @@ MtpDrafter::~MtpDrafter() {
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
-    if (owns_weights_ && experts_) cudaFree(experts_);
+    if (owns_weights_ && experts_) {
+        if (experts_mapped_) cudaFreeHost(experts_mapped_backing_);   // the host block experts_ pointed into
+        else cudaFree(experts_);
+    }
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     strata::core::qsa_kv_host_release(st_);
     st_.shared_kv.reset();
@@ -639,18 +657,47 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
             const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
             if (!f) { err = "mtp: " + err; return false; }
-            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+            if (mtp_experts_host_env()) {
+                // Zero-copy host RAM: a pinned, mapped block the draft graphs read through their device pointers.
+                // The file lands straight in it - no staging chunk, no cudaMemcpy, no VRAM - and the trunk keeps
+                // what a 4-6 GB card spends its VRAM on: the expert cache.
+                void* backing = nullptr;
+                void* dev = nullptr;
+                if (!mapped((size_t) bytes, &backing, &dev)) {
+                    err = "mtp: the 512 experts have no room in pinned host memory (STRATA_MTP_EXPERTS_HOST=1)";
+                    return false;
+                }
+                experts_mapped_backing_ = backing;
+                experts_ = (uint8_t*) dev;
+                experts_mapped_ = true;
 #if !defined(_WIN32)
-            if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
+                if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
 #endif
-            std::vector<uint8_t> chunk(64u << 20);
-            for (uint64_t off = 0; off < bytes;) {
-                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-                if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
-                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-                off += n;
+                for (uint64_t off = 0; off < bytes;) {
+                    const uint64_t n = std::min<uint64_t>(64u << 20, bytes - off);
+                    if (!f->read_at(off, (uint8_t*) backing + off, n)) {
+                        err = "mtp: experts.bin is truncated";
+                        return false;
+                    }
+                }
+                std::fprintf(stderr,
+                             "strata mtp: %lld experts in zero-copy mapped host RAM (%.1f MiB host, 0 MiB VRAM; "
+                             "STRATA_MTP_EXPERTS_HOST=1)\n",
+                             (long long) g.n_expert, (double) bytes / 1048576.0);
+            } else {
+                if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#if !defined(_WIN32)
+                if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
+#endif
+                std::vector<uint8_t> chunk(64u << 20);
+                for (uint64_t off = 0; off < bytes;) {
+                    const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                    if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
+                    cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                    off += n;
+                }
+                vram_ += bytes;
             }
-            vram_ += bytes;
         }
     }
     // Pre-capture warmup: upload Q4S E8P / S1.5 device tables before any MTP CUDA/HIP graph capture begins.
@@ -670,18 +717,43 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
         if (!f) { err = "mtp: " + err; return false; }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (mtp_experts_host_env()) {
+            // Zero-copy host RAM: a pinned, mapped block the draft graphs read through their device pointers
+            // (the same arrangement as the Q4S build's branch above - kept in step by hand, as this block is).
+            void* backing = nullptr;
+            void* dev = nullptr;
+            if (!mapped((size_t) bytes, &backing, &dev)) {
+                err = "mtp: the 512 experts have no room in pinned host memory (STRATA_MTP_EXPERTS_HOST=1)";
+                return false;
+            }
+            experts_mapped_backing_ = backing;
+            experts_ = (uint8_t*) dev;
+            experts_mapped_ = true;
 #if !defined(_WIN32)
-        if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
+            if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
 #endif
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(64u << 20, bytes - off);
+                if (!f->read_at(off, (uint8_t*) backing + off, n)) { err = "mtp: experts.bin is truncated"; return false; }
+            }
+            std::fprintf(stderr,
+                         "strata mtp: %lld experts in zero-copy mapped host RAM (%.1f MiB host, 0 MiB VRAM; "
+                         "STRATA_MTP_EXPERTS_HOST=1)\n",
+                         (long long) g.n_expert, (double) bytes / 1048576.0);
+        } else {
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#if !defined(_WIN32)
+            if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
+#endif
+            std::vector<uint8_t> chunk(64u << 20);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
+                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                off += n;
+            }
+            vram_ += bytes;
         }
-        vram_ += bytes;
 #endif
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
@@ -1127,9 +1199,12 @@ bool MtpDrafter::experts_lend(std::string& err) {
         }
         experts_host_bytes_ = bytes;
     }
-    // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
-    // this snapshot is what they are worth again once the prompt has read over them.
-    if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    // The block stays where it is - in VRAM, or in its mapped host block under STRATA_MTP_EXPERTS_HOST - and
+    // the prompt path's room slots ARE these bytes (set_ring_room_base), so this snapshot is what they are worth
+    // again once the prompt has read over them.  With the experts already in host RAM the snapshot is a
+    // host-to-host copy of the same block; the mechanism is unchanged either way.
+    const cudaMemcpyKind snap = experts_mapped_ ? cudaMemcpyHostToHost : cudaMemcpyDeviceToHost;
+    if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, snap) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "mtp: copying the 512 experts to host memory failed (they stay the decode's)";
         return false;
@@ -1143,7 +1218,8 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     // IN PLACE: the address is the one the round and step graphs were captured with, so there is nothing to drop
-    if (cudaMemcpy(experts_, experts_host_, (size_t) experts_host_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+    const cudaMemcpyKind back = experts_mapped_ ? cudaMemcpyHostToHost : cudaMemcpyHostToDevice;
+    if (cudaMemcpy(experts_, experts_host_, (size_t) experts_host_bytes_, back) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "mtp: copying the 512 experts back failed";
         return false;

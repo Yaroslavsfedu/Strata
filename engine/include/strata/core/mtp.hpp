@@ -447,6 +447,11 @@ private:
     void* experts_host_ = nullptr;
     uint64_t experts_host_bytes_ = 0;
     bool experts_lent_ = false;
+    // STRATA_MTP_EXPERTS_HOST=1 (opt-in): the routed experts live in pinned, mapped host RAM instead of VRAM, so a
+    // small card keeps its VRAM for the trunk's expert cache; the draft graphs read them through the mapped device
+    // pointer.  The arithmetic is untouched - the same bytes, read from a different address.
+    bool experts_mapped_ = false;
+    void* experts_mapped_backing_ = nullptr;   ///< the cudaHostAlloc block experts_ points into (host mode only)
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
