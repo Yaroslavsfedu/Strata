@@ -29,21 +29,40 @@ namespace {
 
 constexpr int QK_S2 = 64;
 constexpr int QK8_0 = 32;
+// Rows per block.  Four is enough to reach the SM's warp slots at every TPR this kernel is called with
+// (32 from the layer path, 8 from the projection-embedding path) and keeps the tail block's wasted work
+// small; the launcher shrinks it further when a larger TPR would push the block past 1024 threads.
+constexpr int ROWS_PER_BLOCK = 4;
 
+// ONE BLOCK NOW CARRIES SEVERAL ROWS.  The old shape - one row per block of `threads_per_row` threads, one
+// warp at the TPR every caller passes - capped the SM at its sixteen-resident-blocks limit (sm_86) times one
+// warp: sixteen of the forty-eight warp slots, a third of the machine, for a kernel whose whole job is keeping
+// the weight stream in flight.  Packing several rows into one block lifts that ceiling without touching a
+// single arithmetic operation: the rows are independent of each other, each row's threads still walk the same
+// quads in the same order into the same four accumulators, and the reduction still combines the same partials
+// in the same tree - it just runs inside a row-group of the block instead of inside the whole block.  The bits
+// out are the bits that were in; what changed is the block's shape and the grid's size.
+//
+// The surplus groups of the last block do NOT return early.  They clamp onto the last valid row, run the same
+// loop, reach every __syncthreads and simply do not store: a thread that left before a barrier would strand
+// the groups still waiting at it, the same lesson `s_gemv.cu` records for its split kernel.
 __global__ void s2_gemv_q8_kernel(const uint8_t* __restrict__ act, const uint8_t* __restrict__ codes,
                                   const float* __restrict__ scales, float* __restrict__ y, long long n_in,
-                                  long long n_out, int threads_per_row) {
+                                  long long n_out) {
     extern __shared__ float partial[];
-    const long long o = blockIdx.x;
-    if (o >= n_out) return;
-    const int tid = threadIdx.x;
+    const int t = threadIdx.x;                         // the lane within the row
+    const int g = threadIdx.y;                         // which row of the block
+    const int tid = g * blockDim.x + t;                // this thread's slot in `partial`
+    const long long o = (long long) blockIdx.x * blockDim.y + g;
+    const bool live = o < n_out;
+    const long long orow = live ? o : n_out - 1;
 
     const long long n_quads = n_in / 4;
-    const uint8_t* c = codes + o * n_quads;             // one code byte per quad
-    const float* s = scales + o * (n_in / QK_S2);
+    const uint8_t* c = codes + orow * n_quads;         // one code byte per quad
+    const float* s = scales + orow * (n_in / QK_S2);
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (long long q = tid; q < n_quads; q += threads_per_row) {
+    for (long long q = t; q < n_quads; q += blockDim.x) {
         const uint8_t byte = c[q];
         const float d = s[q >> 4];                      // (q*4) >> 6, the S2 group index as a shift
         // the activation quad: four int8 in one 32-element block, so one block scale
@@ -65,11 +84,12 @@ __global__ void s2_gemv_q8_kernel(const uint8_t* __restrict__ act, const uint8_t
     }
     partial[tid] = (a0 + a1) + (a2 + a3);
     __syncthreads();
-    for (int step = threads_per_row / 2; step > 0; step >>= 1) {
-        if (tid < step) partial[tid] += partial[tid + step];
+    // The tree runs within each row-group: `tid + step` stays inside the group because step < blockDim.x.
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (t < step) partial[tid] += partial[tid + step];
         __syncthreads();
     }
-    if (tid == 0) y[o] = partial[0];
+    if (t == 0 && live) y[o] = partial[tid];
 }
 
 }  // namespace
@@ -81,10 +101,15 @@ void s2_gemv_q8(const uint8_t* act, const uint8_t* codes, const float* scales, f
         std::fprintf(stderr, "s2_gemv_q8: n_in %lld must be a multiple of %d\n", (long long) n_in, QK_S2);
         std::exit(1);
     }
-    const size_t smem = (size_t) threads_per_row * sizeof(float);
-    s2_gemv_q8_kernel<<<(unsigned) n_out, threads_per_row, smem, (cudaStream_t) stream>>>(act, codes, scales, y,
-                                                                                         n_in, n_out,
-                                                                                         threads_per_row);
+    // Rows per block: enough to fill the SM's warp slots (see the kernel's note), shrunk so the block never
+    // passes 1024 threads whatever `threads_per_row` the caller brought.  A non-positive or oversized
+    // `threads_per_row` leaves `rows` at ROWS_PER_BLOCK and fails at launch exactly as it did before.
+    int rows = ROWS_PER_BLOCK;
+    while (rows > 1 && (long long) rows * threads_per_row > 1024) rows >>= 1;
+    const dim3 block((unsigned) threads_per_row, (unsigned) rows);
+    const dim3 grid((unsigned) ((n_out + rows - 1) / rows));
+    const size_t smem = (size_t) rows * (size_t) threads_per_row * sizeof(float);
+    s2_gemv_q8_kernel<<<grid, block, smem, (cudaStream_t) stream>>>(act, codes, scales, y, n_in, n_out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "s2_gemv_q8 launch: %s\n", cudaGetErrorString(e));
