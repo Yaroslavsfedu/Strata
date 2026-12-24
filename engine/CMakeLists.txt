@@ -218,6 +218,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(kv_seal_test PRIVATE include)
   target_compile_features(kv_seal_test PRIVATE cxx_std_17)
   add_test(NAME kv_seal_test COMMAND kv_seal_test)
+  # the NVMe park store for cold KV chunks (STRATA_KV_NVME_DIR): round trips, integrity, warmup
+  add_executable(kv_park_test src/core/kv_park_test.cpp src/core/kv_park.cpp)
+  target_include_directories(kv_park_test PRIVATE include)
+  target_compile_features(kv_park_test PRIVATE cxx_std_17)
+  add_test(NAME kv_park_test COMMAND kv_park_test)
 
   add_executable(reference_placement_test tests/core/reference_placement_test.cpp)
   target_include_directories(reference_placement_test PRIVATE include)
