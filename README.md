@@ -1,4 +1,4 @@
-# Strata — Linux x86-64 / RTX 3000 fork
+# Strata — Linux x86-64 / RTX 30xx fork
 
 A specialized fork of the Strata inference engine for hybrid CPU+GPU serving of
 Mixture-of-Experts GGUF models.  This tree is trimmed to exactly one target:
