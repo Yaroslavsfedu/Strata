@@ -806,14 +806,20 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // (nvfp4_avx512_parity). STRATA_NO_NVFP4_512 falls back to ggml-cpu.
     static const bool nvfp4_512 = cpu_avx512_ok() && std::getenv("STRATA_NO_NVFP4_512") == nullptr;
     if (f.gu_type == kNvfp4Type && nvfp4_512 && nvfp4_512_fits(n)) {
-        nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        if (f.nvfp4_rep)
+            nvfp4_512_gu_rows_rep(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        else
+            nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
     // Without AVX-512: the same rows in 256-bit lanes, bit-equal to ggml-cpu's AVX2 dot below; 2.0-2.4x it at 4-8
     // tokens, 2x under DRAM load with 6 threads (nvfp4_avx512_parity). STRATA_NO_NVFP4_256 falls back to ggml-cpu.
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;
     if (f.gu_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
-        nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        if (f.nvfp4_rep)
+            nvfp4_256_gu_rows_rep(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
+        else
+            nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
     const Tr dot = traits(f.gu_type);
@@ -974,12 +980,18 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (f.tail_off) std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);
     static const bool nvfp4_512 = cpu_avx512_ok() && std::getenv("STRATA_NO_NVFP4_512") == nullptr;
     if (f.d_type == kNvfp4Type && nvfp4_512 && nvfp4_512_fits(n)) {
-        nvfp4_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        if (f.nvfp4_rep)
+            nvfp4_512_rows_rep(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        else
+            nvfp4_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
-        nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        if (f.nvfp4_rep)
+            nvfp4_256_rows_rep(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        else
+            nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
     const Tr dot = traits(f.d_type);

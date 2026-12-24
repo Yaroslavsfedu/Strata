@@ -196,4 +196,100 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     });
 }
 
+// ---- the load-time repacked blob (nvfp4_repack.hpp): same arithmetic, the decode already done ----
+//
+// A 68-byte block holds what values32() shuffles out of the 36-byte one - the two 32-byte halves in
+// element order - and the block's d[4] verbatim.  Everything below the loads is the original's, op for
+// op, so a row's result is the same bits (nvfp4_repack_test checks it against nvfp4_256_* above).
+
+template <int NT>
+inline void row_dot_rep(const uint8_t* row, const Acts& a, float* res) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    const int prefetch_ahead = prefetch_distance();
+    for (int ib = 0; ib < a.nb; ++ib) {
+        const uint8_t* blk = row + (size_t) ib * 68;
+        if (prefetch_ahead > 0) _mm_prefetch((const char*) (blk) + prefetch_ahead, _MM_HINT_T0);
+        const __m256i v01 = _mm256_loadu_si256((const __m256i*) blk);
+        const __m256i v23 = _mm256_loadu_si256((const __m256i*) (blk + 32));
+        const __m256i a01 = _mm256_sign_epi8(v01, v01), a23 = _mm256_sign_epi8(v23, v23);
+        const uint8_t* d = blk + 64;
+        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[d[1]]), _mm_set1_ps(kUe4m3.v[d[0]]));
+        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[d[3]]), _mm_set1_ps(kUe4m3.v[d[2]]));
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* yb = a.y[t] + 2 * ib;
+            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
+            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
+            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
+            const float* dy = a.dy + (size_t) t * 2 * a.nb + 2 * ib;
+            const __m256 s01 = _mm256_mul_ps(u01, _mm256_broadcast_ss(dy));
+            const __m256 s23 = _mm256_mul_ps(u23, _mm256_broadcast_ss(dy + 1));
+            acc[t] = _mm256_fmadd_ps(s01, _mm256_cvtepi32_ps(p1), acc[t]);
+            acc[t] = _mm256_fmadd_ps(s23, _mm256_cvtepi32_ps(p2), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
+}
+
+template <int NT>
+void gu_rows_rep(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
+                 float sg, float su) {
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot_rep<NT>(blob + (size_t) r * gu_row, a, g);
+        row_dot_rep<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
+            const float gs = g[t] * sg, us = u[t] * su;
+            ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
+        }
+    }
+}
+
+template <int NT>
+void dot_rows_rep(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot_rep<NT>(w + (size_t) r * row_bytes, a, res);
+        for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
+    }
+}
+
+void nvfp4_256_gu_rows_rep(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                           float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    slices(nt, [&](int t0, int w) {
+        const Acts a(act + t0, w, n / QK_NVFP4);
+        float* const* f = ff + t0;
+        switch (w) {
+            case 1: gu_rows_rep<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 2: gu_rows_rep<2>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 3: gu_rows_rep<3>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 4: gu_rows_rep<4>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 5: gu_rows_rep<5>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 6: gu_rows_rep<6>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 7: gu_rows_rep<7>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            default: gu_rows_rep<8>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+        }
+    });
+}
+
+void nvfp4_256_rows_rep(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                        int r0, int r1, float scale) {
+    slices(nt, [&](int t0, int k) {
+        const Acts a(act + t0, k, n / QK_NVFP4);
+        float* const* o = out + t0;
+        switch (k) {
+            case 1: dot_rows_rep<1>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 2: dot_rows_rep<2>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 3: dot_rows_rep<3>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 4: dot_rows_rep<4>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 5: dot_rows_rep<5>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 6: dot_rows_rep<6>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 7: dot_rows_rep<7>(w, row_bytes, a, o, r0, r1, scale); break;
+            default: dot_rows_rep<8>(w, row_bytes, a, o, r0, r1, scale); break;
+        }
+    });
+}
+
 }  // namespace strata::kernels::cpu

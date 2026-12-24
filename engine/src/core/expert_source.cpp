@@ -25,6 +25,7 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/nvfp4_repack.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
@@ -1603,6 +1604,35 @@ void FileExpertSource::close() {
     reads_ = 0;
 }
 
+
+const uint8_t* ExpertSource::compute_blob(int64_t layer, int64_t expert,
+                                          const strata::kernels::cpu::NativeFmt& fmt,
+                                          const strata::kernels::cpu::NativeFmt** repacked) {
+    using namespace strata::kernels::cpu;
+    *repacked = nullptr;
+    if (!nvfp4_rep_available(fmt)) return blob(layer, expert);
+    const uint64_t key = ((uint64_t) (uint32_t) layer << 32) | (uint32_t) expert;
+    {
+        const std::lock_guard<std::mutex> lk(repack_mu_);
+        const auto it = repacked_.find(key);
+        if (it != repacked_.end()) {
+            *repacked = &it->second.fmt;
+            return it->second.bytes.data();
+        }
+    }
+    // The repack itself runs outside the lock (blob() may read a drive): two threads may derive the same
+    // copy, and the first to store keeps it - the loser's buffer is simply dropped.
+    const uint8_t* src = blob(layer, expert);
+    if (src == nullptr) return nullptr;
+    RepackedEntry e;
+    e.fmt = nvfp4_rep_fmt(fmt);
+    e.bytes.resize(e.fmt.bytes);
+    if (!nvfp4_repack_blob(src, fmt, e.bytes.data())) return src;   // geometry says no: the original stays
+    const std::lock_guard<std::mutex> lk(repack_mu_);
+    const auto it = repacked_.emplace(key, std::move(e)).first;
+    *repacked = &it->second.fmt;
+    return it->second.bytes.data();
+}
 
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
@@ -5264,11 +5294,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.missing;
                     return;
                 }
+                // Load-time repack (NVFP4): when this is the blob the pool will compute on - not a Q4S
+                // slab, not the 149-cold zero-copy mapping - and an NVFP4 projection is in it, ask the
+                // source for the repacked copy and its layout.  Without one (the repack off, the CPU
+                // without the kernels, or a geometry it will not touch) this stays the original blob and
+                // the original kernels, byte for byte.
+                const strata::kernels::cpu::NativeFmt* rep_fmt = nullptr;
+                bool from_blob = !zc;
+#if defined(STRATA_HAVE_Q4S)
+                from_blob = from_blob && q4s_b == nullptr;
+#endif
+                const uint8_t* b_use = b;
+                if (from_blob && native &&
+                    (lay.fmt[(size_t) d.layers].gu_type == strata::kernels::cpu::kNvfp4Type ||
+                     lay.fmt[(size_t) d.layers].d_type == strata::kernels::cpu::kNvfp4Type)) {
+                    const uint8_t* rb =
+                        d.src->compute_blob(d.layers, e, lay.fmt[(size_t) d.layers], &rep_fmt);
+                    if (rb != nullptr && rep_fmt != nullptr) b_use = rb;
+                }
                 jo = (int16_t) njobs++;
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
-                nj.blob = b;
+                nj.blob = b_use;
                 nj.nt = 0;
-                nj.fmt = nullptr;
+                nj.fmt = rep_fmt;
 #if defined(STRATA_HAVE_Q4S)
                 nj.q4s = q4s_b != nullptr ? q4s_h : nullptr;
 #endif

@@ -197,4 +197,94 @@ void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     });
 }
 
+// ---- the load-time repacked blob (nvfp4_repack.hpp): same arithmetic, the decode already done ----
+//
+// A 68-byte block holds the 64 signed doubled E2M1 values in element order - the bytes codes64() +
+// the magnitude shuffle turn the 32 nibble pairs into - and the block's d[4] verbatim.  abs gives
+// the magnitudes dpbusd multiplies by; the sign mask is the code's bit 3, and where the two disagree
+// (code 0b1000, a negative zero) the weight's magnitude is 0, so the product is 0 either way and the
+// sums are the same bits.  Everything past the loads is the original's, op for op.
+
+template <int NT>
+inline void row_dot_rep(const uint8_t* row, const Acts& a, float* res) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+    const int prefetch_ahead = prefetch_distance();
+    for (int ib = 0; ib < a.nb; ++ib) {
+        const uint8_t* blk = row + (size_t) ib * 68;
+        if (prefetch_ahead > 0) _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
+        const __m512i v = _mm512_loadu_si512((const void*) blk);
+        const __m512i g = _mm512_abs_epi8(v);
+        const __mmask64 neg = _mm512_movepi8_mask(v);
+        const __m512 sw = sub_scales(blk + 64);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* yb = a.y[t] + 2 * ib;
+            const __m512i yv = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) yb[0].qs)),
+                                                  _mm256_loadu_si256((const __m256i*) yb[1].qs), 1);
+            const __m512i ys = _mm512_mask_sub_epi8(yv, neg, zero, yv);
+            const __m512i p = _mm512_dpbusd_epi32(zero, g, ys);
+            acc[t] = _mm512_fmadd_ps(_mm512_mul_ps(sw, a.dy[(size_t) t * a.nb + ib]), _mm512_cvtepi32_ps(p), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+template <int NT>
+void gu_rows_rep(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
+                 float sg, float su) {
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot_rep<NT>(blob + (size_t) r * gu_row, a, g);
+        row_dot_rep<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        for (int t = 0; t < NT; ++t) {
+            const float gs = g[t] * sg;
+            ff[t][r] = (gs / (1.f + std::exp(-gs))) * (u[t] * su);
+        }
+    }
+}
+
+template <int NT>
+void dot_rows_rep(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot_rep<NT>(w + (size_t) r * row_bytes, a, res);
+        for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
+    }
+}
+
+void nvfp4_512_gu_rows_rep(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                           float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    slices(nt, [&](int t0, int w) {
+        const Acts a(act + t0, w, n / QK_NVFP4);
+        float* const* f = ff + t0;
+        switch (w) {
+            case 1: gu_rows_rep<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 2: gu_rows_rep<2>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 3: gu_rows_rep<3>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 4: gu_rows_rep<4>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 5: gu_rows_rep<5>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            case 6: gu_rows_rep<6>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+            default: gu_rows_rep<7>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
+        }
+    });
+}
+
+void nvfp4_512_rows_rep(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                        int r0, int r1, float scale) {
+    slices(nt, [&](int t0, int k) {
+        const Acts a(act + t0, k, n / QK_NVFP4);
+        float* const* o = out + t0;
+        switch (k) {
+            case 1: dot_rows_rep<1>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 2: dot_rows_rep<2>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 3: dot_rows_rep<3>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 4: dot_rows_rep<4>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 5: dot_rows_rep<5>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 6: dot_rows_rep<6>(w, row_bytes, a, o, r0, r1, scale); break;
+            default: dot_rows_rep<7>(w, row_bytes, a, o, r0, r1, scale); break;
+        }
+    });
+}
+
 }  // namespace strata::kernels::cpu

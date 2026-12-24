@@ -401,7 +401,7 @@ endmacro()
 macro(strata_cpu_native_experts)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
-  target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+  target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/nvfp4_repack.cpp)
   if(STRATA_HAVE_Q4S_BUILD)
     # the Q4S (.strata) expert rows (q4s_cpu.cpp: baseline ISA, the CPU check and the NEON / scalar tiers; q4s_avx2.cpp: AVX2 + FMA + F16C;
     # the AVX-512 tier is q4lite's q4_moe_cpu_rdna23_avx512.cpp, above).  Contraction off on all of them: every multiply-add is the one
@@ -494,6 +494,11 @@ macro(strata_cpu_native_experts)
              STRATA_NO_NVFP4_512=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_nvfp4_ggml COMMAND ${CMAKE_COMMAND} -E env
              STRATA_NO_NVFP4_512=1 STRATA_NO_NVFP4_256=1 $<TARGET_FILE:native_arithmetic_parity>)
+    # the load-time repacked NVFP4 blob: the rep kernels' rows are the original kernels' rows, bit for bit,
+    # and a format or geometry the repack does not own is left exactly as it was
+    add_executable(nvfp4_repack_test src/kernels/cpu/nvfp4_repack_test.cpp)
+    target_link_libraries(nvfp4_repack_test PRIVATE strata_kernels_cpu)
+    add_test(NAME nvfp4_repack_test COMMAND nvfp4_repack_test)
     # the pool's native rows are deterministic: repeats, thread counts, row splits and buffer pre-fills never change a bit (OWN-2A)
     add_executable(pool_determinism src/kernels/cpu/pool_determinism.cpp)
     target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)

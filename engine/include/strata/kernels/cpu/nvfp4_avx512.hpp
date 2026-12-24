@@ -25,4 +25,13 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale = 1.f);
 
+/// The same two over a load-time repacked blob (nvfp4_repack.hpp): every 64-value block is 68 bytes - the
+/// 64 decoded E2M1 values in element order, then the block's 4 scale bytes - so the per-block decode
+/// (codes64's shuffle chain and the sign test) is replaced by one 64-byte load, an abs and a sign mask.
+/// The dot arithmetic is the original's instruction for instruction, so the outputs are bit-identical.
+void nvfp4_512_gu_rows_rep(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                           float* const* ff, int r0, int r1, float s_gate, float s_up);
+void nvfp4_512_rows_rep(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                        int r0, int r1, float scale = 1.f);
+
 }  // namespace strata::kernels::cpu

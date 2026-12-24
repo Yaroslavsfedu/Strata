@@ -29,6 +29,7 @@
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
 #include <array>
@@ -226,6 +227,17 @@ public:
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
     /// (layer, expert) - take `blob_stable`.  The pointers stay valid as long as the source is open.
     virtual int blob_parts(int64_t layer, int64_t expert, BlobPart* out) { (void) layer; (void) expert; (void) out; return 0; }
+    /// The bytes the CPU pool should compute `(layer, expert)` with, and the layout they have.
+    ///
+    /// Default: `blob`'s bytes, and *repacked is null.  For an NVFP4 expert, when a load-time repack is
+    /// available (kernels/cpu/nvfp4_repack.hpp), the first call rewrites the blob once - each 36-byte
+    /// block becomes a 68-byte one whose decoded values the kernels load instead of shuffling out of the
+    /// nibbles - and keeps the copy for the source's life; later calls return that copy and its NativeFmt.
+    /// The arithmetic is the original kernels' bit for bit (nvfp4_repack_test); when no repack happens the
+    /// answer is `blob`'s bytes with *repacked null, and no token's value depends on which of the two came
+    /// back - a draft is verified, and here the weights themselves only ever feed the same dot products.
+    const uint8_t* compute_blob(int64_t layer, int64_t expert, const kernels::cpu::NativeFmt& fmt,
+                                const kernels::cpu::NativeFmt** repacked);
 #if defined(STRATA_HAVE_Q4S)
     /// Q4S (.strata Section 4) zero-copy CPU accessors: stable 256-B header and raw mapped Section 4 slab body.
     /// Null for non-Q4S sources (which serve contiguous blobs through `blob()`).
@@ -340,6 +352,16 @@ protected:
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
                        const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf);
     std::vector<std::pair<std::string, std::string>> inputs_;
+
+private:
+    /// compute_blob's memo: one repacked copy per (layer, expert), kept for the source's life - the pool
+    /// recomputes every token, and re-deriving a copy would cost more than it saves.
+    struct RepackedEntry {
+        strata::kernels::cpu::NativeFmt fmt;
+        std::vector<uint8_t> bytes;
+    };
+    std::mutex repack_mu_;
+    std::unordered_map<uint64_t, RepackedEntry> repacked_;
 };
 
 /// CS-T, routing-aware prefetch of the file tier: when the CPU pool starts layer `l`, a worker thread applies layer

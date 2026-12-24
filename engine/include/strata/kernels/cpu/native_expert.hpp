@@ -70,6 +70,13 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    /// True when the blob this format describes is a load-time repacked copy (nvfp4_repack.hpp): each
+    /// NVFP4 role's rows hold 68-byte blocks - the 64 decoded E2M1 values in element order, then the
+    /// block's 4 scale bytes - and the gu_row / up_off / down_off / bytes / tail_off above describe that
+    /// layout.  The kernels then read the values with plain loads; the arithmetic is the original's, bit
+    /// for bit.  False (the default) everywhere else: the blob is the file's bytes and the row geometry
+    /// is the original's.
+    bool nvfp4_rep = false;
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
