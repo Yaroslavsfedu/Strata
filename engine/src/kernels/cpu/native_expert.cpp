@@ -12,6 +12,13 @@
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/row_prefetch.hpp"
+// The machine profile configure.py writes, when it has: the expert row loops size their prefetch distance
+// from the per-core L2 in it (row_pf_default below).  A bare cmake build has no profile and keeps the
+// prefetch off, as it always was.
+#if __has_include("strata/core/hw_profile.h")
+#include "strata/core/hw_profile.h"
+#define STRATA_ROW_PF_HAS_HW_PROFILE 1
+#endif
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 
@@ -244,11 +251,24 @@ void init_once() {
     std::call_once(once, [] { layer_init(); });
 }
 
+// The prefetch distance for a build with a machine profile: one 128th of the per-core L2.  The bwg_pool_bench
+// sweep over distances (STRATA_ROW_PF 0/4096/8192/16384, hints t0/t1/nta) put the optimum at this fraction -
+// 8 KiB on the 1 MiB-L2 machine this fork is built for: the median layer call went 0.428 -> 0.345 ms (-19%)
+// with the outputs hash-identical (a prefetch reads and writes nothing), 4096 B was 27% SLOWER than off, and
+// the t1 (L2) hint beat t0 and nta.  No profile: stay off, the old default.
+int row_pf_default() {
+#if defined(STRATA_ROW_PF_HAS_HW_PROFILE)
+    return (int)(HW_L2_SIZE / 128);
+#else
+    return 0;
+#endif
+}
+
 // BW-G: how many bytes ahead of the row being computed the row loops request the weights (row_prefetch.hpp).
 int row_pf_setting() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_ROW_PF");
-        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 0;
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : row_pf_default();
     }();
     return v;
 }

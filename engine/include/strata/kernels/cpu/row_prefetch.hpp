@@ -4,7 +4,8 @@
 // (which stop at every 4 KiB page) re-learn from the first miss.  The rows loops below the dot products ask for the bytes a few rows ahead, so the miss latency
 // of a row is paid while the rows in front of it are computed.  Reads nothing, writes nothing: every result is the same bits.
 //
-//   STRATA_ROW_PF=<bytes>   how far ahead of the row being computed (0 = off).  Unset: the default of this CPU class (row_pf_default).
+//   STRATA_ROW_PF=<bytes>   how far ahead of the row being computed (0 = off).  Unset: one 128th of the
+//                          per-core L2 of the machine profile (row_pf_default); off in a build without one.
 //   STRATA_ROW_PF_HINT=0|1|2   0 prefetcht0 (L1 + L2), 1 prefetcht1 (L2), 2 prefetchnta; default 1.
 //   STRATA_ROW_PF_LINES=n   lines of a row requested per row step (default: all of it).
 #pragma once
